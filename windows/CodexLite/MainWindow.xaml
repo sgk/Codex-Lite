@@ -5,6 +5,7 @@
     xmlns:local="clr-namespace:CodexLite"
     xmlns:viewModels="clr-namespace:CodexLite.ViewModels"
     Title="Codex Lite"
+    Icon="Assets/CodexLite.ico"
     Width="1200"
     Height="760"
     MinWidth="900"

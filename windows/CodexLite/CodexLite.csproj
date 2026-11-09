@@ -9,8 +9,10 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <Version>0.5.0</Version>
+    <ApplicationIcon>Assets\CodexLite.ico</ApplicationIcon>
   </PropertyGroup>
   <ItemGroup>
+    <Resource Include="Assets\CodexLite.ico" />
     <Content Include="$(CloudSyncConfigPath)"
              Condition="'$(CloudSyncConfigPath)' != ''"
              Link="cloud-sync.json"

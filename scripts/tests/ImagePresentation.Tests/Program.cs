@@ -38,6 +38,24 @@ Check(mismatch.DisplayContent == mismatch.Content, "A nonmatching footer is neve
 var assistant = saved with { Role = "assistant", Kind = "conclusion", Content = $"![図](data:image/png;base64,AA==)" };
 Check(assistant.DisplayContent == assistant.Content, "Assistant Markdown images are retained");
 var xaml = XDocument.Load(Path.Combine(root, "windows/CodexLite/MainWindow.xaml"));
+Check((string?)xaml.Root?.Attribute("Icon") == "Assets/CodexLite.ico", "Main window uses the application icon");
+var project = XDocument.Load(Path.Combine(root, "windows/CodexLite/CodexLite.csproj"));
+Check(project.Descendants("ApplicationIcon").Any(element => element.Value.Replace('\\', '/') == "Assets/CodexLite.ico"), "Executable uses the application icon");
+Check(project.Descendants("Resource").Any(element => ((string?)element.Attribute("Include"))?.Replace('\\', '/') == "Assets/CodexLite.ico"), "Window icon is embedded as a resource");
+using (var icon = new BinaryReader(File.OpenRead(Path.Combine(root, "windows/CodexLite/Assets/CodexLite.ico"))))
+{
+    Check(icon.ReadUInt16() == 0 && icon.ReadUInt16() == 1 && icon.ReadUInt16() == 7, "ICO contains seven icon sizes");
+    var sizes = new List<int>();
+    for (var i = 0; i < 7; i++)
+    {
+        var width = icon.ReadByte();
+        var height = icon.ReadByte();
+        Check(width == height, "ICO entries are square");
+        sizes.Add(width == 0 ? 256 : width);
+        icon.BaseStream.Seek(14, SeekOrigin.Current);
+    }
+    Check(sizes.SequenceEqual(new[] { 256, 128, 64, 48, 32, 24, 16 }), "ICO includes taskbar and Explorer sizes");
+}
 XNamespace x = "http://schemas.microsoft.com/winfx/2006/xaml";
 Check(xaml.Descendants().Any(element => (string?)element.Attribute("MouseLeftButtonUp") == "AttachmentImage_MouseLeftButtonUp"), "Attachment thumbnails have an expand handler");
 Check(xaml.Descendants().Any(element => (string?)element.Attribute("ImageClicked") == "MarkdownViewer_ImageClicked"), "Assistant Markdown images have an expand handler");
