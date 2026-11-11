@@ -54,6 +54,11 @@ Check(earlyExit.Contains("closed its output") && !earlyExit.Contains("180 second
     "early daemon exit reports the cause without claiming a timeout");
 var timeout = DaemonStartupError.Format(true, TimeSpan.FromSeconds(180), "waiting");
 Check(timeout.Contains("180 seconds") && timeout.Contains("waiting"), "actual timeout reports the deadline and diagnostic output");
+Check(RunTimeDisplay.Format(TimeSpan.FromSeconds(19)) == "00:19", "short idle duration displays seconds");
+Check(RunTimeDisplay.Format(TimeSpan.FromSeconds(199)) == "03:19", "idle duration does not wrap after a minute");
+Check(RunTimeDisplay.Format(TimeSpan.FromSeconds(3601)) == "01:00:01", "durations do not wrap after an hour");
+Check(RunTimeDisplay.Format(TimeSpan.FromHours(25)) == "25:00:00", "durations do not wrap after a day");
+Check(RunTimeDisplay.Format(TimeSpan.FromSeconds(-2)) == "00:00", "clock changes do not show negative elapsed time");
 Console.WriteLine($"History merge: {checks} checks passed (Windows client not built or launched).");
 
 sealed record Message(string Id, string Content);

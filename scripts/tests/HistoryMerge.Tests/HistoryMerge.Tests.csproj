@@ -9,5 +9,6 @@
     <Compile Include="../../../windows/CodexLite/Services/HistoryMessageMerge.cs" Link="HistoryMessageMerge.cs" />
     <Compile Include="../../../windows/CodexLite/Services/HistoryScrollPosition.cs" Link="HistoryScrollPosition.cs" />
     <Compile Include="../../../windows/CodexLite/Services/DaemonStartupError.cs" Link="DaemonStartupError.cs" />
+    <Compile Include="../../../windows/CodexLite/Services/RunTimeDisplay.cs" Link="RunTimeDisplay.cs" />
   </ItemGroup>
 </Project>

@@ -8252,13 +8252,16 @@ public partial class MainWindow : Window
             var elapsed = DateTimeOffset.Now - startedAt;
             var idle = DateTimeOffset.Now - lastEventAt;
             var total = DateTimeOffset.Now - sendStartedAt;
+            var elapsedText = RunTimeDisplay.Format(elapsed);
+            var idleText = RunTimeDisplay.Format(idle);
+            var totalText = RunTimeDisplay.Format(total);
             if (!string.IsNullOrWhiteSpace(reconnectingMessage))
             {
-                ShowRunProgressForChat(chatId, $"{reconnectingMessage} | stream {elapsed:mm\\:ss} | last {idle:ss}s ago");
+                ShowRunProgressForChat(chatId, $"{reconnectingMessage} | stream {elapsedText} | last {idleText} ago");
             }
             else
             {
-                ShowRunProgressForChat(chatId, $"実行中 | stream {elapsed:mm\\:ss} | total {total:mm\\:ss} | last {lastEventName} {idle:ss}s ago");
+                ShowRunProgressForChat(chatId, $"実行中 | stream {elapsedText} | total {totalText} | last {lastEventName} {idleText} ago");
             }
         };
         heartbeat.Start();
