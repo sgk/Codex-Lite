@@ -1090,10 +1090,8 @@ def main() -> None:
     cfg = load_config()
     instance = DaemonInstance(cfg)
     try:
-        if instance.acquire():
+        if instance.acquire() or not instance.attach(sys.stdin, sys.stdout):
             _serve_daemon(cfg, instance)
-        else:
-            instance.attach(sys.stdin, sys.stdout)
     finally:
         instance.close()
 

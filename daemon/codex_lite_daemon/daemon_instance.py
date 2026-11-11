@@ -4,6 +4,7 @@ from __future__ import annotations
 import errno
 import fcntl
 import json
+import logging
 import os
 import socket
 import stat
@@ -116,9 +117,9 @@ class DaemonInstance:
                 if attached:
                     while stream.read(1):
                         pass
-        except (OSError, ValueError):
-            # A disconnected/unregistered client never owns the daemon.
-            pass
+        except (OSError, ValueError) as exc:
+            # Do not log request contents; retain the type and OS error for diagnosis.
+            logging.getLogger(__name__).warning("daemon control connection failed: %s: %s", type(exc).__name__, exc)
         finally:
             connection.close()
             if attached:
@@ -131,34 +132,46 @@ class DaemonInstance:
                 self._closing = True
                 self._stop()
 
-    def attach(self, stdin: TextIO, stdout: TextIO) -> None:
-        # An occupied owner lock selects this protocol exclusively. No new daemon
-        # is created on timeout, bad metadata, mismatched config, or connection failure.
+    def attach(self, stdin: TextIO, stdout: TextIO) -> bool:
+        # A closing owner can disappear during the handshake. Re-enter the
+        # same lock/attach protocol; only an acquired lock permits becoming owner.
+        # Bad metadata and identity mismatches remain hard failures.
         deadline = time.monotonic() + self.STARTUP_TIMEOUT
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-            connection.settimeout(10)
-            while True:
-                try:
+        closing_message = "既存デーモンは終了処理中です。終了後に起動してください。"
+        while True:
+            attached = False
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+                    connection.settimeout(min(10, max(0.01, deadline - time.monotonic())))
                     connection.connect(str(self.path))
-                    break
-                except OSError as exc:
-                    if exc.errno not in {errno.ENOENT, errno.ECONNREFUSED}:
-                        raise
-                    if time.monotonic() >= deadline:
-                        raise RuntimeError("既存デーモンの制御ソケットが準備されませんでした。二重起動は行いません。") from exc
-                    time.sleep(0.05)
-            with connection.makefile("rwb") as stream:
-                stream.write((json.dumps(self._identity()) + "\n").encode())
-                stream.flush()
-                ready = json.loads(stream.readline(8192))
-                if "error" in ready:
-                    raise RuntimeError(ready["error"])
-                if ready.get("event") != "ready" or ready.get("host") != "127.0.0.1" or not isinstance(ready.get("port"), int):
-                    raise RuntimeError("既存デーモンの接続情報が不正です。")
-                print(json.dumps(ready), file=stdout, flush=True)
-                # Keep only a lease, not a second HTTP server/app-server/scheduler.
-                for _ in stdin:
-                    pass
+                    with connection.makefile("rwb") as stream:
+                        stream.write((json.dumps(self._identity()) + "\n").encode())
+                        stream.flush()
+                        line = stream.readline(8192)
+                        if not line:
+                            raise ConnectionResetError("既存デーモンが応答前に接続を閉じました。")
+                        ready = json.loads(line)
+                        if ready.get("error") == closing_message:
+                            raise ConnectionResetError(closing_message)
+                        if "error" in ready:
+                            raise RuntimeError(ready["error"])
+                        if ready.get("event") != "ready" or ready.get("host") != "127.0.0.1" or not isinstance(ready.get("port"), int):
+                            raise RuntimeError("既存デーモンの接続情報が不正です。")
+                        attached = True
+                        print(json.dumps(ready), file=stdout, flush=True)
+                        for _ in stdin:
+                            pass
+                        return True
+            except OSError as exc:
+                if attached:
+                    raise
+                if exc.errno not in {errno.ENOENT, errno.ECONNREFUSED, errno.ECONNRESET, errno.EPIPE} and not isinstance(exc, ConnectionResetError):
+                    raise
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("既存デーモンの終了または接続を待機中にタイムアウトしました。二重起動は行いません。") from exc
+                if self.acquire():
+                    return False
+                time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
 
     def close(self) -> None:
         with self._guard:

@@ -268,6 +268,8 @@ public sealed class DaemonClient
             RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
             CreateNoWindow = true
         };
         startInfo.ArgumentList.Add("-d");
@@ -336,6 +338,7 @@ public sealed class DaemonClient
     {
         using var timeout = new CancellationTokenSource(DaemonReadyTimeout);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeout.Token);
+        var timedOut = false;
         try
         {
             while (!linked.IsCancellationRequested)
@@ -360,11 +363,12 @@ public sealed class DaemonClient
         }
         catch (OperationCanceledException) when (timeout.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
         {
+            timedOut = true;
         }
 
         lock (_daemonErrors)
         {
-            throw new InvalidOperationException($"daemon did not report its port within {DaemonReadyTimeout.TotalSeconds:0} seconds. {_daemonErrors}");
+            throw new InvalidOperationException(DaemonStartupError.Format(timedOut, DaemonReadyTimeout, _daemonErrors.ToString()));
         }
     }
 

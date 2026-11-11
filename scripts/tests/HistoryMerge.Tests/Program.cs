@@ -49,6 +49,11 @@ Check(new HistoryScrollPosition(50, 2000, 1).OffsetAfterInsertion(1800, 300, 1) 
     "clamp the adjusted offset when the unloaded spacer is removed");
 Check(new HistoryScrollPosition(1700, 2000, 1, true).OffsetAfterInsertion(2400, 300, 1) == 2100,
     "stay at the end after viewport and virtualized extent change");
+var earlyExit = DaemonStartupError.Format(false, TimeSpan.FromSeconds(180), "Connection reset by peer");
+Check(earlyExit.Contains("closed its output") && !earlyExit.Contains("180 seconds") && earlyExit.Contains("Connection reset by peer"),
+    "early daemon exit reports the cause without claiming a timeout");
+var timeout = DaemonStartupError.Format(true, TimeSpan.FromSeconds(180), "waiting");
+Check(timeout.Contains("180 seconds") && timeout.Contains("waiting"), "actual timeout reports the deadline and diagnostic output");
 Console.WriteLine($"History merge: {checks} checks passed (Windows client not built or launched).");
 
 sealed record Message(string Id, string Content);

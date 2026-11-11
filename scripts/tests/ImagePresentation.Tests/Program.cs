@@ -59,7 +59,7 @@ using (var icon = new BinaryReader(File.OpenRead(Path.Combine(root, "windows/Cod
 XNamespace x = "http://schemas.microsoft.com/winfx/2006/xaml";
 Check(xaml.Descendants().Any(element => (string?)element.Attribute("MouseLeftButtonUp") == "AttachmentImage_MouseLeftButtonUp"), "Attachment thumbnails have an expand handler");
 Check(xaml.Descendants().Any(element => (string?)element.Attribute("ImageClicked") == "MarkdownViewer_ImageClicked"), "Assistant Markdown images have an expand handler");
-foreach (var relative in new[] { "MainWindow.xaml.cs", "MarkdownViewer.cs", "Models/Dto.cs" })
+foreach (var relative in new[] { "MainWindow.xaml.cs", "MarkdownViewer.cs", "Models/Dto.cs", "Services/DaemonClient.cs" })
 {
     var errors = CSharpSyntaxTree.ParseText(File.ReadAllText(Path.Combine(root, "windows/CodexLite", relative)))
         .GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error).ToArray();

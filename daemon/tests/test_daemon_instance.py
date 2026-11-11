@@ -4,6 +4,7 @@ import io
 import json
 import os
 import select
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -77,6 +78,75 @@ def test_owner_startup_timeout_never_creates_a_second_owner(linux_tmp_path):
             peer.attach(io.StringIO(""), io.StringIO())
         assert not peer.acquire()
     finally:
+        owner.close()
+        peer.close()
+
+
+@pytest.mark.parametrize("owner_exits", [False, True])
+def test_handshake_reset_rechecks_owner_lock_before_handoff(linux_tmp_path, owner_exits):
+    cfg = make_test_config(linux_tmp_path)
+    owner, peer = DaemonInstance(cfg), DaemonInstance(cfg)
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    assert owner.acquire()
+    assert not peer.acquire()
+    listener.bind(str(owner.path))
+    listener.listen(2)
+    listener.settimeout(5)
+    errors = []
+    def simulate_owner():
+        try:
+            first, _ = listener.accept()
+            first.recv(8192)
+            first.close()  # Owner exits before sending the ready frame.
+            if owner_exits:
+                owner.close()
+                return
+            second, _ = listener.accept()
+            with second:
+                second.recv(8192)
+                second.sendall(b'{"event":"ready","host":"127.0.0.1","port":12345}\n')
+        except Exception as exc:
+            errors.append(exc)
+    worker = threading.Thread(target=simulate_owner)
+    worker.start()
+    output = io.StringIO()
+    try:
+        assert peer.attach(io.StringIO(""), output) is not owner_exits
+        worker.join(5)
+        assert not worker.is_alive() and not errors
+        if owner_exits:
+            assert peer._lock is not None
+            third = DaemonInstance(cfg)
+            try:
+                assert not third.acquire()
+            finally:
+                third.close()
+            assert output.getvalue() == ""
+        else:
+            assert json.loads(output.getvalue())["port"] == 12345
+            assert peer._lock is None
+            assert owner._lock is not None
+    finally:
+        listener.close()
+        worker.join(5)
+        owner.close()
+        peer.close()
+
+
+def test_owner_explicitly_stopping_waits_for_lock(linux_tmp_path):
+    cfg = make_test_config(linux_tmp_path)
+    owner, peer = DaemonInstance(cfg), DaemonInstance(cfg)
+    assert owner.acquire()
+    owner.serve_clients({"event": "ready", "host": "127.0.0.1", "port": 12345}, lambda: None)
+    owner.release_client()
+    assert not peer.acquire()
+    closer = threading.Timer(0.2, owner.close)
+    closer.start()
+    try:
+        assert peer.attach(io.StringIO(""), io.StringIO()) is False
+        assert peer._lock is not None
+    finally:
+        closer.join()
         owner.close()
         peer.close()
 
