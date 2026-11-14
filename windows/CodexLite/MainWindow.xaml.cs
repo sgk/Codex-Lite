@@ -5031,7 +5031,7 @@ public partial class MainWindow : Window
             var view = ActiveMessagesList;
             var interactionVersion = _messageScrollInteractionVersion;
             SetCurrentChatFollowNewMessages(false);
-            Dispatcher.BeginInvoke(() =>
+            _ = Dispatcher.BeginInvoke(() =>
             {
                 if (ReferenceEquals(ActiveMessagesList, view) && _messageScrollInteractionVersion == interactionVersion)
                     UpdateCurrentChatFollowFromViewport();
