@@ -59,6 +59,10 @@ Check(RunTimeDisplay.Format(TimeSpan.FromSeconds(199)) == "03:19", "idle duratio
 Check(RunTimeDisplay.Format(TimeSpan.FromSeconds(3601)) == "01:00:01", "durations do not wrap after an hour");
 Check(RunTimeDisplay.Format(TimeSpan.FromHours(25)) == "25:00:00", "durations do not wrap after a day");
 Check(RunTimeDisplay.Format(TimeSpan.FromSeconds(-2)) == "00:00", "clock changes do not show negative elapsed time");
+Check(ChatScrollFollowPolicy.IsNearEnd(604, 300, 1000), "within 96 pixels follows new messages");
+Check(!ChatScrollFollowPolicy.IsNearEnd(603, 300, 1000), "beyond 96 pixels preserves position");
+Check(ChatScrollFollowPolicy.IsNearEnd(0, 0, 0), "empty history starts in follow mode");
+Check(ChatScrollFollowPolicy.IsNearEnd(700, 300, 1000), "exact end follows new messages");
 Console.WriteLine($"History merge: {checks} checks passed (Windows client not built or launched).");
 
 sealed record Message(string Id, string Content);

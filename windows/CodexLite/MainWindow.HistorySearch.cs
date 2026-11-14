@@ -136,6 +136,7 @@ public partial class MainWindow
         var current = ActiveMessagesList.Items.OfType<MessageDto>().FirstOrDefault(message => message.Id == found.Id);
         if (current is null) return;
         _messageScrollInteractionVersion++;
+        var interactionVersion = _messageScrollInteractionVersion;
         SetCurrentChatFollowNewMessages(false);
         ActiveMessagesList.SelectedItem = current;
         ActiveMessagesList.ScrollIntoView(current);
@@ -147,6 +148,11 @@ public partial class MainWindow
             view.UpdateLayout();
             if (view.ItemContainerGenerator.ContainerFromItem(selected) is DependencyObject container)
                 FindVisualChild<MarkdownViewer>(container, _ => true)?.BringFirstSearchMatchIntoView();
+            _ = Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+            {
+                if (ReferenceEquals(view, ActiveMessagesList) && _messageScrollInteractionVersion == interactionVersion)
+                    UpdateCurrentChatFollowFromViewport();
+            }));
         }));
         HistorySearchCountText.Text = $"{_historySearchIndex + 1} / {_historySearchMatches.Count} メッセージ";
     }

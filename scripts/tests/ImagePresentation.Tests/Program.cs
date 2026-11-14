@@ -61,7 +61,7 @@ Check(xaml.Descendants().Any(element => (string?)element.Attribute("MouseLeftBut
 Check(xaml.Descendants().Any(element => (string?)element.Attribute("ImageClicked") == "MarkdownViewer_ImageClicked"), "Assistant Markdown images have an expand handler");
 var mainSource = File.ReadAllText(Path.Combine(root, "windows/CodexLite/MainWindow.xaml.cs"));
 Check(mainSource.Contains("RunTimeDisplay.Format(idle)") && !mainSource.Contains("{idle:ss}s ago"), "run progress and reconnect use non-wrapping idle duration");
-foreach (var relative in new[] { "MainWindow.xaml.cs", "MarkdownViewer.cs", "Models/Dto.cs", "Services/DaemonClient.cs" })
+foreach (var relative in new[] { "MainWindow.xaml.cs", "MainWindow.HistorySearch.cs", "MarkdownViewer.cs", "Models/Dto.cs", "Services/DaemonClient.cs" })
 {
     var errors = CSharpSyntaxTree.ParseText(File.ReadAllText(Path.Combine(root, "windows/CodexLite", relative)))
         .GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error).ToArray();

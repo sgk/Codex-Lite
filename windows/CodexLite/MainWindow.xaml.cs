@@ -143,6 +143,10 @@ public partial class MainWindow : Window
         public int TotalCount { get; set; }
         public double VerticalOffset { get; set; }
         public bool WasNearEnd { get; set; } = true;
+        public bool PendingScrollUpdate { get; set; }
+        public bool ScrollUpdateScheduled { get; set; }
+        public double PendingVerticalOffset { get; set; }
+        public bool SuppressScrollUpdates { get; set; }
     }
     private static readonly TimeSpan BackgroundMessagePollTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan TerminalMessageSyncTimeout = TimeSpan.FromSeconds(5);
@@ -4257,8 +4261,6 @@ public partial class MainWindow : Window
         if (FindVisualChild<ScrollViewer>(ActiveMessagesList, _ => true) is ScrollViewer scrollViewer)
         {
             entry.VerticalOffset = scrollViewer.VerticalOffset;
-            entry.WasNearEnd = scrollViewer.ExtentHeight <= 0 ||
-                scrollViewer.VerticalOffset + scrollViewer.ViewportHeight >= scrollViewer.ExtentHeight - 1;
         }
     }
 
@@ -4275,6 +4277,7 @@ public partial class MainWindow : Window
                 View = CreateChatHistoryView()
             };
             BindCompactHistoryDisplay(entry.View, entry.Messages);
+            entry.Messages.CollectionChanged += (_, _) => HistoryContentChanged(entry);
             ChatConversationPanel.Children.Add(entry.View);
             _chatHistoryCache[key] = entry;
         }
@@ -4287,6 +4290,44 @@ public partial class MainWindow : Window
         _runProgress.Clear();
         HideRunProgress();
         RestoreChatHistoryState(entry);
+        if (entry.IsLoaded && (entry.PendingScrollUpdate || entry.WasNearEnd))
+        {
+            ScheduleHistoryScrollUpdate(entry);
+        }
+    }
+
+    private void HistoryContentChanged(ChatHistoryCacheEntry entry)
+    {
+        if (!entry.IsLoaded || entry.SuppressScrollUpdates) return;
+        if (!entry.PendingScrollUpdate)
+            entry.PendingVerticalOffset = entry.VerticalOffset;
+        entry.PendingScrollUpdate = true;
+        ScheduleHistoryScrollUpdate(entry);
+    }
+
+    private void ScheduleHistoryScrollUpdate(ChatHistoryCacheEntry entry)
+    {
+        if (entry.ScrollUpdateScheduled || !ConversationTab.IsSelected || !ReferenceEquals(ActiveMessagesList, entry.View)) return;
+        entry.ScrollUpdateScheduled = true;
+        var interactionVersion = _messageScrollInteractionVersion;
+        Dispatcher.BeginInvoke(() =>
+        {
+            entry.ScrollUpdateScheduled = false;
+            if (!ConversationTab.IsSelected || !ReferenceEquals(ActiveMessagesList, entry.View)) return;
+            if (_isMessageScrollBarPointerDown) return;
+            if (_messageScrollInteractionVersion != interactionVersion)
+            {
+                entry.PendingScrollUpdate = false;
+                if (entry.WasNearEnd) ScheduleHistoryScrollUpdate(entry);
+                return;
+            }
+            if (FindVisualChild<ScrollViewer>(entry.View, _ => true) is not ScrollViewer viewer) return;
+            if (entry.WasNearEnd)
+                viewer.ScrollToEnd();
+            else if (entry.PendingScrollUpdate)
+                viewer.ScrollToVerticalOffset(entry.PendingVerticalOffset);
+            entry.PendingScrollUpdate = false;
+        }, DispatcherPriority.Background);
     }
 
     private ListBox CreateChatHistoryView()
@@ -4375,6 +4416,7 @@ public partial class MainWindow : Window
         entry.IsLoaded = true;
         entry.WasNearEnd = true;
         UpdateCurrentChatHistoryState();
+        ScheduleHistoryScrollUpdate(entry);
     }
 
     private void UpdateCurrentChatHistoryState()
@@ -4905,16 +4947,16 @@ public partial class MainWindow : Window
         if (ReferenceEquals(MainTabs.SelectedItem, ConversationTab))
         {
             MarkSelectedConversationSeen();
+            if (CurrentChatHistoryCache() is { IsLoaded: true } entry && (entry.PendingScrollUpdate || entry.WasNearEnd))
+                ScheduleHistoryScrollUpdate(entry);
         }
         SaveUiState();
     }
 
     private bool IsMessagesScrolledNearEnd()
     {
-        if (CurrentChatHistoryCache() is { WasNearEnd: true })
-        {
-            return true;
-        }
+        if (CurrentChatHistoryCache() is ChatHistoryCacheEntry entry)
+            return entry.WasNearEnd;
         return IsMessagesViewportNearEnd();
     }
 
@@ -4924,11 +4966,7 @@ public partial class MainWindow : Window
         {
             return false;
         }
-        if (scrollViewer.ExtentHeight <= 0)
-        {
-            return false;
-        }
-        return scrollViewer.VerticalOffset + scrollViewer.ViewportHeight >= scrollViewer.ExtentHeight - 1;
+        return ChatScrollFollowPolicy.IsNearEnd(scrollViewer.VerticalOffset, scrollViewer.ViewportHeight, scrollViewer.ExtentHeight);
     }
 
     private void SetCurrentChatFollowNewMessages(bool follow)
@@ -4970,10 +5008,11 @@ public partial class MainWindow : Window
         {
             _messageScrollInteractionVersion++;
             e.Handled = true;
-            ScrollMessagesByPage(-1);
-            SetCurrentChatFollowNewMessages(false);
             if (FindVisualChild<ScrollViewer>(ActiveMessagesList, _ => true) is ScrollViewer scrollViewer)
             {
+                SetCurrentChatFollowNewMessages(ChatScrollFollowPolicy.IsNearEnd(
+                    Math.Max(0, scrollViewer.VerticalOffset - scrollViewer.ViewportHeight), scrollViewer.ViewportHeight, scrollViewer.ExtentHeight));
+                ScrollMessagesByPage(-1);
                 await LoadOlderMessagesIfNeededAsync(scrollViewer);
             }
         }
@@ -4981,8 +5020,22 @@ public partial class MainWindow : Window
         {
             _messageScrollInteractionVersion++;
             e.Handled = true;
+            if (FindVisualChild<ScrollViewer>(ActiveMessagesList, _ => true) is ScrollViewer scrollViewer)
+                SetCurrentChatFollowNewMessages(ChatScrollFollowPolicy.IsNearEnd(
+                    scrollViewer.VerticalOffset + scrollViewer.ViewportHeight, scrollViewer.ViewportHeight, scrollViewer.ExtentHeight));
             ScrollMessagesByPage(1);
-            UpdateCurrentChatFollowFromViewport();
+        }
+        else if (e.Key is Key.Up or Key.Down)
+        {
+            _messageScrollInteractionVersion++;
+            var view = ActiveMessagesList;
+            var interactionVersion = _messageScrollInteractionVersion;
+            SetCurrentChatFollowNewMessages(false);
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (ReferenceEquals(ActiveMessagesList, view) && _messageScrollInteractionVersion == interactionVersion)
+                    UpdateCurrentChatFollowFromViewport();
+            }, DispatcherPriority.Background);
         }
     }
 
@@ -4994,15 +5047,10 @@ public partial class MainWindow : Window
             return;
         }
 
-        scrollViewer.ScrollToVerticalOffset(scrollViewer.VerticalOffset - e.Delta);
-        if (e.Delta > 0)
-        {
-            SetCurrentChatFollowNewMessages(false);
-        }
-        else
-        {
-            UpdateCurrentChatFollowFromViewport();
-        }
+        var targetOffset = Math.Max(0, scrollViewer.VerticalOffset - e.Delta);
+        SetCurrentChatFollowNewMessages(ChatScrollFollowPolicy.IsNearEnd(
+            targetOffset, scrollViewer.ViewportHeight, scrollViewer.ExtentHeight));
+        scrollViewer.ScrollToVerticalOffset(targetOffset);
         e.Handled = true;
         await LoadOlderMessagesIfNeededAsync(scrollViewer);
     }
@@ -5013,23 +5061,22 @@ public partial class MainWindow : Window
         {
             return;
         }
-        if (_isMessageScrollBarPointerDown && e.VerticalChange != 0)
-        {
-            _messageScrollInteractionVersion++;
-        }
         if (FindVisualChild<ScrollViewer>(ActiveMessagesList, _ => true) is ScrollViewer scrollViewer)
         {
+            if (!ReferenceEquals(e.OriginalSource, scrollViewer)) return;
+            if (_isMessageScrollBarPointerDown && e.VerticalChange != 0)
+            {
+                _messageScrollInteractionVersion++;
+            }
             if (ConversationTab.IsSelected)
             {
                 _savedMessageVerticalOffset = scrollViewer.VerticalOffset;
                 if (CurrentChatHistoryCache() is ChatHistoryCacheEntry entry)
                 {
                     entry.VerticalOffset = scrollViewer.VerticalOffset;
-                    if (scrollViewer.ExtentHeight <= 0 ||
-                        scrollViewer.VerticalOffset + scrollViewer.ViewportHeight >= scrollViewer.ExtentHeight - 1)
-                    {
-                        entry.WasNearEnd = true;
-                    }
+                    if (entry.IsLoaded && entry.WasNearEnd && !_isMessageScrollBarPointerDown &&
+                        (e.ExtentHeightChange != 0 || e.ViewportHeightChange != 0))
+                        ScheduleHistoryScrollUpdate(entry);
                 }
             }
         }
@@ -5056,7 +5103,10 @@ public partial class MainWindow : Window
         }
 
         _isLoadingOlderMessages = true;
-        UpdateHistorySpacer();
+        var targetEntry = CurrentChatHistoryCache();
+        if (targetEntry is not null) targetEntry.SuppressScrollUpdates = true;
+        try { UpdateHistorySpacer(); }
+        finally { if (targetEntry is not null) targetEntry.SuppressScrollUpdates = false; }
         var targetView = ActiveMessagesList;
         var targetMessages = _messages;
         try
@@ -5083,11 +5133,16 @@ public partial class MainWindow : Window
                 scrollViewer.VerticalOffset, scrollViewer.ExtentHeight, _messageScrollInteractionVersion,
                 scrollViewer.VerticalOffset + scrollViewer.ViewportHeight >= scrollViewer.ExtentHeight - 1);
             var insertIndex = _messages.Any(message => message.Id == HistorySpacerMessageId) ? 1 : 0;
-            for (var index = olderMessages.Count - 1; index >= 0; index--)
+            if (targetEntry is not null) targetEntry.SuppressScrollUpdates = true;
+            try
             {
-                _messages.Insert(insertIndex, olderMessages[index]);
+                for (var index = olderMessages.Count - 1; index >= 0; index--)
+                {
+                    _messages.Insert(insertIndex, olderMessages[index]);
+                }
+                UpdateHistorySpacer();
             }
-            UpdateHistorySpacer();
+            finally { if (targetEntry is not null) targetEntry.SuppressScrollUpdates = false; }
             await Dispatcher.Yield(DispatcherPriority.Background);
             if (!ReferenceEquals(ActiveMessagesList, targetView) || !ReferenceEquals(_messages, targetMessages))
             {
@@ -5107,7 +5162,12 @@ public partial class MainWindow : Window
         finally
         {
             _isLoadingOlderMessages = false;
-            UpdateHistorySpacer();
+            if (ReferenceEquals(CurrentChatHistoryCache(), targetEntry))
+            {
+                if (targetEntry is not null) targetEntry.SuppressScrollUpdates = true;
+                try { UpdateHistorySpacer(); }
+                finally { if (targetEntry is not null) targetEntry.SuppressScrollUpdates = false; }
+            }
             UpdateCurrentChatHistoryState();
         }
     }
@@ -5163,6 +5223,11 @@ public partial class MainWindow : Window
             return;
         }
         UpdateCurrentChatFollowFromViewport();
+        if (CurrentChatHistoryCache() is { PendingScrollUpdate: true } entry)
+        {
+            if (!entry.WasNearEnd) entry.PendingVerticalOffset = scrollViewer.VerticalOffset;
+            ScheduleHistoryScrollUpdate(entry);
+        }
         await LoadOlderMessagesIfNeededAsync(scrollViewer);
     }
 
@@ -5694,7 +5759,6 @@ public partial class MainWindow : Window
         {
             AppendMessage(localPromptMessage, scrollToEnd: true);
             AppendMessage(localWaitingMessage, scrollToEnd: true);
-            _savedMessageVerticalOffset = double.MaxValue;
         }
         try
         {
@@ -5718,7 +5782,6 @@ public partial class MainWindow : Window
                 CreatedAt = result.Run.CreatedAt ?? throw new InvalidOperationException("送信受付に保存時刻がありません。")
             });
             ReplaceMessageById(chat.Id, assistantMessageId, localWaitingMessage with { RunId = result.Run.RunId });
-            _savedMessageVerticalOffset = double.MaxValue;
             _activeRunsByChat[chat.Id] = new ActiveUiRun(result.Run.RunId, project.Id, chat.Id, runCts);
             runStarted = true;
             UpdateCommandButtonState();
@@ -8630,7 +8693,7 @@ public partial class MainWindow : Window
         var messages = MessagesForChat(message.ChatId);
         if (messages is null) return;
         InsertMessageInChronologicalOrder(messages, message);
-        if (scrollToEnd && _selectedChat?.Id == message.ChatId)
+        if (scrollToEnd && _selectedChat?.Id == message.ChatId && IsMessagesScrolledNearEnd())
         {
             ScrollMessagesToEnd();
         }
