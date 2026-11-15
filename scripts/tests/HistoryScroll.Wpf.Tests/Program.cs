@@ -2,6 +2,7 @@ using System.Reflection;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Data;
 using System.Windows.Media;
 using System.Windows.Threading;
 using Microsoft.CodeAnalysis;
@@ -79,7 +80,12 @@ var thread = new Thread(() =>
             ScrollViewer.SetCanContentScroll(list, true);
             VirtualizingPanel.SetIsVirtualizing(list, true);
             VirtualizingPanel.SetScrollUnit(list, ScrollUnit.Pixel);
-            for (var i = 0; i < 150; i++) list.Items.Add($"message {i}");
+            var textBlock = new FrameworkElementFactory(typeof(TextBlock));
+            textBlock.SetBinding(TextBlock.TextProperty, new Binding());
+            textBlock.SetValue(TextBlock.TextWrappingProperty, TextWrapping.Wrap);
+            list.ItemTemplate = new DataTemplate { VisualTree = textBlock };
+            for (var i = 0; i < 150; i++)
+                list.Items.Add($"message {i} " + (i % 8 == 0 ? new string('x', 1800) : "short"));
             grid.Children.Add(list);
         }
         secondList.Visibility = Visibility.Hidden;
@@ -99,8 +105,21 @@ var thread = new Thread(() =>
             Dispatcher.PushFrame(frame);
             ((Window)harness).UpdateLayout();
         }
+        (string, double) FirstVisible(ListBox list)
+        {
+            for (var i = 0; i < list.Items.Count; i++)
+            {
+                if (list.ItemContainerGenerator.ContainerFromIndex(i) is not FrameworkElement item) continue;
+                var y = item.TranslatePoint(new Point(0, 0), list).Y;
+                if (y + item.ActualHeight > 1 && y < list.ActualHeight - 1)
+                    return ((string)list.Items[i], y);
+            }
+            throw new Exception("No realized visible history item");
+        }
         Pump();
         var viewer = (ScrollViewer)harness.Viewer(first);
+        firstList.SelectedIndex = 20;
+        Pump();
         viewer.ScrollToEnd();
         Pump();
         first.VerticalOffset = viewer.VerticalOffset;
@@ -114,15 +133,24 @@ var thread = new Thread(() =>
         Pump();
         if (Math.Abs(viewer.ScrollableHeight - viewer.VerticalOffset) > 2)
             throw new Exception("late layout height change did not follow the end");
-        viewer.ScrollToVerticalOffset(350);
+        viewer.ScrollToVerticalOffset(8000);
         Pump();
         var anchor = viewer.VerticalOffset;
         first.VerticalOffset = anchor;
         first.WasNearEnd = false;
+        var visibleBefore = FirstVisible(firstList);
         firstList.Items.Add("new message while reading earlier history");
+        using (firstList.Items.DeferRefresh())
+        {
+            firstList.Items.Filter = null;
+            firstList.Items.Filter = item => !((string)item).StartsWith("status:");
+        }
         harness.Change(first);
         Pump();
         if (Math.Abs(viewer.VerticalOffset - anchor) > 2) throw new Exception("visible past-history position moved");
+        var visibleAfterRefresh = FirstVisible(firstList);
+        if (visibleAfterRefresh.Item1 != visibleBefore.Item1 || Math.Abs(visibleAfterRefresh.Item2 - visibleBefore.Item2) > 4)
+            throw new Exception("visible past-history content moved after filter refresh");
         firstList.Visibility = Visibility.Hidden;
         secondList.Visibility = Visibility.Visible;
         harness.ActiveMessagesList = secondList;
@@ -136,6 +164,9 @@ var thread = new Thread(() =>
         harness.Schedule(first);
         Pump();
         if (Math.Abs(viewer.VerticalOffset - anchor) > 2) throw new Exception("hidden past-history position moved");
+        var visibleAfter = FirstVisible(firstList);
+        if (visibleAfter.Item1 != visibleBefore.Item1 || Math.Abs(visibleAfter.Item2 - visibleBefore.Item2) > 4)
+            throw new Exception($"hidden past-history content moved: {visibleBefore.Item2:F0} to {visibleAfter.Item2:F0}");
         viewer.ScrollToEnd();
         Pump();
         first.VerticalOffset = viewer.VerticalOffset;
@@ -151,6 +182,10 @@ var thread = new Thread(() =>
         harness.Schedule(first);
         Pump();
         if (Math.Abs(viewer.ScrollableHeight - viewer.VerticalOffset) > 2) throw new Exception("hidden chat did not follow");
+        secondList.Focus();
+        firstList.Focus();
+        Pump();
+        if (Math.Abs(viewer.ScrollableHeight - viewer.VerticalOffset) > 2) throw new Exception("history selection moved the viewport after focus");
         Console.WriteLine("WPF history scrolling: visible and hidden follow, late layout, visible and hidden position preservation passed (Windows client not built or launched).");
     }
     catch (Exception ex) { error = ex; }

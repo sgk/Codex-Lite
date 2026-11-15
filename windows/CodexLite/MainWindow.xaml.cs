@@ -147,6 +147,8 @@ public partial class MainWindow : Window
         public bool ScrollUpdateScheduled { get; set; }
         public double PendingVerticalOffset { get; set; }
         public bool SuppressScrollUpdates { get; set; }
+        public Task? LoadTask { get; set; }
+        public long LoadSelectionGeneration { get; set; }
     }
     private static readonly TimeSpan BackgroundMessagePollTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan TerminalMessageSyncTimeout = TimeSpan.FromSeconds(5);
@@ -256,7 +258,7 @@ public partial class MainWindow : Window
     private bool _isClosing;
     private bool _suppressTreeSelectionChanged;
     private bool _isRefreshingTree;
-    private bool _isLoadingMessages;
+    private bool _isLoadingMessages => CurrentChatHistoryCache()?.LoadTask is { IsCompleted: false };
     private long? _chatHistoryLoadingGeneration;
     private bool _isLoadingOlderMessages;
     private bool _isPollingMessages;
@@ -4471,26 +4473,55 @@ public partial class MainWindow : Window
         {
             ActivateChatHistory(selectedProject.Id, selectedChat.Id);
         }
-        if (!forceReload && CurrentChatHistoryCache() is { IsLoaded: true })
+        if (_selectedProject is not ProjectDto project || _selectedChat is not ChatDto chat ||
+            CurrentChatHistoryCache() is not ChatHistoryCacheEntry entry)
         {
             return;
         }
+        var generation = _selectionGeneration;
+        bool IsCurrent() => IsSelectionCurrent(generation, project.Id, chat.Id)
+            && ReferenceEquals(CurrentChatHistoryCache(), entry)
+            && ReferenceEquals(_messages, entry.Messages)
+            && ReferenceEquals(ActiveMessagesList, entry.View);
+
+        while (IsCurrent())
+        {
+            if (!forceReload && entry.IsLoaded) return;
+            if (entry.LoadTask is Task previous)
+            {
+                var previousGeneration = entry.LoadSelectionGeneration;
+                await previous;
+                if (!IsCurrent()) return;
+                if (ReferenceEquals(entry.LoadTask, previous)) entry.LoadTask = null;
+                // A failure for this selection is reported by that load. Do
+                // not silently retry it; only a newer selection starts again.
+                if (previousGeneration == generation || entry.IsLoaded) return;
+                continue;
+            }
+
+            entry.LoadSelectionGeneration = generation;
+            var task = LoadMessagesForSelectionAsync(project, chat, IsCurrent);
+            entry.LoadTask = task;
+            try { await task; }
+            finally { if (ReferenceEquals(entry.LoadTask, task)) entry.LoadTask = null; }
+            return;
+        }
+    }
+
+    private async Task LoadMessagesForSelectionAsync(ProjectDto project, ChatDto chat, Func<bool> isCurrent)
+    {
         _messages.Clear();
         _hasMoreOlderMessages = false;
         _messageTotalCount = 0;
         _runProgress.Clear();
         HideRunProgress();
         await Dispatcher.Yield(DispatcherPriority.Background);
-        ScrollMessagesToEnd();
-        if (_selectedProject is not ProjectDto project || _selectedChat is not ChatDto chat)
-        {
-            return;
-        }
-        _isLoadingMessages = true;
+        if (!isCurrent()) return;
         var startedAt = DateTimeOffset.Now;
         var heartbeat = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         heartbeat.Tick += (_, _) =>
         {
+            if (!isCurrent()) return;
             var elapsed = DateTimeOffset.Now - startedAt;
             var message = $"Loading history... | {elapsed:mm\\:ss} | {chat.Title}";
             StatusText.Text = message;
@@ -4505,21 +4536,16 @@ public partial class MainWindow : Window
         {
             using var timeout = new CancellationTokenSource(InitialMessageLoadTimeout);
             var page = await _client.ListMessagePageAsync(project.Id, chat.Id, InitialMessagePageSize, cancellationToken: timeout.Token);
-            if (_selectedProject?.Id != project.Id || _selectedChat?.Id != chat.Id)
-            {
-                return;
-            }
+            if (!isCurrent()) return;
             var loadedMessages = OrderMessages(page?.Messages ?? []).ToList();
             _hasMoreOlderMessages = page?.HasMoreBefore ?? false;
             _messageTotalCount = page?.TotalCount ?? loadedMessages.Count;
             MarkSelectedConversationSeen();
             SetHistorySpacer();
-            await AddLoadedMessagesAndPositionAsync(loadedMessages, startedAt, chat.Title);
-            if (_selectedProject?.Id != project.Id || _selectedChat?.Id != chat.Id)
-            {
-                return;
-            }
+            await AddLoadedMessagesAndPositionAsync(loadedMessages, startedAt, chat.Title, isCurrent);
+            if (!isCurrent()) return;
             await LoadComposerHistoryAsync(project, chat);
+            if (!isCurrent()) return;
             UpdateHistorySpacer();
             MarkCurrentChatHistoryLoaded();
             var elapsed = DateTimeOffset.Now - startedAt;
@@ -4528,18 +4554,19 @@ public partial class MainWindow : Window
         }
         catch (OperationCanceledException)
         {
+            if (!isCurrent()) return;
             StatusText.Text = $"message load timeout | {chat.Title}";
             UpdateCommandButtonState();
         }
         catch (Exception ex)
         {
+            if (!isCurrent()) return;
             StatusText.Text = $"message load error | {ShortError(ex)}";
             UpdateCommandButtonState();
         }
         finally
         {
             heartbeat.Stop();
-            _isLoadingMessages = false;
         }
     }
 
@@ -4583,7 +4610,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private async Task AddLoadedMessagesAndPositionAsync(IReadOnlyList<MessageDto> messages, DateTimeOffset startedAt, string chatTitle)
+    private async Task AddLoadedMessagesAndPositionAsync(IReadOnlyList<MessageDto> messages, DateTimeOffset startedAt, string chatTitle, Func<bool> isCurrent)
     {
         using var phase = EnterUiPhase("AddLoadedMessagesAndPosition");
         var targetMessages = _messages;
@@ -4602,14 +4629,14 @@ public partial class MainWindow : Window
             await Dispatcher.Yield(DispatcherPriority.Render);
             await Task.Delay(InitialHistoryLayoutSettleDelay);
 
-            if (!ReferenceEquals(_messages, targetMessages) || !ReferenceEquals(ActiveMessagesList, targetView))
+            if (!isCurrent() || !ReferenceEquals(_messages, targetMessages) || !ReferenceEquals(ActiveMessagesList, targetView))
             {
                 return;
             }
 
             PositionHistoryAtEnd(targetView, targetMessages);
             await Dispatcher.Yield(DispatcherPriority.Render);
-            if (!ReferenceEquals(_messages, targetMessages) || !ReferenceEquals(ActiveMessagesList, targetView))
+            if (!isCurrent() || !ReferenceEquals(_messages, targetMessages) || !ReferenceEquals(ActiveMessagesList, targetView))
             {
                 return;
             }
