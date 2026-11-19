@@ -6,6 +6,7 @@ body { margin: 0; min-height: var(--visual-viewport-height); overflow: hidden; }
 header { height: 64px; display: flex; align-items: center; justify-content: space-between; padding: 0 28px; color: #f8fafc; background: #101828; }
 .header-actions { display: flex; align-items: center; gap: 14px; }
 .header-actions button { flex: 0 0 auto; white-space: nowrap; }
+#web-settings { display: grid; width: 44px; height: 44px; padding: 0; place-items: center; font-size: 24px; line-height: 1; }
 .settings-dialog { width: min(440px, calc(100vw - 32px)); border: 1px solid #cbd5e1; border-radius: 8px; padding: 20px; }
 .settings-dialog::backdrop { background: rgb(15 23 42 / 45%); }
 .settings-dialog label, .settings-dialog select { display: block; width: 100%; margin: 10px 0; }
