@@ -1869,15 +1869,18 @@ def test_input_history_returns_latest_user_instructions_without_loading_full_his
     project = projects.create_project(str(project_dir))
     chat = chats.create_chat(project["id"], "history")
     for index in range(105):
-        messages.insert_message(chat["id"], "user", f"instruction-{index:03d}", kind="instruction")
-        messages.insert_message(chat["id"], "assistant", f"work-{index:03d}", kind="work")
-    messages.insert_message(chat["id"], "assistant", "conclusion", kind="conclusion")
+        # The host clock need not move forward between inserts. Use fixed
+        # timestamps, with two instructions sharing each timestamp to exercise
+        # the insertion-order tie-breaker, including at the 100-item cutoff.
+        created_at = f"2026-09-21T12:00:00.{index // 2:06d}Z"
+        messages.insert_message(chat["id"], "user", f"instruction-{index:03d}", kind="instruction", created_at=created_at)
+        messages.insert_message(chat["id"], "assistant", f"work-{index:03d}", kind="work", created_at=created_at)
+    messages.insert_message(chat["id"], "assistant", "conclusion", kind="conclusion", created_at="2026-09-21T12:00:01Z")
+    messages.insert_message(chat["id"], "user", "older instruction stored late", kind="instruction", created_at="2026-09-21T11:59:59Z")
 
     history = messages.list_input_history(project["id"], chat["id"], 100)
 
-    assert len(history) == 100
-    assert history[0] == "instruction-005"
-    assert history[-1] == "instruction-104"
+    assert history == [f"instruction-{index:03d}" for index in range(5, 105)]
     db.close()
 
 
