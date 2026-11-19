@@ -73,7 +73,10 @@ public sealed record UsageWindowDto(
     double UsedPercent,
     double RemainingPercent,
     int WindowMinutes,
-    string? ResetsAt);
+    string? ResetsAt,
+    IReadOnlyList<UsageCapacitySampleDto>? History = null);
+
+public sealed record UsageCapacitySampleDto(string ObservedAt, double RemainingPercent);
 
 public sealed record ResetCreditsDto(int AvailableCount);
 

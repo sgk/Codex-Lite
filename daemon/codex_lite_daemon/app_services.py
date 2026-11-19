@@ -396,7 +396,7 @@ class AppServerUsageService:
         self.deepseek_balance_reader = deepseek_balance_reader
         self.usage_tracking = usage_tracking
 
-    async def read_capacity(self, provider: str = "openai") -> dict:
+    async def read_capacity(self, provider: str = "openai", *, sample_only: bool = False) -> dict:
         if provider == DEEPSEEK_PROVIDER:
             return {
                 "provider": DEEPSEEK_PROVIDER,
@@ -428,7 +428,12 @@ class AppServerUsageService:
         }
         if self.usage_tracking is not None:
             self.usage_tracking.record_capacity(provider, result)
-            result["breakdown"] = self.usage_tracking.breakdown(provider)
+            if not sample_only:
+                for key, kind in (("fiveHour", "five_hour"), ("weekly", "weekly")):
+                    window = result[key]
+                    if window is not None:
+                        window["history"] = self.usage_tracking.capacity_history(provider, kind, window["resetsAt"])
+                result["breakdown"] = self.usage_tracking.breakdown(provider)
         return result
 
 

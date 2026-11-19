@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
+import math
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .db import Database
+from .errors import AppError
 from .util.time import utc_now
 
 
@@ -75,7 +80,11 @@ class UsageTrackingService:
         return cursor.rowcount > 0
 
     def record_capacity(self, provider: str, capacity: dict[str, Any]) -> None:
-        fetched_at = str(capacity.get("fetchedAt") or utc_now())
+        observed = _parse_time(str(capacity.get("fetchedAt") or utc_now()))
+        if observed is None:
+            return
+        fetched_at = _format_time(observed)
+        hour_at = _format_time(observed.replace(minute=0, second=0, microsecond=0))
         for key, kind in (("fiveHour", "five_hour"), ("weekly", "weekly")):
             window = capacity.get(key)
             if not isinstance(window, dict):
@@ -87,29 +96,58 @@ class UsageTrackingService:
             reset_time = _parse_time(resets_at)
             if reset_time is None:
                 continue
-            start_at = _format_time(reset_time - timedelta(minutes=minutes))
+            start_time = reset_time - timedelta(minutes=minutes)
+            start_at = _format_time(start_time)
             used_percent = window.get("usedPercent")
-            self.db.execute(
-                """
-                INSERT INTO usage_windows(provider, window_kind, window_minutes, start_at, resets_at, used_percent, fetched_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(provider, window_kind) DO UPDATE SET
-                  window_minutes = excluded.window_minutes,
-                  start_at = excluded.start_at,
-                  resets_at = excluded.resets_at,
-                  used_percent = excluded.used_percent,
-                  fetched_at = excluded.fetched_at
-                """,
-                (
-                    provider,
-                    kind,
-                    minutes,
-                    start_at,
-                    _format_time(reset_time),
-                    float(used_percent) if isinstance(used_percent, (int, float)) else None,
-                    fetched_at,
-                ),
+            valid_percent = (
+                isinstance(used_percent, (int, float)) and not isinstance(used_percent, bool)
+                and math.isfinite(used_percent) and 0 <= used_percent <= 100
             )
+            with self.db.transaction():
+                self._record_capacity_window(
+                    provider, kind, minutes, start_at, _format_time(reset_time), fetched_at,
+                    float(used_percent) if valid_percent else None,
+                )
+                if valid_percent and start_time <= observed < reset_time:
+                    self.db.execute(
+                        """
+                        INSERT OR IGNORE INTO usage_capacity_samples
+                            (provider, window_kind, resets_at, hour_at, observed_at, remaining_percent)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (provider, kind, _format_time(reset_time), hour_at, fetched_at, 100.0 - used_percent),
+                    )
+
+    def _record_capacity_window(self, provider: str, kind: str, minutes: int, start_at: str,
+                                resets_at: str, fetched_at: str, used_percent: float | None) -> None:
+        self.db.execute(
+            "DELETE FROM usage_capacity_samples WHERE provider = ? AND window_kind = ? AND resets_at <> ?",
+            (provider, kind, resets_at),
+        )
+        self.db.execute(
+            """
+            INSERT INTO usage_windows(provider, window_kind, window_minutes, start_at, resets_at, used_percent, fetched_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(provider, window_kind) DO UPDATE SET
+              window_minutes = excluded.window_minutes,
+              start_at = excluded.start_at,
+              resets_at = excluded.resets_at,
+              used_percent = excluded.used_percent,
+              fetched_at = excluded.fetched_at
+            """,
+            (provider, kind, minutes, start_at, resets_at, used_percent, fetched_at),
+        )
+
+    def capacity_history(self, provider: str, kind: str, resets_at: str | None) -> list[dict[str, Any]]:
+        reset = _parse_time(resets_at) if isinstance(resets_at, str) else None
+        if reset is None:
+            return []
+        rows = self.db.fetchall(
+            """SELECT observed_at, remaining_percent FROM usage_capacity_samples
+               WHERE provider = ? AND window_kind = ? AND resets_at = ? ORDER BY hour_at""",
+            (provider, kind, _format_time(reset)),
+        )
+        return [{"observedAt": row["observed_at"], "remainingPercent": row["remaining_percent"]} for row in rows]
 
     def breakdown(self, provider: str, now: datetime | None = None) -> dict[str, Any]:
         current_time = now or datetime.now(timezone.utc)
@@ -185,6 +223,25 @@ class UsageTrackingService:
             "projects": [_group_output(row, "project") for row in projects],
             "chats": [_group_output(row, "chat") for row in chats],
         }
+
+
+async def run_hourly_capacity_sampler(sample: Callable[[], Awaitable[dict]]) -> None:
+    """Sample once per hour while the daemon is up; never backfill downtime."""
+    logger = logging.getLogger(__name__)
+    while True:
+        now = datetime.now(timezone.utc)
+        next_hour = now.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+        await asyncio.sleep((next_hour - now).total_seconds())
+        try:
+            await sample()
+        except AppError as exc:
+            # Retry transient transport failures at the next scheduled hour only.
+            logger.warning("Hourly capacity sample failed: %s", exc.code)
+            if exc.code not in {"app_server_timeout", "app_server_closed", "app_server_not_running", "usage_unavailable"}:
+                return
+        except Exception:
+            logger.exception("Hourly capacity sampling stopped")
+            return
 
 
 def _token_count(value: Any) -> int:

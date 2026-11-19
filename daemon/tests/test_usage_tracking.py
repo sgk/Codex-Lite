@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import asyncio
+from types import SimpleNamespace
 
 import pytest
 
 from codex_lite_daemon.app_services import AppServerUsageService
 from codex_lite_daemon.db import Database
+from codex_lite_daemon.errors import AppError
+from codex_lite_daemon import usage_tracking
 from codex_lite_daemon.usage_tracking import UsageTrackingService
 
 
@@ -166,4 +170,66 @@ async def test_capacity_response_includes_observed_breakdown(tmp_path) -> None:
     result = await AppServerUsageService(FakeAppServer(), usage_tracking=tracker).read_capacity()
     assert result["breakdown"]["fiveHour"] is not None
     assert result["breakdown"]["weekly"] is not None
+    assert result["fiveHour"]["history"] == [{"observedAt": iso(datetime.fromisoformat(result["fetchedAt"])), "remainingPercent": 90}]
+    assert result["weekly"]["history"][0]["remainingPercent"] == 75
+    sampled = await AppServerUsageService(FakeAppServer(), usage_tracking=tracker).read_capacity(sample_only=True)
+    assert "history" not in sampled["weekly"] and "breakdown" not in sampled
     db.close()
+
+
+def test_capacity_history_deduplicates_hours_persists_and_resets_independently(tmp_path) -> None:
+    db, tracker = create_tracker(tmp_path)
+    now = datetime(2026, 9, 21, 12, 15, tzinfo=timezone.utc)
+    five_reset = now + timedelta(hours=2)
+    week_reset = now + timedelta(days=3)
+
+    def record(at, used, five=five_reset):
+        tracker.record_capacity("openai", {
+            "fetchedAt": iso(at),
+            "fiveHour": {"windowMinutes": 300, "resetsAt": iso(five), "usedPercent": used},
+            "weekly": {"windowMinutes": 10080, "resetsAt": iso(week_reset), "usedPercent": used},
+        })
+
+    record(now, 10)
+    record(now + timedelta(minutes=30), 20)
+    next_hour = now + timedelta(minutes=45)
+    record(next_hour, 30)
+    db.close()
+    db = Database(tmp_path / "usage.sqlite")
+    tracker = UsageTrackingService(db)
+    expected = [
+        {"observedAt": iso(now), "remainingPercent": 90},
+        {"observedAt": iso(next_hour), "remainingPercent": 70},
+    ]
+    assert tracker.capacity_history("openai", "five_hour", iso(five_reset)) == expected
+    new_five = five_reset + timedelta(hours=5)
+    record(five_reset, 5, new_five)
+    assert tracker.capacity_history("openai", "five_hour", iso(five_reset)) == []
+    assert tracker.capacity_history("openai", "five_hour", iso(new_five)) == [
+        {"observedAt": iso(five_reset), "remainingPercent": 95},
+    ]
+    assert tracker.capacity_history("openai", "weekly", iso(week_reset)) == expected + [
+        {"observedAt": iso(five_reset), "remainingPercent": 95},
+    ]
+    record(week_reset, 50, new_five)  # Already expired: do not record a point.
+    assert len(tracker.capacity_history("openai", "weekly", iso(week_reset))) == 3
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_hourly_sampler_waits_until_clock_hour_and_stops_on_non_transient_error(monkeypatch) -> None:
+    times = iter([
+        datetime(2026, 9, 21, 12, 15, tzinfo=timezone.utc),
+        datetime(2026, 9, 21, 13, 0, 2, tzinfo=timezone.utc),
+    ])
+    waits = []
+    async def sleep(seconds):
+        waits.append(seconds)
+    async def sample():
+        if len(waits) == 1:
+            raise AppError("app_server_timeout", "transient", 504)
+        raise AppError("app_server_error", "account not authenticated", 502)
+    monkeypatch.setattr(usage_tracking, "datetime", SimpleNamespace(now=lambda _: next(times)))
+    monkeypatch.setattr(usage_tracking, "asyncio", SimpleNamespace(sleep=sleep))
+    await asyncio.wait_for(usage_tracking.run_hourly_capacity_sampler(sample), timeout=1)
+    assert waits == [2700, 3598]

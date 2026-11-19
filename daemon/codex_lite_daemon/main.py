@@ -39,7 +39,7 @@ from .runner.codex_runner import CodexRunner
 from .runner.fake_runner import FakeRunner
 from .services import ChatService, MessageService, ProjectService
 from .transcript_import import TranscriptImportService
-from .usage_tracking import UsageTrackingService
+from .usage_tracking import UsageTrackingService, run_hourly_capacity_sampler
 from .thread_diagnostics import thread_snapshot
 
 
@@ -89,12 +89,20 @@ def create_app(config: Config | None = None) -> Starlette:
         scheduler_stop = asyncio.Event()
         scheduler_task: asyncio.Task | None = None
         maintenance_task: asyncio.Task | None = None
+        capacity_task: asyncio.Task | None = None
         try:
             scheduler_task = asyncio.create_task(run_automation_scheduler(automations, automation_runner, scheduler_stop))
             maintenance_task = asyncio.create_task(run_history_maintenance(db, scheduler_stop))
+            if use_app_server:
+                capacity_task = asyncio.create_task(
+                    run_hourly_capacity_sampler(lambda: app_usage.read_capacity(sample_only=True))
+                )
             yield
         finally:
             scheduler_stop.set()
+            if capacity_task is not None:
+                capacity_task.cancel()
+                await asyncio.gather(capacity_task, return_exceptions=True)
             if scheduler_task is not None:
                 scheduler_task.cancel()
                 try:

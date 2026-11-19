@@ -1,4 +1,5 @@
 import "./style.css";
+import { usageChart } from "./usage-chart.js";
 import { initializeApp } from "firebase/app";
 import { getAuth, GoogleAuthProvider, onAuthStateChanged, signInWithPopup, signOut, type User } from "firebase/auth";
 import {
@@ -1708,8 +1709,10 @@ function applyUsage(usage: Record<string, unknown> | undefined, error: string): 
   const isDeepSeek = provider === "deepseek";
   elements.usagePanel.classList.toggle("deepseek", isDeepSeek);
   elements.usageProvider.textContent = provider ? `提供元: ${provider === "deepseek" ? "DeepSeek" : "OpenAI / Codex"}` : "提供元: 取得不可";
-  applyUsageWindow(elements.usageFiveText, elements.usageFiveBar, elements.usageFiveStart, elements.usageFiveEnd, usage && isObject(usage.fiveHour) ? usage.fiveHour : undefined, error);
-  applyUsageWindow(elements.usageWeekText, elements.usageWeekBar, elements.usageWeekStart, elements.usageWeekEnd, usage && isObject(usage.weekly) ? usage.weekly : undefined, error);
+  const fetchedAt = Date.parse(text(usage?.fetchedAt));
+  const observedAt = Number.isFinite(fetchedAt) ? fetchedAt : Date.now();
+  applyUsageWindow(elements.usageFiveText, elements.usageFiveBar, elements.usageFiveStart, elements.usageFiveEnd, usage && isObject(usage.fiveHour) ? usage.fiveHour : undefined, error, observedAt);
+  applyUsageWindow(elements.usageWeekText, elements.usageWeekBar, elements.usageWeekStart, elements.usageWeekEnd, usage && isObject(usage.weekly) ? usage.weekly : undefined, error, observedAt);
   const breakdown = usage && isObject(usage.breakdown) ? usage.breakdown : undefined;
   applyUsageBreakdownWindow(elements.usageFiveTokens, elements.usageFiveProjects, breakdown && isObject(breakdown.fiveHour) ? breakdown.fiveHour : undefined);
   applyUsageBreakdownWindow(elements.usageWeekTokens, elements.usageWeekProjects, breakdown && isObject(breakdown.weekly) ? breakdown.weekly : undefined);
@@ -1761,30 +1764,54 @@ function formatTokenCount(value: number): string {
   return value.toLocaleString();
 }
 
-function applyUsageWindow(label: HTMLElement, bar: HTMLElement, startLabel: HTMLElement, endLabel: HTMLElement, window: Record<string, unknown> | undefined, error: string): void {
+function applyUsageWindow(label: HTMLElement, bar: HTMLElement, startLabel: HTMLElement, endLabel: HTMLElement, window: Record<string, unknown> | undefined, error: string, observedAt: number): void {
+  const track = bar.parentElement;
+  track?.querySelectorAll(".usage-plot, .usage-sample").forEach((item) => item.remove());
+  bar.hidden = true;
+  startLabel.textContent = "";
+  endLabel.textContent = "";
   if (!window) {
     label.textContent = error ? "取得不可" : "未取得";
-    startLabel.textContent = "";
-    endLabel.textContent = "";
-    bar.hidden = true;
-    bar.parentElement?.classList.remove("available");
     return;
   }
   const used = typeof window.usedPercent === "number" ? Math.max(0, Math.min(100, window.usedPercent)) : 0;
   const remaining = Math.max(0, Math.min(100, typeof window.remainingPercent === "number" ? window.remainingPercent : 100 - used));
   const reset = text(window.resetsAt);
   label.textContent = `残り ${remaining.toFixed(0)}%（使用 ${used.toFixed(0)}%）${reset ? ` リセット ${formatUsageTime(new Date(reset))}` : ""}`;
-  const resetAt = new Date(reset).getTime();
-  const windowMinutes = typeof window.windowMinutes === "number" ? window.windowMinutes : 0;
-  const startAt = resetAt - windowMinutes * 60_000;
-  const elapsed = resetAt > startAt ? Math.max(0, Math.min(100, ((Date.now() - startAt) / (resetAt - startAt)) * 100)) : 0;
+  const chart = usageChart(window, observedAt);
+  if (!chart) return;
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.classList.add("usage-plot");
+  svg.setAttribute("viewBox", "0 0 100 100");
+  svg.setAttribute("preserveAspectRatio", "none");
+  svg.setAttribute("aria-hidden", "true");
+  const line = (points: string, color: string, width: string) => {
+    const path = document.createElementNS(svg.namespaceURI, "polyline");
+    path.setAttribute("points", points);
+    path.setAttribute("fill", "none");
+    path.setAttribute("stroke", color);
+    path.setAttribute("stroke-width", width);
+    path.setAttribute("vector-effect", "non-scaling-stroke");
+    path.setAttribute("stroke-linecap", "round");
+    svg.append(path);
+  };
+  line("0,0 100,100", "#aab4c3", "1.2");
+  line(chart.history.map(({ x, y }) => `${x},${y}`).join(" "), "steelblue", "1.5");
+  track?.prepend(svg);
+  for (const point of chart.history) {
+    const sample = document.createElement("i");
+    sample.className = "usage-sample";
+    sample.style.left = `${point.x}%`;
+    sample.style.top = `${point.y}%`;
+    track?.insertBefore(sample, bar);
+  }
   bar.hidden = false;
-  bar.parentElement?.classList.add("available");
-  bar.style.left = `${elapsed}%`;
-  bar.style.bottom = `${remaining}%`;
+  bar.dataset.pace = chart.pace;
+  bar.style.left = `${chart.current.x}%`;
+  bar.style.top = `${chart.current.y}%`;
   bar.title = `現在: 残り ${remaining.toFixed(0)}%`;
-  startLabel.textContent = Number.isFinite(startAt) ? formatUsageTime(new Date(startAt)) : "";
-  endLabel.textContent = Number.isFinite(resetAt) ? formatUsageTime(new Date(resetAt)) : "";
+  startLabel.textContent = formatUsageTime(new Date(chart.start));
+  endLabel.textContent = formatUsageTime(new Date(chart.reset));
 }
 
 function formatUsageTime(value: Date): string {

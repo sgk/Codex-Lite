@@ -237,6 +237,7 @@ public partial class MainWindow : Window
     private DateTimeOffset _nextBackgroundMessagePollAt = DateTimeOffset.MinValue;
     private DateTimeOffset _nextChatTreePollAt = DateTimeOffset.MinValue;
     private UsageWindowDto? _fiveHourUsageWindow;
+    private DateTimeOffset? _usageObservedAt;
     private UsageWindowDto? _weeklyUsageWindow;
     private CodexCreditsDto? _codexCredits;
     private DeepSeekBalanceDto? _deepSeekBalance;
@@ -1595,9 +1596,7 @@ public partial class MainWindow : Window
                 RemoteSyncProgressBar.IsIndeterminate = false;
                 RemoteSyncProgressBar.Value = 100;
                 RemoteSyncProgressBar.Visibility = Visibility.Visible;
-                RemoteSyncDetailText.Text = progress.RecordsSkipped > 0
-                    ? $"変更分をWebへ反映しました（{progress.RecordsSkipped}件は未変更のため省略）。"
-                    : $"{progress.ProjectsTotal} プロジェクト・{progress.ChatsTotal} チャットをWebへ反映しました。";
+                RemoteSyncDetailText.Text = progress.RecordsWritten > 0 ? "変更分をWebへ反映しました。" : "";
                 break;
             case "listener_failed":
             case "failed":
@@ -3315,6 +3314,7 @@ public partial class MainWindow : Window
             }
             _fiveHourUsageWindow = usage?.FiveHour;
             _weeklyUsageWindow = usage?.Weekly;
+            _usageObservedAt = ParseUsageTime(usage?.FetchedAt);
             _codexCredits = usage?.CodexCredits;
             _deepSeekBalance = usage?.DeepSeekBalance;
             ApplyUsageBreakdown(usage?.Breakdown);
@@ -3599,11 +3599,11 @@ public partial class MainWindow : Window
 
     private void RedrawUsageGraphs()
     {
-        DrawUsageGraph(FiveHourUsageGraph, _fiveHourUsageWindow);
-        DrawUsageGraph(WeeklyUsageGraph, _weeklyUsageWindow);
+        DrawUsageGraph(FiveHourUsageGraph, _fiveHourUsageWindow, _usageObservedAt);
+        DrawUsageGraph(WeeklyUsageGraph, _weeklyUsageWindow, _usageObservedAt);
     }
 
-    private static void DrawUsageGraph(Canvas canvas, UsageWindowDto? window)
+    private static void DrawUsageGraph(Canvas canvas, UsageWindowDto? window, DateTimeOffset? observedAt)
     {
         canvas.Children.Clear();
         var width = canvas.ActualWidth;
@@ -3637,7 +3637,6 @@ public partial class MainWindow : Window
 
         AddLine(canvas, x0, y1, x1, y0, "#AAB4C3", 1.2);
 
-        var now = DateTimeOffset.Now;
         var resetsAt = ParseUsageTime(window.ResetsAt);
         var startAt = resetsAt?.AddMinutes(-window.WindowMinutes);
         if (resetsAt is null || startAt is null)
@@ -3647,14 +3646,35 @@ public partial class MainWindow : Window
         }
 
         var totalSeconds = Math.Max(1, (resetsAt.Value - startAt.Value).TotalSeconds);
-        var elapsedRatio = Math.Clamp((now - startAt.Value).TotalSeconds / totalSeconds, 0, 1);
+        double TimeRatio(DateTimeOffset time) =>
+            Math.Clamp((time - startAt.Value).TotalSeconds / totalSeconds, 0, 1);
+        var elapsedRatio = TimeRatio(observedAt ?? DateTimeOffset.Now);
         var remainingRatio = Math.Clamp(window.RemainingPercent / 100.0, 0, 1);
         var currentX = x0 + plotWidth * elapsedRatio;
         var currentY = y0 - plotHeight * remainingRatio;
 
         AddLine(canvas, currentX, y1, currentX, y0, "#D0D5DD", 1, dash: true);
         AddLine(canvas, x0, currentY, currentX, currentY, "#D0D5DD", 1, dash: true);
-        AddPoint(canvas, currentX, currentY);
+        var history = new System.Windows.Shapes.Polyline
+        {
+            Stroke = System.Windows.Media.Brushes.SteelBlue,
+            StrokeThickness = 1.5,
+        };
+        foreach (var sample in window.History ?? [])
+        {
+            if (ParseUsageTime(sample.ObservedAt) is not { } time || time < startAt.Value || time >= resetsAt.Value)
+                continue;
+            history.Points.Add(new System.Windows.Point(x0 + plotWidth * TimeRatio(time),
+                y0 - plotHeight * Math.Clamp(sample.RemainingPercent / 100, 0, 1)));
+        }
+        canvas.Children.Add(history);
+        foreach (var point in history.Points)
+            AddPoint(canvas, point.X, point.Y, System.Windows.Media.Brushes.SteelBlue, 3);
+
+        var pace = remainingRatio - (1 - elapsedRatio);
+        var marker = pace > 1e-9 ? System.Windows.Media.Brushes.ForestGreen
+            : pace < -1e-9 ? System.Windows.Media.Brushes.Firebrick : System.Windows.Media.Brushes.DodgerBlue;
+        AddPoint(canvas, currentX, currentY, marker, 9);
 
         AddText(canvas, FormatUsageAxisTime(startAt.Value), x0, y0 + 5, "#667085", 10);
         AddText(canvas, FormatUsageAxisTime(resetsAt.Value), Math.Max(left, x1 - 54), y0 + 5, "#667085", 10);
@@ -3697,15 +3717,13 @@ public partial class MainWindow : Window
         canvas.Children.Add(line);
     }
 
-    private static void AddPoint(Canvas canvas, double x, double y)
+    private static void AddPoint(Canvas canvas, double x, double y, System.Windows.Media.Brush color, double size)
     {
         var ellipse = new System.Windows.Shapes.Ellipse
         {
-            Width = 9,
-            Height = 9,
-            Fill = System.Windows.Media.Brushes.White,
-            Stroke = System.Windows.Media.Brushes.DodgerBlue,
-            StrokeThickness = 2
+            Width = size,
+            Height = size,
+            Fill = color,
         };
         Canvas.SetLeft(ellipse, x - ellipse.Width / 2);
         Canvas.SetTop(ellipse, y - ellipse.Height / 2);

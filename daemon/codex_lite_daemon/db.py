@@ -151,6 +151,17 @@ CREATE TABLE IF NOT EXISTS usage_windows (
   PRIMARY KEY(provider, window_kind)
 );
 
+CREATE TABLE IF NOT EXISTS usage_capacity_samples (
+  provider TEXT NOT NULL,
+  window_kind TEXT NOT NULL,
+  resets_at TEXT NOT NULL,
+  hour_at TEXT NOT NULL,
+  observed_at TEXT NOT NULL,
+  remaining_percent REAL NOT NULL CHECK(remaining_percent BETWEEN 0 AND 100),
+  PRIMARY KEY(provider, window_kind, hour_at),
+  FOREIGN KEY(provider, window_kind) REFERENCES usage_windows(provider, window_kind) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS automations (
   id TEXT PRIMARY KEY,
   project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
