@@ -23,15 +23,17 @@ import { messageReadState } from "../../shared/src/unread.js";
 import { renderMarkdown } from "./markdown.js";
 import { retryComposerTarget } from "./conversation-behavior.js";
 
-const buildInfo = document.getElementById("build-info");
-if (buildInfo) {
+const buildInfoElements = document.querySelectorAll<HTMLElement>("#build-info, #settings-build-info");
+if (buildInfoElements.length) {
   const builtAt = new Date(__CODEX_LITE_BUILD_DATE__);
   const formattedDate = new Intl.DateTimeFormat("ja-JP", {
     dateStyle: "short",
     timeStyle: "short",
   }).format(builtAt);
-  buildInfo.textContent = `${__CODEX_LITE_REVISION__}\n${formattedDate}`;
-  buildInfo.title = `revision ${__CODEX_LITE_REVISION__} / build ${__CODEX_LITE_BUILD_DATE__}`;
+  for (const buildInfo of buildInfoElements) {
+    buildInfo.textContent = `${__CODEX_LITE_REVISION__}\n${formattedDate}`;
+    buildInfo.title = `revision ${__CODEX_LITE_REVISION__} / build ${__CODEX_LITE_BUILD_DATE__}`;
+  }
 }
 
 if ("serviceWorker" in navigator) {
