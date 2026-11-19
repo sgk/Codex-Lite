@@ -88,8 +88,12 @@ let renderedTreeSignature = "";
 let renderedConversationSignature = "";
 let renderedConversationSelection = "";
 let selectedHistoryKey = "";
+let selectedHistoryChat = "";
 let selectedHistorySignature = "";
 let selectedHistoryEntries: HistoryEntry[] = [];
+const HISTORY_PAGE_SIZE = 30;
+let visibleHistoryCount = HISTORY_PAGE_SIZE;
+let oldestRenderedHistoryId: unknown;
 let historyLoadVersion = 0;
 let historyScrollVersion = 0;
 let activeApproval: { runId: string; requestId: string; summary: string } | undefined;
@@ -202,6 +206,18 @@ document.addEventListener("keydown", (event) => {
   stopHistoryEndFollowing();
 });
 new ResizeObserver(() => scheduleHistoryEndFollow()).observe(elements.history);
+const showOlderHistory = byId<HTMLButtonElement>("show-older-history");
+showOlderHistory.addEventListener("click", () => {
+  const { conversationBody: body, history } = elements;
+  const previousStart = Math.max(0, selectedHistoryEntries.length - visibleHistoryCount);
+  const anchorSelector = `[data-history-index="${previousStart}"]`;
+  const previousTop = history.querySelector(anchorSelector)?.getBoundingClientRect().top;
+  stopHistoryEndFollowing();
+  visibleHistoryCount += HISTORY_PAGE_SIZE;
+  renderConversationHistory();
+  const anchor = history.querySelector(anchorSelector);
+  if (previousTop !== undefined && anchor) body.scrollTop += anchor.getBoundingClientRect().top - previousTop;
+});
 elements.cancelRun.addEventListener("click", () => void cancelActiveRun());
 elements.usageRefresh.addEventListener("click", () => void refreshRuntime(true));
 elements.model.addEventListener("change", () => void runtimeSettingChanged());
@@ -817,14 +833,16 @@ function markChatRead(deviceId: string, chatId: string): void {
 function syncSelectedHistorySubscription(): void {
   const selectedChat = selectedChats(elements.project.value).find((item) => item.id === elements.chat.value);
   const generation = selectedChat ? text(selectedChat.data().historyGeneration) : "";
-  const desiredKey = user && elements.device.value && elements.chat.value
-    ? `${elements.device.value}\n${elements.chat.value}\n${generation || "@pending"}`
-    : "";
+  const historyChat = user && elements.device.value && elements.chat.value ? `${elements.device.value}\n${elements.chat.value}` : "";
+  const desiredKey = historyChat ? `${historyChat}\n${generation || "@pending"}` : "";
   if (desiredKey === selectedHistoryKey) return;
   const loadVersion = ++historyLoadVersion;
   selectedHistoryKey = desiredKey;
-  selectedHistorySignature = "";
-  selectedHistoryEntries = [];
+  if (historyChat !== selectedHistoryChat || !generation) {
+    selectedHistoryChat = historyChat;
+    selectedHistorySignature = "";
+    selectedHistoryEntries = [];
+  }
   setHistoryLoading(Boolean(desiredKey && generation));
   if (!user || !desiredKey || !selectedChat || !generation) return;
   const chunkIds = Array.isArray(selectedChat.data().historyChunkIds)
@@ -859,8 +877,10 @@ async function loadSelectedHistoryChunks(
     const ordered = [...chunkDocs].sort((left, right) => number(left.data().index) - number(right.data().index));
     const nextSignature = ordered.map((chunk) => `${chunk.id}:${text(chunk.data().hash)}`).join("|");
     if (nextSignature !== selectedHistorySignature) {
-      selectedHistoryEntries = parseHistoryChunk(ordered.map((chunk) => text(chunk.data().payload)).join(""))
+      const entries = parseHistoryChunk(ordered.map((chunk) => text(chunk.data().payload)).join(""))
         .filter(isHistoryEntry);
+      selectedHistoryEntries = sortConversationTimeline(entries.map((entry, sourceOrder) => ({ entry, createdAt: entry.createdAt, sourceOrder })))
+        .map(({ entry }) => entry);
       selectedHistorySignature = nextSignature;
       reconcileOptimisticHistory(elements.device.value);
       renderedConversationSignature = "";
@@ -910,11 +930,17 @@ function renderConversationHeader(): void {
   const accepted = optimistic.filter((item) => item.state === "accepted");
   const queued = optimistic.filter((item) => item.state !== "accepted");
   const conversationSelection = `${elements.device.value}:${elements.project.value}:${elements.chat.value}`;
-  const conversationSignature = `${elements.device.value}:${elements.project.value}:${elements.chat.value}:${selectedHistorySignature}:${chat ? `${text(chat.data().historyRevision)}:${number(chat.data().historyItemCount)}` : ""}:${accepted.map((item) => item.id).join(",")}`;
+  const conversationSignature = `${conversationSelection}:${selectedHistorySignature}:${accepted.map((item) => item.id).join(",")}`;
   if (conversationSignature !== renderedConversationSignature) {
     const selectionChanged = conversationSelection !== renderedConversationSelection;
     const previousOffset = elements.conversationBody.scrollTop;
     const position = historyUpdatePosition(selectionChanged, isConversationHistoryNearEnd(), historyFollowingEnd);
+    if (selectionChanged) {
+      visibleHistoryCount = HISTORY_PAGE_SIZE;
+    } else if (position === "preserve" && typeof oldestRenderedHistoryId === "string") {
+      const index = selectedHistoryEntries.findIndex((entry) => entry.id === oldestRenderedHistoryId);
+      if (index >= 0) visibleHistoryCount = Math.max(visibleHistoryCount, selectedHistoryEntries.length - index);
+    }
     renderedConversationSelection = conversationSelection;
     renderedConversationSignature = conversationSignature;
     renderConversationHistory();
@@ -926,6 +952,8 @@ function renderConversationHeader(): void {
 
 function renderConversationHistory(): void {
   elements.history.replaceChildren();
+  showOlderHistory.hidden = true;
+  oldestRenderedHistoryId = undefined;
   const chat = selectedChats(elements.project.value).find((item) => item.id === elements.chat.value);
   const accepted = selectedOptimisticInstructions().filter((item) => item.state === "accepted");
   if (!chat) {
@@ -941,12 +969,16 @@ function renderConversationHistory(): void {
     elements.history.append(paragraph("このチャットの履歴はまだ同期されていません。", "empty muted"));
     return;
   }
-  appendConversationTimeline(entries, accepted);
+  const start = Math.max(0, entries.length - visibleHistoryCount);
+  showOlderHistory.hidden = start === 0;
+  oldestRenderedHistoryId = entries[start]?.id;
+  appendConversationTimeline(entries.slice(start), accepted, start);
 }
 
 function appendConversationTimeline(
   entries: HistoryEntry[],
   accepted: (typeof optimisticInstructions),
+  historyStart = 0,
 ): void {
   const timeline = sortConversationTimeline([
     ...entries.map((value, sourceOrder) => ({ type: "history" as const, value, createdAt: value.createdAt, sourceOrder })),
@@ -960,6 +992,7 @@ function appendConversationTimeline(
     const entry = item.value;
     const kind = historyKind(entry);
     const message = div(`message ${entry.role} ${kind}`);
+    message.dataset.historyIndex = String(historyStart + item.sourceOrder);
     const meta = document.createElement("div");
     meta.className = "message-meta";
     meta.textContent = entry.role === "user" ? "あなた" : `Codex · ${historyKindLabel(kind)}`;
@@ -1525,8 +1558,12 @@ function stopSubscriptions(): void {
   renderedConversationSignature = "";
   renderedConversationSelection = "";
   selectedHistoryKey = "";
+  selectedHistoryChat = "";
   selectedHistorySignature = "";
   selectedHistoryEntries = [];
+  visibleHistoryCount = HISTORY_PAGE_SIZE;
+  oldestRenderedHistoryId = undefined;
+  showOlderHistory.hidden = true;
   historyLoadVersion += 1;
   historyScrollVersion += 1;
   composerDraftContext = "";
