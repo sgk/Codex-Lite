@@ -40,9 +40,9 @@ public partial class MainWindow : Window
 {
     private const string StartingResponseText = "送信中...";
     private const string WaitingForResponseText = "応答待ち...";
-    private const int InitialMessagePageSize = 30;
+    private const int InitialMessagePageSize = 20;
     private const int BackgroundMessagePageSize = 200;
-    private const int OlderMessagePageSize = 100;
+    private const int OlderMessagePageSize = 30;
     private const double UnloadedHistoryIndicatorHeight = 64;
     private const string HistorySpacerMessageId = "local-history-spacer";
     private static readonly TimeSpan ExternalProcessingWindow = TimeSpan.FromMinutes(30);
@@ -4721,15 +4721,31 @@ public partial class MainWindow : Window
             {
                 return;
             }
-            // A newest-page poll must not resurrect an older-page indicator
-            // after the user has already loaded all preceding pages.
-            _hasMoreOlderMessages = LoadedHistoryMessageCount() == 0
-                ? page?.HasMoreBefore ?? false
-                : _hasMoreOlderMessages && (page?.HasMoreBefore ?? true);
+            var incomingMessages = OrderMessages(page?.Messages ?? []).ToList();
+            var oldestLoaded = _messages.FirstOrDefault(IsRealHistoryMessage);
+            if (oldestLoaded is null)
+            {
+                _hasMoreOlderMessages = page?.HasMoreBefore == true || incomingMessages.Count > InitialMessagePageSize;
+                incomingMessages = incomingMessages.TakeLast(InitialMessagePageSize).ToList();
+            }
+            else if (_hasMoreOlderMessages)
+            {
+                // Refresh the loaded range and its tail without filling the older pages.
+                var oldestLoadedAt = MessageCreatedAt(oldestLoaded);
+                var boundary = incomingMessages.FindIndex(message => message.Id == oldestLoaded.Id);
+                if (boundary >= 0)
+                {
+                    incomingMessages.RemoveRange(0, boundary);
+                }
+                else
+                {
+                    incomingMessages.RemoveAll(message => MessageCreatedAt(message) < oldestLoadedAt);
+                }
+            }
             _messageTotalCount = page?.TotalCount ?? _messageTotalCount;
 
             var shouldFollowNewMessages = IsMessagesScrolledNearEnd();
-            var added = AppendNewMessages(page?.Messages ?? []);
+            var added = AppendNewMessages(incomingMessages);
             if (added > 0)
             {
                 StatusText.Text = $"history updated | +{added} message(s)";
@@ -4760,7 +4776,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private int AppendNewMessages(IEnumerable<MessageDto> messages)
+    private int AppendNewMessages(IEnumerable<MessageDto> orderedMessages)
     {
         using var phase = EnterUiPhase("AppendNewMessages");
         RemoveComposerHint();
@@ -4770,7 +4786,7 @@ public partial class MainWindow : Window
             .Select(MessageSignature)
             .ToHashSet(StringComparer.Ordinal);
         var added = 0;
-        foreach (var message in OrderMessages(messages))
+        foreach (var message in orderedMessages)
         {
             if (existingIds.Contains(message.Id))
             {
