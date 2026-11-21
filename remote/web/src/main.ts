@@ -1768,7 +1768,7 @@ function formatTokenCount(value: number): string {
 
 function applyUsageWindow(label: HTMLElement, bar: HTMLElement, startLabel: HTMLElement, endLabel: HTMLElement, window: Record<string, unknown> | undefined, error: string, observedAt: number): void {
   const track = bar.parentElement;
-  track?.querySelectorAll(".usage-plot, .usage-sample").forEach((item) => item.remove());
+  track?.querySelectorAll(".usage-plot, .usage-sample, .usage-history-note").forEach((item) => item.remove());
   bar.hidden = true;
   startLabel.textContent = "";
   endLabel.textContent = "";
@@ -1806,6 +1806,12 @@ function applyUsageWindow(label: HTMLElement, bar: HTMLElement, startLabel: HTML
     sample.style.left = `${point.x}%`;
     sample.style.top = `${point.y}%`;
     track?.insertBefore(sample, bar);
+  }
+  if (chart.history.length < 2) {
+    const note = document.createElement("div");
+    note.className = "usage-history-note";
+    note.textContent = `残量履歴を記録中（${chart.history.length}件）`;
+    track?.append(note);
   }
   bar.hidden = false;
   bar.dataset.pace = chart.pace;

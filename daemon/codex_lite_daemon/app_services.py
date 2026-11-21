@@ -427,12 +427,15 @@ class AppServerUsageService:
             "fetchedAt": utc_now(),
         }
         if self.usage_tracking is not None:
-            self.usage_tracking.record_capacity(provider, result)
+            cycle_ends = self.usage_tracking.record_capacity(provider, result)
             if not sample_only:
                 for key, kind in (("fiveHour", "five_hour"), ("weekly", "weekly")):
                     window = result[key]
                     if window is not None:
-                        window["history"] = self.usage_tracking.capacity_history(provider, kind, window["resetsAt"])
+                        window["history"] = self.usage_tracking.capacity_history(provider, kind, cycle_ends.get(key))
+                        # Plot the current value and history against the same cycle.
+                        if key in cycle_ends:
+                            window["resetsAt"] = cycle_ends[key]
                 result["breakdown"] = self.usage_tracking.breakdown(provider)
         return result
 

@@ -177,6 +177,33 @@ async def test_capacity_response_includes_observed_breakdown(tmp_path) -> None:
     db.close()
 
 
+@pytest.mark.asyncio
+async def test_capacity_response_keeps_history_when_provider_reset_moves_by_one_second(tmp_path, monkeypatch) -> None:
+    db, tracker = create_tracker(tmp_path)
+    now = datetime(2026, 11, 21, 8, tzinfo=timezone.utc)
+    reset = datetime(2026, 11, 26, 23, 5, 27, tzinfo=timezone.utc)
+    tracker.record_capacity("openai", {
+        "fetchedAt": iso(now - timedelta(hours=1)),
+        "weekly": {"windowMinutes": 10080, "resetsAt": iso(reset), "usedPercent": 12},
+    })
+    monkeypatch.setattr("codex_lite_daemon.app_services.utc_now", lambda: iso(now))
+
+    class JitteredAppServer:
+        async def request(self, method):
+            assert method == "account/rateLimits/read"
+            return {"rateLimits": {"secondary": {
+                "windowDurationMins": 10080, "resetsAt": int(reset.timestamp()) - 1, "usedPercent": 14,
+            }}}
+
+    result = await AppServerUsageService(JitteredAppServer(), usage_tracking=tracker).read_capacity()
+    assert result["weekly"]["resetsAt"] == iso(reset)
+    assert result["weekly"]["history"] == [
+        {"observedAt": iso(now - timedelta(hours=1)), "remainingPercent": 88},
+        {"observedAt": iso(now), "remainingPercent": 86},
+    ]
+    db.close()
+
+
 def test_capacity_history_deduplicates_hours_persists_and_resets_independently(tmp_path) -> None:
     db, tracker = create_tracker(tmp_path)
     now = datetime(2026, 9, 21, 12, 15, tzinfo=timezone.utc)
@@ -191,9 +218,9 @@ def test_capacity_history_deduplicates_hours_persists_and_resets_independently(t
         })
 
     record(now, 10)
-    record(now + timedelta(minutes=30), 20)
+    record(now + timedelta(minutes=30), 20, five_reset + timedelta(seconds=1))
     next_hour = now + timedelta(minutes=45)
-    record(next_hour, 30)
+    record(next_hour, 30, five_reset - timedelta(seconds=1))
     db.close()
     db = Database(tmp_path / "usage.sqlite")
     tracker = UsageTrackingService(db)

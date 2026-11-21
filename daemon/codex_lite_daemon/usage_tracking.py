@@ -21,6 +21,7 @@ _TOKEN_FIELDS = (
     "reasoningOutputTokens",
     "totalTokens",
 )
+_RESET_JITTER = timedelta(seconds=5)
 
 
 class UsageTrackingService:
@@ -79,10 +80,11 @@ class UsageTrackingService:
         )
         return cursor.rowcount > 0
 
-    def record_capacity(self, provider: str, capacity: dict[str, Any]) -> None:
+    def record_capacity(self, provider: str, capacity: dict[str, Any]) -> dict[str, str]:
+        cycle_ends: dict[str, str] = {}
         observed = _parse_time(str(capacity.get("fetchedAt") or utc_now()))
         if observed is None:
-            return
+            return cycle_ends
         fetched_at = _format_time(observed)
         hour_at = _format_time(observed.replace(minute=0, second=0, microsecond=0))
         for key, kind in (("fiveHour", "five_hour"), ("weekly", "weekly")):
@@ -96,16 +98,26 @@ class UsageTrackingService:
             reset_time = _parse_time(resets_at)
             if reset_time is None:
                 continue
-            start_time = reset_time - timedelta(minutes=minutes)
-            start_at = _format_time(start_time)
             used_percent = window.get("usedPercent")
             valid_percent = (
                 isinstance(used_percent, (int, float)) and not isinstance(used_percent, bool)
                 and math.isfinite(used_percent) and 0 <= used_percent <= 100
             )
             with self.db.transaction():
+                previous = self.db.fetchone(
+                    "SELECT window_minutes, resets_at FROM usage_windows WHERE provider = ? AND window_kind = ?",
+                    (provider, kind),
+                )
+                if previous is not None and previous["window_minutes"] == minutes:
+                    previous_reset = _parse_time(previous["resets_at"])
+                    # Compare to the cycle's original end, not the latest
+                    # response, so small successive shifts cannot accumulate.
+                    if previous_reset is not None and abs(reset_time - previous_reset) <= _RESET_JITTER:
+                        reset_time = previous_reset
+                start_time = reset_time - timedelta(minutes=minutes)
+                cycle_end = _format_time(reset_time)
                 self._record_capacity_window(
-                    provider, kind, minutes, start_at, _format_time(reset_time), fetched_at,
+                    provider, kind, minutes, _format_time(start_time), cycle_end, fetched_at,
                     float(used_percent) if valid_percent else None,
                 )
                 if valid_percent and start_time <= observed < reset_time:
@@ -115,8 +127,10 @@ class UsageTrackingService:
                             (provider, window_kind, resets_at, hour_at, observed_at, remaining_percent)
                         VALUES (?, ?, ?, ?, ?, ?)
                         """,
-                        (provider, kind, _format_time(reset_time), hour_at, fetched_at, 100.0 - used_percent),
+                        (provider, kind, cycle_end, hour_at, fetched_at, 100.0 - used_percent),
                     )
+                cycle_ends[key] = cycle_end
+        return cycle_ends
 
     def _record_capacity_window(self, provider: str, kind: str, minutes: int, start_at: str,
                                 resets_at: str, fetched_at: str, used_percent: float | None) -> None:

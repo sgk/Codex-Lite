@@ -3670,6 +3670,8 @@ public partial class MainWindow : Window
         canvas.Children.Add(history);
         foreach (var point in history.Points)
             AddPoint(canvas, point.X, point.Y, System.Windows.Media.Brushes.SteelBlue, 3);
+        if (history.Points.Count < 2)
+            AddText(canvas, $"残量履歴を記録中（{history.Points.Count}件）", Math.Max(x0, x1 - 132), y1, "#667085", 10);
 
         var pace = remainingRatio - (1 - elapsedRatio);
         var marker = pace > 1e-9 ? System.Windows.Media.Brushes.ForestGreen
