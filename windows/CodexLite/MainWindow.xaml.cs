@@ -3660,18 +3660,26 @@ public partial class MainWindow : Window
             Stroke = System.Windows.Media.Brushes.SteelBlue,
             StrokeThickness = 1.5,
         };
-        foreach (var sample in window.History ?? [])
+        history.Points.Add(new System.Windows.Point(x0, y1));
+        foreach (var (sample, time) in (window.History ?? [])
+            .Select(sample => (sample, ParseUsageTime(sample.ObservedAt)))
+            .OrderBy(entry => entry.Item2))
         {
-            if (ParseUsageTime(sample.ObservedAt) is not { } time || time < startAt.Value || time >= resetsAt.Value)
+            if (time is not { } sampleTime || sampleTime < startAt.Value || sampleTime >= resetsAt.Value)
                 continue;
-            history.Points.Add(new System.Windows.Point(x0 + plotWidth * TimeRatio(time),
+            history.Points.Add(new System.Windows.Point(x0 + plotWidth * TimeRatio(sampleTime),
                 y0 - plotHeight * Math.Clamp(sample.RemainingPercent / 100, 0, 1)));
         }
-        canvas.Children.Add(history);
-        foreach (var point in history.Points)
-            AddPoint(canvas, point.X, point.Y, System.Windows.Media.Brushes.SteelBlue, 3);
-        if (history.Points.Count < 2)
-            AddText(canvas, $"残量履歴を記録中（{history.Points.Count}件）", Math.Max(x0, x1 - 132), y1, "#667085", 10);
+        if (history.Points.Count > 1)
+        {
+            canvas.Children.Add(history);
+            foreach (var point in history.Points.Skip(1))
+                AddPoint(canvas, point.X, point.Y, System.Windows.Media.Brushes.SteelBlue, 3);
+        }
+        else
+        {
+            AddText(canvas, "残量履歴を記録中（0件）", Math.Max(x0, x1 - 132), y1, "#667085", 10);
+        }
 
         var pace = remainingRatio - (1 - elapsedRatio);
         var marker = pace > 1e-9 ? System.Windows.Media.Brushes.ForestGreen

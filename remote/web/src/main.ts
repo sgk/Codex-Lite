@@ -1798,7 +1798,9 @@ function applyUsageWindow(label: HTMLElement, bar: HTMLElement, startLabel: HTML
     svg.append(path);
   };
   line("0,0 100,100", "#aab4c3", "1.2");
-  line(chart.history.map(({ x, y }) => `${x},${y}`).join(" "), "steelblue", "1.5");
+  if (chart.historyLine.length >= 2) {
+    line(chart.historyLine.map(({ x, y }) => `${x},${y}`).join(" "), "steelblue", "1.5");
+  }
   track?.prepend(svg);
   for (const point of chart.history) {
     const sample = document.createElement("i");
@@ -1807,7 +1809,7 @@ function applyUsageWindow(label: HTMLElement, bar: HTMLElement, startLabel: HTML
     sample.style.top = `${point.y}%`;
     track?.insertBefore(sample, bar);
   }
-  if (chart.history.length < 2) {
+  if (chart.history.length === 0) {
     const note = document.createElement("div");
     note.className = "usage-history-note";
     note.textContent = `残量履歴を記録中（${chart.history.length}件）`;

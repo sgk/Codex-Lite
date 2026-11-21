@@ -23,6 +23,7 @@ export function usageChart(window: Record<string, unknown>, observedAt: number) 
       || !Number.isFinite(sample.remainingPercent)) return [];
     const at = Date.parse(sample.observedAt);
     return at >= start && at < reset ? [project(at, sample.remainingPercent)] : [];
-  });
-  return { start, reset, current, pace, history };
+  }).sort((a, b) => a.x - b.x);
+  const historyLine = [project(start, 100), ...history];
+  return { start, reset, current, pace, history, historyLine };
 }
