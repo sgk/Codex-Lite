@@ -1770,10 +1770,10 @@
                                 <TextBlock Text="名前" Foreground="#666" Margin="0,0,8,8"/>
                                 <TextBlock x:Name="AutomationDetailsNameText" Grid.Column="1" FontWeight="SemiBold" Margin="0,0,0,8"/>
                                 <TextBlock Grid.Row="1" Text="状態・実行予定" Foreground="#666" Margin="0,0,8,8"/>
-                                <StackPanel Grid.Row="1" Grid.Column="1" Orientation="Horizontal" Margin="0,0,0,8">
+                                <DockPanel Grid.Row="1" Grid.Column="1" Margin="0,0,0,8">
                                     <TextBlock x:Name="AutomationDetailsStateText" FontWeight="SemiBold" Margin="0,0,16,0"/>
-                                    <TextBlock x:Name="AutomationDetailsScheduleText"/>
-                                </StackPanel>
+                                    <TextBlock x:Name="AutomationDetailsScheduleText" TextWrapping="Wrap"/>
+                                </DockPanel>
                                 <TextBlock Grid.Row="2" Text="実行履歴" Foreground="#666" Margin="0,0,8,8"/>
                                 <StackPanel Grid.Row="2" Grid.Column="1" Margin="0,0,0,8">
                                     <TextBlock x:Name="AutomationDetailsNextRunText"/>
@@ -1800,7 +1800,7 @@
                         <Border x:Name="AutomationEditorPanel"
                                 Visibility="Collapsed"
                                 Background="#F6F8FA"
-                                Grid.Row="1"
+                                Grid.RowSpan="2"
                                 BorderBrush="#D6DCE5"
                                 BorderThickness="1"
                                 Padding="12"
@@ -1820,7 +1820,7 @@
                                         <ColumnDefinition Width="Auto"/>
                                     </Grid.ColumnDefinitions>
                                     <TextBox x:Name="AutomationNameBox" Margin="0,0,12,0" Style="{StaticResource WatermarkTextBox}" Tag="名前" TextChanged="AutomationInput_TextChanged"/>
-                                    <CheckBox x:Name="AutomationEnabledBox" Grid.Column="1" Content="保存後すぐ有効にする" IsChecked="True" VerticalAlignment="Center" Checked="AutomationEnabledBox_Changed" Unchecked="AutomationEnabledBox_Changed"/>
+                                    <CheckBox x:Name="AutomationEnabledBox" Grid.Column="1" Content="保存後すぐ有効にする" IsChecked="True" VerticalAlignment="Center" Checked="AutomationCheckbox_Changed" Unchecked="AutomationCheckbox_Changed"/>
                                 </Grid>
                                 <Border Grid.Row="2" Background="White" BorderBrush="#D6DCE5" BorderThickness="1" Padding="10" Margin="0,0,0,10">
                                     <StackPanel>
@@ -1852,11 +1852,29 @@
                                             <TextBlock Text="分に実行" VerticalAlignment="Center" Margin="6,0,0,0"/>
                                         </StackPanel>
                                         <TextBlock x:Name="AutomationScheduleSummaryText" Foreground="#475467" Margin="0,10,0,0" TextWrapping="Wrap"/>
+                                        <Separator Margin="0,8"/>
+                                        <TextBlock Text="実行を許可する曜日・時間帯（このPCの時刻）" FontWeight="SemiBold" Margin="0,0,0,6"/>
+                                        <WrapPanel x:Name="AutomationWeekdayPanel" Margin="0,0,0,6">
+                                            <CheckBox Content="月" Margin="0,0,10,0" Checked="AutomationCheckbox_Changed" Unchecked="AutomationCheckbox_Changed"/>
+                                            <CheckBox Content="火" Margin="0,0,10,0" Checked="AutomationCheckbox_Changed" Unchecked="AutomationCheckbox_Changed"/>
+                                            <CheckBox Content="水" Margin="0,0,10,0" Checked="AutomationCheckbox_Changed" Unchecked="AutomationCheckbox_Changed"/>
+                                            <CheckBox Content="木" Margin="0,0,10,0" Checked="AutomationCheckbox_Changed" Unchecked="AutomationCheckbox_Changed"/>
+                                            <CheckBox Content="金" Margin="0,0,10,0" Checked="AutomationCheckbox_Changed" Unchecked="AutomationCheckbox_Changed"/>
+                                            <CheckBox Content="土" Margin="0,0,10,0" Checked="AutomationCheckbox_Changed" Unchecked="AutomationCheckbox_Changed"/>
+                                            <CheckBox Content="日" Checked="AutomationCheckbox_Changed" Unchecked="AutomationCheckbox_Changed"/>
+                                        </WrapPanel>
+                                        <StackPanel Orientation="Horizontal">
+                                            <Label Content="開始" Target="{Binding ElementName=AutomationWindowStartBox}"/>
+                                            <TextBox x:Name="AutomationWindowStartBox" Width="56" MaxLength="5" TextChanged="AutomationInput_TextChanged"/>
+                                            <Label Content="終了" Target="{Binding ElementName=AutomationWindowEndBox}" Margin="8,0,0,0"/>
+                                            <TextBox x:Name="AutomationWindowEndBox" Width="56" MaxLength="5" TextChanged="AutomationInput_TextChanged"/>
+                                            <TextBlock Text="（HH:mm）" VerticalAlignment="Center" Foreground="#475467"/>
+                                        </StackPanel>
                                     </StackPanel>
                                 </Border>
                                 <TextBox x:Name="AutomationPromptBox"
                                          Grid.Row="3"
-                                         MinHeight="150"
+                                         MinHeight="60"
                                          VerticalAlignment="Stretch"
                                          AcceptsReturn="True"
                                          AcceptsTab="True"
@@ -1867,7 +1885,7 @@
                                          TextChanged="AutomationInput_TextChanged"/>
                                 <StackPanel Grid.Row="4" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,10,0,0">
                                     <Button x:Name="CancelAutomationEditButton" Content="キャンセル" Click="CancelAutomationEdit_Click" Margin="0,0,8,0"/>
-                                    <Button x:Name="SaveAutomationButton" Content="保存" Click="SaveAutomation_Click"/>
+                                    <Button x:Name="SaveAutomationButton" Content="保存" Click="SaveAutomation_Click" ToolTipService.ShowOnDisabled="True"/>
                                 </StackPanel>
                             </Grid>
                         </Border>

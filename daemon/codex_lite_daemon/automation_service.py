@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import json
 import sys
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Protocol
 
@@ -51,19 +52,28 @@ class AutomationService:
         interval_minutes: int,
         enabled: bool = True,
         schedule_kind: str = "interval_minutes",
+        *,
+        weekdays: list[int] | None = None,
+        start_minute: int | None = None,
+        end_minute: int | None = None,
     ) -> dict:
         self._ensure_chat_can_automate(project_id, chat_id, enabled)
         now = utc_now()
         clean_name = _clean_required(name, "Automation name must not be empty.")
         clean_prompt = _clean_prompt_required(prompt, "Automation prompt must not be empty.")
         kind, schedule_value = _validated_schedule(schedule_kind, interval_minutes)
+        window = ScheduleWindow().updated(weekdays, start_minute, end_minute)
         automation_id = new_id("aut")
         self.db.execute(
             """
-            INSERT INTO automations(id, project_id, chat_id, name, prompt, schedule_kind, interval_minutes, enabled, running, next_run_at, last_run_at, last_error, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, NULL, ?, ?)
+            INSERT INTO automations(id, project_id, chat_id, name, prompt, schedule_kind, interval_minutes,
+                                    weekday_mask, start_minute, end_minute, enabled, running,
+                                    next_run_at, last_run_at, last_error, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, NULL, ?, ?)
             """,
-            (automation_id, project_id, chat_id, clean_name, clean_prompt, kind, schedule_value, int(enabled), _next_run_at(kind, schedule_value, now) if enabled else None, now, now),
+            (automation_id, project_id, chat_id, clean_name, clean_prompt, kind, schedule_value,
+             window.weekday_mask, window.start_minute, window.end_minute, int(enabled),
+             _next_run_at(kind, schedule_value, now, window) if enabled else None, now, now),
         )
         self._notify_changed(chat_id)
         return self.get_automation(project_id, chat_id, automation_id)
@@ -88,6 +98,10 @@ class AutomationService:
         interval_minutes: int | None = None,
         enabled: bool | None = None,
         schedule_kind: str | None = None,
+        *,
+        weekdays: list[int] | None = None,
+        start_minute: int | None = None,
+        end_minute: int | None = None,
     ) -> dict:
         current = self._get_automation_row(project_id, chat_id, automation_id)
         new_enabled = bool(current["enabled"]) if enabled is None else bool(enabled)
@@ -98,18 +112,22 @@ class AutomationService:
             str(current["schedule_kind"] if schedule_kind is None else schedule_kind),
             int(current["interval_minutes"] if interval_minutes is None else interval_minutes),
         )
+        previous_window = ScheduleWindow.from_row(current)
+        window = previous_window.updated(weekdays, start_minute, end_minute)
         now = utc_now()
-        schedule_changed = kind != str(current["schedule_kind"]) or schedule_value != int(current["interval_minutes"])
-        next_run_at = _next_run_at(kind, schedule_value, now) if new_enabled and (not bool(current["enabled"]) or schedule_changed) else current.get("next_run_at")
+        schedule_changed = (kind, schedule_value, window) != (current["schedule_kind"], current["interval_minutes"], previous_window)
+        next_run_at = _next_run_at(kind, schedule_value, now, window) if new_enabled and (not bool(current["enabled"]) or schedule_changed) else current.get("next_run_at")
         if not new_enabled:
             next_run_at = None
         self.db.execute(
             """
             UPDATE automations
-            SET name = ?, prompt = ?, schedule_kind = ?, interval_minutes = ?, enabled = ?, next_run_at = ?, last_error = CASE WHEN ? THEN NULL ELSE last_error END, updated_at = ?
+            SET name = ?, prompt = ?, schedule_kind = ?, interval_minutes = ?, weekday_mask = ?, start_minute = ?, end_minute = ?,
+                enabled = ?, next_run_at = ?, last_error = CASE WHEN ? THEN NULL ELSE last_error END, updated_at = ?
             WHERE id = ?
             """,
-            (clean_name, clean_prompt, kind, schedule_value, int(new_enabled), next_run_at, int(new_enabled), now, automation_id),
+            (clean_name, clean_prompt, kind, schedule_value, window.weekday_mask, window.start_minute, window.end_minute,
+             int(new_enabled), next_run_at, int(new_enabled), now, automation_id),
         )
         self._notify_changed(chat_id)
         return self.get_automation(project_id, chat_id, automation_id)
@@ -136,7 +154,7 @@ class AutomationService:
     def due_automations(self, now: str) -> list[dict]:
         return self.db.fetchall(
             """
-            SELECT * FROM automations
+            SELECT id FROM automations
             WHERE enabled = 1 AND running = 0 AND next_run_at IS NOT NULL AND julianday(next_run_at) <= julianday(?)
             ORDER BY next_run_at ASC
             LIMIT 5
@@ -147,16 +165,45 @@ class AutomationService:
     def mark_running(self, automation_id: str) -> None:
         self.db.execute("UPDATE automations SET running = 1, updated_at = ? WHERE id = ?", (utc_now(), automation_id))
 
-    def mark_finished(self, automation_id: str, schedule_kind: str, schedule_value: int, error: str | None = None) -> None:
+    def claim_due(self, automation_id: str, now: str) -> dict | None:
+        # Re-read before each dispatch: a previous item's await can cross the
+        # end of a window or let an edit change the schedule.
+        with self.db.transaction():
+            current = self.db.fetchone("SELECT * FROM automations WHERE id = ?", (automation_id,))
+            if not current or not current["enabled"] or current["running"] or not current["next_run_at"]:
+                return None
+            scheduled = _parse_utc(current["next_run_at"])
+            observed = _parse_utc(now)
+            if scheduled > observed:
+                return None
+            window = ScheduleWindow.from_row(current)
+            if not window.allows(observed.astimezone()):
+                # Drop the missed occurrence, without adding another full
+                # interval to an already elapsed interval schedule.
+                next_run = _next_run_at(current["schedule_kind"], current["interval_minutes"], now, window,
+                                        interval_due=True)
+                self.db.execute("UPDATE automations SET next_run_at = ?, updated_at = ? WHERE id = ?",
+                                (next_run, now, automation_id))
+                return None
+            self.mark_running(automation_id)
+            return current
+
+    def mark_finished(self, automation_id: str, error: str | None = None) -> None:
         now = utc_now()
-        self.db.execute(
-            """
-            UPDATE automations
-            SET running = 0, last_run_at = ?, next_run_at = ?, last_error = ?, updated_at = ?
-            WHERE id = ?
-            """,
-            (now, _next_run_at(schedule_kind, schedule_value, now), error, now, automation_id),
-        )
+        with self.db.transaction():
+            current = self.db.fetchone("SELECT * FROM automations WHERE id = ?", (automation_id,))
+            if current is None:
+                return
+            next_run = (_next_run_at(current["schedule_kind"], current["interval_minutes"], now, ScheduleWindow.from_row(current))
+                        if current["enabled"] else None)
+            self.db.execute(
+                """
+                UPDATE automations
+                SET running = 0, last_run_at = ?, next_run_at = ?, last_error = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (now, next_run, error, now, automation_id),
+            )
 
     def disable(self, automation_id: str, error: str) -> None:
         automation = self.db.fetchone("SELECT chat_id FROM automations WHERE id = ?", (automation_id,))
@@ -202,10 +249,9 @@ async def run_automation_scheduler(service: AutomationService, runner: Automatio
 
 
 async def _run_due_automations(service: AutomationService, runner: AutomationRunner) -> None:
-    for automation in service.due_automations(utc_now()):
-        automation_id = str(automation["id"])
-        service.mark_running(automation_id)
-        await _execute_automation(service, runner, automation)
+    for item in service.due_automations(utc_now()):
+        if automation := service.claim_due(str(item["id"]), utc_now()):
+            await _execute_automation(service, runner, automation)
 
 
 async def _execute_automation(service: AutomationService, runner: AutomationRunner, automation: dict) -> dict | None:
@@ -221,10 +267,10 @@ async def _execute_automation(service: AutomationService, runner: AutomationRunn
         result = runner.start_message_run(str(automation["project_id"]), str(automation["chat_id"]), str(automation["prompt"]))
         if inspect.isawaitable(result):
             result = await result
-        service.mark_finished(automation_id, str(automation["schedule_kind"]), int(automation["interval_minutes"]))
+        service.mark_finished(automation_id)
         return result if isinstance(result, dict) else None
     except Exception as exc:
-        service.mark_finished(automation_id, str(automation["schedule_kind"]), int(automation["interval_minutes"]), _short_error(exc))
+        service.mark_finished(automation_id, _short_error(exc))
         _log_scheduler_error("automation_run_error", exc, automation_id)
         return None
 
@@ -255,23 +301,80 @@ def _validated_schedule(schedule_kind: str, schedule_value: int) -> tuple[str, i
     raise AppError("validation_error", "Automation schedule is invalid.", 400)
 
 
-def _next_run_at(schedule_kind: str, schedule_value: int, now: str | None = None) -> str:
+@dataclass(frozen=True)
+class ScheduleWindow:
+    weekday_mask: int = 127
+    start_minute: int = 0
+    end_minute: int = 1439
+
+    @classmethod
+    def from_row(cls, row: dict) -> ScheduleWindow:
+        return cls(row["weekday_mask"], row["start_minute"], row["end_minute"])
+
+    def updated(self, weekdays: list[int] | None, start_minute: int | None, end_minute: int | None) -> ScheduleWindow:
+        mask = self.weekday_mask
+        if weekdays is not None:
+            if (not isinstance(weekdays, list) or not weekdays
+                or any(type(day) is not int or not 1 <= day <= 7 for day in weekdays)
+                or len(set(weekdays)) != len(weekdays)):
+                raise AppError("validation_error", "Weekdays must contain at least one unique ISO weekday (1–7).", 400)
+            mask = sum(1 << (day - 1) for day in weekdays)
+        start = self.start_minute if start_minute is None else start_minute
+        end = self.end_minute if end_minute is None else end_minute
+        if any(type(minute) is not int or not 0 <= minute <= 1439 for minute in (start, end)):
+            raise AppError("validation_error", "Automation time window minutes must be between 0 and 1439.", 400)
+        return ScheduleWindow(mask, start, end)
+
+    def allows(self, local: datetime) -> bool:
+        if not self.weekday_mask & (1 << local.weekday()):
+            return False
+        minute = local.hour * 60 + local.minute
+        if self.start_minute <= self.end_minute:
+            return self.start_minute <= minute <= self.end_minute
+        return minute >= self.start_minute or minute <= self.end_minute
+
+    def next_opening(self, local: datetime) -> datetime | None:
+        midnight = local.replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=None)
+        openings = (self.start_minute,) if self.start_minute <= self.end_minute else (0, self.start_minute)
+        for day in range(8):
+            for minute in openings:
+                opening = midnight + timedelta(days=day, minutes=minute)
+                absolute = opening.astimezone(timezone.utc)
+                normalized = absolute.astimezone()
+                if absolute > local and normalized.date() == opening.date() and self.allows(normalized):
+                    return absolute
+        return None
+
+
+def _next_run_at(
+    schedule_kind: str, schedule_value: int, now: str | None = None,
+    window: ScheduleWindow = ScheduleWindow(), *, interval_due: bool = False,
+) -> str | None:
     base = _parse_utc(now or utc_now())
     kind, value = _validated_schedule(schedule_kind, schedule_value)
     if kind == "interval_minutes":
-        result = base + timedelta(minutes=value)
+        candidate = base if interval_due else base + timedelta(minutes=value)
+        local = candidate.astimezone()
+        result = candidate if window.allows(local) else window.next_opening(local)
     else:
-        local_base = base.astimezone()
+        local_base = base.astimezone().replace(tzinfo=None)
         if kind == "hourly_minute":
-            result_local = local_base.replace(minute=value, second=0, microsecond=0)
-            if result_local <= local_base:
-                result_local += timedelta(hours=1)
+            candidate = local_base.replace(minute=value, second=0, microsecond=0)
+            step, limit = timedelta(hours=1), 24 * 8
         else:
             hour, minute = divmod(value, 60)
-            result_local = local_base.replace(hour=hour, minute=minute, second=0, microsecond=0)
-            if result_local <= local_base:
-                result_local += timedelta(days=1)
-        result = result_local.astimezone(timezone.utc)
+            candidate = local_base.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            step, limit = timedelta(days=1), 8
+        result = None
+        for _ in range(limit + 1):
+            if candidate > local_base and window.allows(candidate):
+                absolute = candidate.astimezone(timezone.utc)
+                if absolute.astimezone().replace(tzinfo=None) == candidate and absolute > base:
+                    result = absolute
+                    break
+            candidate += step
+    if result is None:
+        return None
     return result.replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 

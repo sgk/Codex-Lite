@@ -121,9 +121,19 @@ public sealed record AutomationDto(
     string? LastRunAt,
     string? LastError,
     string CreatedAt,
-    string UpdatedAt)
+    string UpdatedAt,
+    int[] Weekdays,
+    int StartMinute,
+    int EndMinute)
 {
-    public string DisplayNextRunAt => FormatLocalTime(NextRunAt);
+    public string DisplayNextRunAt => Enabled && NextRunAt is null ? "該当する予定なし" : FormatLocalTime(NextRunAt);
+
+    public string DisplayWindow => $"{FormatWeekdays(Weekdays)} {FormatMinute(StartMinute)}〜{FormatMinute(EndMinute)}";
+
+    internal static string FormatWeekdays(int[] days) =>
+        days.Length == 7 ? "全曜日" : string.Join("・", days.Select(day => "月火水木金土日"[day - 1]));
+
+    internal static string FormatMinute(int minute) => $"{minute / 60:D2}:{minute % 60:D2}";
 
     public string DisplayLastRunAt => FormatLocalTime(LastRunAt);
 
@@ -155,6 +165,8 @@ public sealed record AutomationDto(
         return value;
     }
 }
+
+public sealed record AutomationWindowInput(int[] Weekdays, int StartMinute, int EndMinute);
 
 public sealed record AutomationRunResultDto(
     AutomationDto Automation,

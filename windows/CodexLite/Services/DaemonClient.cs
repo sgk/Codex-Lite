@@ -548,14 +548,21 @@ public sealed class DaemonClient
     public Task<List<AutomationDto>?> ListAutomationsAsync(string projectId, string chatId, CancellationToken cancellationToken = default) =>
         _http.GetFromJsonAsync<List<AutomationDto>>($"/projects/{projectId}/chats/{chatId}/automations", JsonOptions, cancellationToken);
 
-    public Task<AutomationDto?> CreateAutomationAsync(string projectId, string chatId, string name, string prompt, string scheduleKind, int scheduleValue, bool enabled, CancellationToken cancellationToken = default) =>
-        PostAsync<AutomationDto>($"/projects/{projectId}/chats/{chatId}/automations", new { name, prompt, schedule_kind = scheduleKind, interval_minutes = scheduleValue, enabled }, cancellationToken);
+    public Task<AutomationDto?> CreateAutomationAsync(string projectId, string chatId, string name, string prompt, string scheduleKind, int scheduleValue, bool enabled, AutomationWindowInput window, CancellationToken cancellationToken = default) =>
+        PostAsync<AutomationDto>($"/projects/{projectId}/chats/{chatId}/automations",
+            AutomationEditPayload(name, prompt, scheduleKind, scheduleValue, enabled, window), cancellationToken);
 
     public Task<AutomationDto?> UpdateAutomationAsync(string projectId, string chatId, string automationId, bool enabled, CancellationToken cancellationToken = default) =>
         PatchAsync<AutomationDto>($"/projects/{projectId}/chats/{chatId}/automations/{automationId}", new { enabled }, cancellationToken);
 
-    public Task<AutomationDto?> UpdateAutomationAsync(string projectId, string chatId, string automationId, string name, string prompt, string scheduleKind, int scheduleValue, bool enabled, CancellationToken cancellationToken = default) =>
-        PatchAsync<AutomationDto>($"/projects/{projectId}/chats/{chatId}/automations/{automationId}", new { name, prompt, schedule_kind = scheduleKind, interval_minutes = scheduleValue, enabled }, cancellationToken);
+    public Task<AutomationDto?> UpdateAutomationAsync(string projectId, string chatId, string automationId, string name, string prompt, string scheduleKind, int scheduleValue, bool enabled, AutomationWindowInput window, CancellationToken cancellationToken = default) =>
+        PatchAsync<AutomationDto>($"/projects/{projectId}/chats/{chatId}/automations/{automationId}",
+            AutomationEditPayload(name, prompt, scheduleKind, scheduleValue, enabled, window), cancellationToken);
+
+    private static object AutomationEditPayload(string name, string prompt, string scheduleKind, int scheduleValue,
+        bool enabled, AutomationWindowInput window) =>
+        new { name, prompt, schedule_kind = scheduleKind, interval_minutes = scheduleValue, enabled,
+            weekdays = window.Weekdays, start_minute = window.StartMinute, end_minute = window.EndMinute };
 
     public Task<AutomationRunResultDto?> RunAutomationNowAsync(string projectId, string chatId, string automationId, CancellationToken cancellationToken = default) =>
         PostAsync<AutomationRunResultDto>($"/projects/{projectId}/chats/{chatId}/automations/{automationId}/run", new { }, cancellationToken);

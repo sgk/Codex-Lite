@@ -5468,9 +5468,10 @@ public partial class MainWindow : Window
         UpdateAutomationButtonState();
     }
 
-    private void AutomationEnabledBox_Changed(object sender, RoutedEventArgs e)
+    private void AutomationCheckbox_Changed(object sender, RoutedEventArgs e)
     {
-        UpdateAutomationButtonState();
+        if (!_isLoadingAutomationSelection)
+            UpdateAutomationButtonState();
     }
 
     private void InitializeAutomationScheduleInputs()
@@ -5566,7 +5567,7 @@ public partial class MainWindow : Window
         }
         AutomationDetailsNameText.Text = automation.Name;
         AutomationDetailsStateText.Text = automation.DisplayState;
-        AutomationDetailsScheduleText.Text = automation.DisplaySchedule;
+        AutomationDetailsScheduleText.Text = $"{automation.DisplaySchedule} / {automation.DisplayWindow}";
         AutomationDetailsNextRunText.Text = $"次回実行: {automation.DisplayNextRunAt}";
         AutomationDetailsLastRunText.Text = $"最終実行: {automation.DisplayLastRunAt}";
         AutomationDetailsErrorText.Text = string.IsNullOrWhiteSpace(automation.LastError) ? "" : $"最終エラー: {automation.LastError}";
@@ -5600,6 +5601,7 @@ public partial class MainWindow : Window
             AutomationMinuteBox.SelectedItem = 0;
             AutomationHourBox.SelectedItem = 9;
             AutomationDailyMinuteBox.SelectedItem = 0;
+            SetAutomationWindow(null);
             AutomationEnabledBox.IsChecked = false;
             AutomationPromptBox.Text = "";
             UpdateAutomationScheduleEditor();
@@ -5620,7 +5622,10 @@ public partial class MainWindow : Window
             || RunAutomationNowButton is null
             || ToggleAutomationButton is null
             || DeleteAutomationButton is null
-            || AutomationEditorPanel is null)
+            || AutomationEditorPanel is null
+            || AutomationWeekdayPanel is null
+            || AutomationWindowStartBox is null
+            || AutomationWindowEndBox is null)
         {
             return;
         }
@@ -5628,13 +5633,14 @@ public partial class MainWindow : Window
         var hasChat = _selectedProject is not null && _selectedChat is not null;
         var canContinue = _selectedChat?.CanContinue == true;
         var hasValidSchedule = TryReadAutomationSchedule(out var scheduleKind, out var scheduleValue, showError: false);
+        var window = ReadAutomationWindow();
         var hasInput = !string.IsNullOrWhiteSpace(AutomationNameBox.Text)
             && !string.IsNullOrWhiteSpace(AutomationPromptBox.Text)
-            && hasValidSchedule;
+            && hasValidSchedule && window is not null;
         var selectedAutomation = AutomationsGrid.SelectedItem as AutomationDto;
         var hasSelection = selectedAutomation is not null;
         var hasChanges = _isEditingAutomation && (_automationEditorTarget is null
-            || AutomationEditorHasChanges(_automationEditorTarget, scheduleKind, scheduleValue));
+            || (window is not null && AutomationEditorHasChanges(_automationEditorTarget, scheduleKind, scheduleValue, window)));
         var busy = _isRefreshingAutomations || _isSavingAutomation || _isRunningAutomationNow;
 
         RefreshAutomationsButton.IsEnabled = hasChat && !busy;
@@ -5656,11 +5662,13 @@ public partial class MainWindow : Window
             ? "編集または新規作成を開始してください"
             : !canContinue
                 ? "このチャットでは継続できないため保存できません"
-                : !hasInput
-                    ? "名前、実行予定、指示を入力してください"
-                    : !hasChanges
-                        ? "変更がありません"
-                        : null;
+                : window is null
+                    ? "曜日を1つ以上選び、開始・終了をHH:mmで入力してください"
+                    : !hasInput
+                        ? "名前、実行予定、指示を入力してください"
+                        : !hasChanges
+                            ? "変更がありません"
+                            : null;
         RunAutomationNowButton.ToolTip = !hasSelection
             ? "オートメーションを選択してください"
             : selectedAutomation?.Enabled != true
@@ -5702,6 +5710,7 @@ public partial class MainWindow : Window
             AutomationMinuteBox.SelectedItem = automation is { ScheduleKind: "hourly_minute" } ? automation.IntervalMinutes : 0;
             AutomationHourBox.SelectedItem = automation is { ScheduleKind: "daily_time" } ? automation.IntervalMinutes / 60 : 9;
             AutomationDailyMinuteBox.SelectedItem = automation is { ScheduleKind: "daily_time" } ? automation.IntervalMinutes % 60 : 0;
+            SetAutomationWindow(automation);
             AutomationEnabledBox.IsChecked = automation?.Enabled ?? true;
             AutomationPromptBox.Text = automation?.Prompt ?? "";
             UpdateAutomationScheduleEditor();
@@ -5734,15 +5743,13 @@ public partial class MainWindow : Window
         UpdateAutomationButtonState();
     }
 
-    private async Task CreateAutomationFromEditorAsync(ProjectDto project, ChatDto chat)
+    private async Task CreateAutomationFromEditorAsync(ProjectDto project, ChatDto chat, string name, string prompt,
+        string scheduleKind, int scheduleValue, AutomationWindowInput window)
     {
-        if (!TryReadAutomationEditor(out var name, out var prompt, out var scheduleKind, out var scheduleValue))
-        {
-            return;
-        }
         try
         {
-            var created = await _client.CreateAutomationAsync(project.Id, chat.Id, name, prompt, scheduleKind, scheduleValue, AutomationEnabledBox.IsChecked == true);
+            var created = await _client.CreateAutomationAsync(project.Id, chat.Id, name, prompt, scheduleKind, scheduleValue,
+                AutomationEnabledBox.IsChecked == true, window);
             if (created is not null)
             {
                 _automations.Add(created);
@@ -5793,16 +5800,22 @@ public partial class MainWindow : Window
         {
             return;
         }
+        if (ReadAutomationWindow() is not { } window)
+        {
+            StatusText.Text = "曜日を1つ以上選び、開始・終了をHH:mmで入力してください。";
+            return;
+        }
         _isSavingAutomation = true;
         UpdateAutomationButtonState();
         try
         {
             if (_automationEditorTarget is null)
             {
-                await CreateAutomationFromEditorAsync(project, chat);
+                await CreateAutomationFromEditorAsync(project, chat, name, prompt, scheduleKind, scheduleValue, window);
                 return;
             }
-            var updated = await _client.UpdateAutomationAsync(project.Id, chat.Id, _automationEditorTarget.Id, name, prompt, scheduleKind, scheduleValue, AutomationEnabledBox.IsChecked == true);
+            var updated = await _client.UpdateAutomationAsync(project.Id, chat.Id, _automationEditorTarget.Id, name, prompt,
+                scheduleKind, scheduleValue, AutomationEnabledBox.IsChecked == true, window);
             if (updated is not null)
             {
                 ReplaceAutomation(updated);
@@ -6004,12 +6017,40 @@ public partial class MainWindow : Window
         return false;
     }
 
-    private bool AutomationEditorHasChanges(AutomationDto automation, string scheduleKind, int scheduleValue)
+    private void SetAutomationWindow(AutomationDto? automation)
+    {
+        var days = automation?.Weekdays;
+        var weekday = 1;
+        foreach (var box in AutomationWeekdayPanel.Children.OfType<CheckBox>())
+        {
+            box.IsChecked = days is null || days.Contains(weekday);
+            weekday++;
+        }
+        AutomationWindowStartBox.Text = AutomationDto.FormatMinute(automation?.StartMinute ?? 0);
+        AutomationWindowEndBox.Text = AutomationDto.FormatMinute(automation?.EndMinute ?? 1439);
+    }
+
+    private AutomationWindowInput? ReadAutomationWindow()
+    {
+        var days = AutomationWeekdayPanel.Children.OfType<CheckBox>()
+            .Select((box, index) => box.IsChecked == true ? index + 1 : 0)
+            .Where(day => day != 0).ToArray();
+        if (days.Length == 0
+            || !TimeOnly.TryParseExact(AutomationWindowStartBox.Text, "HH:mm", CultureInfo.InvariantCulture, DateTimeStyles.None, out var start)
+            || !TimeOnly.TryParseExact(AutomationWindowEndBox.Text, "HH:mm", CultureInfo.InvariantCulture, DateTimeStyles.None, out var end))
+            return null;
+        return new AutomationWindowInput(days, start.Hour * 60 + start.Minute, end.Hour * 60 + end.Minute);
+    }
+
+    private bool AutomationEditorHasChanges(AutomationDto automation, string scheduleKind, int scheduleValue, AutomationWindowInput window)
     {
         return CleanAutomationName(AutomationNameBox.Text) != automation.Name
             || CleanAutomationPrompt(AutomationPromptBox.Text) != automation.Prompt
             || scheduleKind != automation.ScheduleKind
             || scheduleValue != automation.IntervalMinutes
+            || !window.Weekdays.SequenceEqual(automation.Weekdays)
+            || window.StartMinute != automation.StartMinute
+            || window.EndMinute != automation.EndMinute
             || (AutomationEnabledBox.IsChecked == true) != automation.Enabled;
     }
 

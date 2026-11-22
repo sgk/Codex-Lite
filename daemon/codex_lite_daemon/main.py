@@ -390,6 +390,9 @@ def create_app(config: Config | None = None) -> Starlette:
             _required_int(body, "interval_minutes", minimum=0),
             _optional_bool(body, "enabled", True),
             _optional_str(body, "schedule_kind") or "interval_minutes",
+            weekdays=body.get("weekdays"),
+            start_minute=_optional_int(body, "start_minute"),
+            end_minute=_optional_int(body, "end_minute"),
         )
         return automation
 
@@ -404,6 +407,9 @@ def create_app(config: Config | None = None) -> Starlette:
             _optional_int(body, "interval_minutes", minimum=0),
             _optional_bool(body, "enabled", None),
             _optional_str(body, "schedule_kind"),
+            weekdays=body.get("weekdays"),
+            start_minute=_optional_int(body, "start_minute"),
+            end_minute=_optional_int(body, "end_minute"),
         )
 
     @post("/projects/{project_id}/chats/{chat_id}/automations/{automation_id}/run")

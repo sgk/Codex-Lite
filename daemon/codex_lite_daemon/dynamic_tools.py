@@ -47,6 +47,19 @@ class CodexLiteDynamicTools:
                 "type": "integer",
                 "description": "interval_minutesは間隔の分数、hourly_minuteは0〜59、daily_timeは午前0時からの分数（例: 09:30は570）。",
             },
+            "weekdays": {
+                "type": "array", "minItems": 1, "maxItems": 7, "uniqueItems": True,
+                "items": {"type": "integer", "minimum": 1, "maximum": 7},
+                "description": "自動実行を許可する曜日（1=月曜、7=日曜）。作成時の既定は全曜日。",
+            },
+            "start_minute": {
+                "type": "integer", "minimum": 0, "maximum": 1439,
+                "description": "自動実行時間帯の開始（ローカルの午前0時からの分数）。作成時の既定は0。",
+            },
+            "end_minute": {
+                "type": "integer", "minimum": 0, "maximum": 1439,
+                "description": "自動実行時間帯の終了（ローカルの午前0時からの分数、指定分を含む）。作成時の既定は1439。",
+            },
         }
         return [
             _function_tool(
@@ -153,12 +166,16 @@ class CodexLiteDynamicTools:
                     _required_integer(args, "schedule_value"),
                     _required_boolean(args, "enabled"),
                     _required_string(args, "schedule_kind", 40),
+                    weekdays=args.get("weekdays"),
+                    start_minute=_optional_integer(args, "start_minute"),
+                    end_minute=_optional_integer(args, "end_minute"),
                 )
                 self._notify_changed(chat_id)
                 return _success({"automation": item}, f"オートメーション「{item['name']}」を作成しました")
             if tool == UPDATE_AUTOMATION_TOOL:
                 automation_id = _required_string(args, "automation_id", 200)
-                update_keys = {"name", "prompt", "schedule_kind", "schedule_value", "enabled"} & args.keys()
+                update_keys = {"name", "prompt", "schedule_kind", "schedule_value", "enabled",
+                               "weekdays", "start_minute", "end_minute"} & args.keys()
                 if not update_keys:
                     raise AppError("validation_error", "変更する項目がありません。", 400)
                 item = self.automations.update_automation(
@@ -170,6 +187,9 @@ class CodexLiteDynamicTools:
                     interval_minutes=_optional_integer(args, "schedule_value"),
                     enabled=_optional_boolean(args, "enabled"),
                     schedule_kind=_optional_string(args, "schedule_kind", 40),
+                    weekdays=args.get("weekdays"),
+                    start_minute=_optional_integer(args, "start_minute"),
+                    end_minute=_optional_integer(args, "end_minute"),
                 )
                 self._notify_changed(chat_id)
                 return _success({"automation": item}, f"オートメーション「{item['name']}」を更新しました")

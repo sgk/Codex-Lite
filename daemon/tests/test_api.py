@@ -164,6 +164,9 @@ async def test_dynamic_tools_set_title_once_and_create_automation(linux_tmp_path
                 "prompt": "テスト結果を確認してください。",
                 "schedule_kind": "daily_time",
                 "schedule_value": 570,
+                "weekdays": [1, 3, 5],
+                "start_minute": 540,
+                "end_minute": 600,
                 "enabled": True,
             },
             chat_id,
@@ -173,6 +176,7 @@ async def test_dynamic_tools_set_title_once_and_create_automation(linux_tmp_path
         assert created.response["success"] is True
         stored = automations.list_automations(project_id, chat_id)
         assert [(item["name"], item["scheduleKind"], item["intervalMinutes"]) for item in stored] == [("毎朝の確認", "daily_time", 570)]
+        assert (stored[0]["weekdays"], stored[0]["startMinute"], stored[0]["endMinute"]) == ([1, 3, 5], 540, 600)
         assert changed_chat_ids == [chat_id, chat_id]
     finally:
         db.close()
@@ -1148,6 +1152,7 @@ async def test_chat_automation_crud(linux_tmp_path: Path) -> None:
         assert automation["prompt"] == prompt
         assert automation["enabled"] is True
         assert automation["nextRunAt"] is not None
+        assert (automation["weekdays"], automation["startMinute"], automation["endMinute"]) == (list(range(1, 8)), 0, 1439)
 
         chats_after_create = (await client.get(f"/projects/{project['id']}/chats")).json()
         assert chats_after_create[0]["hasAutomation"] is True
@@ -1220,6 +1225,20 @@ async def test_chat_automation_supports_hourly_minute_and_daily_time(linux_tmp_p
             json={"schedule_kind": "hourly_minute", "interval_minutes": 60},
         )
         assert invalid.status_code == 400
+
+        url = f"/projects/{project['id']}/chats/{chat['id']}/automations/{hourly['id']}"
+        restricted = await client.patch(url, json={"weekdays": [5, 1], "start_minute": 600, "end_minute": 720})
+        assert restricted.status_code == 200
+        assert restricted.json()["weekdays"] == [1, 5]
+        assert restricted.json()["startMinute"] == 600
+        assert restricted.json()["endMinute"] == 720
+        assert restricted.json()["nextRunAt"] is None  # 09:30 cannot match 10:00–12:00.
+        for patch in ({"weekdays": []}, {"weekdays": [True]}, {"weekdays": [8]}, {"end_minute": 1440}):
+            assert (await client.patch(url, json=patch)).status_code == 400
+        adjusted = (await client.patch(url, json={"start_minute": 540})).json()
+        assert adjusted["weekdays"] == [1, 5]
+        assert adjusted["endMinute"] == 720
+        assert adjusted["nextRunAt"] is not None
 
 
 @pytest.mark.asyncio

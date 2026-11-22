@@ -170,6 +170,9 @@ CREATE TABLE IF NOT EXISTS automations (
   prompt TEXT NOT NULL,
   schedule_kind TEXT NOT NULL CHECK(schedule_kind IN ('interval_minutes', 'hourly_minute', 'daily_time')),
   interval_minutes INTEGER NOT NULL,
+  weekday_mask INTEGER NOT NULL DEFAULT 127 CHECK(weekday_mask BETWEEN 1 AND 127),
+  start_minute INTEGER NOT NULL DEFAULT 0 CHECK(start_minute BETWEEN 0 AND 1439),
+  end_minute INTEGER NOT NULL DEFAULT 1439 CHECK(end_minute BETWEEN 0 AND 1439),
   enabled INTEGER NOT NULL DEFAULT 1,
   running INTEGER NOT NULL DEFAULT 0,
   next_run_at TEXT,
@@ -282,6 +285,15 @@ class Database:
             automation_sql = str(automation_sql_row["sql"] or "") if automation_sql_row else ""
             if "hourly_minute" not in automation_sql or "daily_time" not in automation_sql:
                 self._migrate_automation_schedule_kinds()
+            automation_columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(automations)")}
+            for name, default, lower, upper in (
+                ("weekday_mask", 127, 1, 127), ("start_minute", 0, 0, 1439), ("end_minute", 1439, 0, 1439),
+            ):
+                if name not in automation_columns:
+                    self._conn.execute(
+                        f"ALTER TABLE automations ADD COLUMN {name} INTEGER NOT NULL DEFAULT {default} "
+                        f"CHECK({name} BETWEEN {lower} AND {upper})"
+                    )
             if self.fetchone("SELECT version FROM schema_version WHERE version = 1") is None:
                 self.execute("INSERT INTO schema_version(version, applied_at) VALUES (1, datetime('now'))")
             self._conn.commit()
