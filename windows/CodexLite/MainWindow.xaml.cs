@@ -213,6 +213,7 @@ public partial class MainWindow : Window
         "ui-performance.log");
     private readonly CancellationTokenSource _uiWatchdogCts = new();
     private readonly CancellationTokenSource _remoteRunWatchCts = new();
+    private readonly CancellationTokenSource _runStreamShutdownCts = new();
     private readonly HashSet<string> _persistedExpandedProjectIds = new();
     private readonly HashSet<(string ProjectId, string ChatId)> _chatsWithUnloadedHistory = new();
     private readonly Dictionary<string, string> _latestMessageVersionsByChat = new(StringComparer.Ordinal);
@@ -257,6 +258,8 @@ public partial class MainWindow : Window
     private long _lastUiStallLogMs;
     private string _currentUiPhase = "startup";
     private bool _isClosing;
+    private bool _isShutdownInProgress;
+    private bool _canCloseWindow;
     private bool _suppressTreeSelectionChanged;
     private bool _isRefreshingTree;
     private bool _isLoadingMessages => CurrentChatHistoryCache()?.LoadTask is { IsCompleted: false };
@@ -398,7 +401,7 @@ public partial class MainWindow : Window
 
     private async void MainWindow_Activated(object? sender, EventArgs e)
     {
-        if (_treeLoadingDepth > 0 || _selectedProject is null || _selectedChat is not null)
+        if (_isClosing || _treeLoadingDepth > 0 || _selectedProject is null || _selectedChat is not null)
         {
             return;
         }
@@ -650,35 +653,41 @@ public partial class MainWindow : Window
 
     private async void MainWindow_Closing(object? sender, CancelEventArgs e)
     {
-        if (_isClosing)
-        {
+        if (_canCloseWindow)
             return;
-        }
 
         e.Cancel = true;
+        if (_isShutdownInProgress)
+            return;
+        _isShutdownInProgress = true;
         _isClosing = true;
-        _remoteAuthRefreshCts?.Cancel();
-        _remoteSyncCts.Cancel();
-        _remoteRunWatchCts.Cancel();
-        _uiWatchdogCts.Cancel();
-        _uiHeartbeatTimer.Stop();
-        _daemonHealthTimer.Stop();
-        _filePreviewRefreshTimer.Stop();
-        _sendReadinessTimer.Stop();
-        _composerDraftSaveTimer.Stop();
-        _remotePriorityTimer.Stop();
-        _reasoningProgressTimer.Stop();
-        PersistExpandedStateFromTree();
-        Hide();
+        WorkspaceLayout.IsEnabled = false;
+        ShutdownText.Text = "終了処理中です。しばらくお待ちください。";
+        ShutdownOverlay.Visibility = Visibility.Visible;
+        // Leave the first Closing event and render the locked workspace before waiting.
+        await Dispatcher.Yield(DispatcherPriority.Background);
         try
         {
-            var keepDaemonRunning = _activeRunsByChat.Count > 0;
-            if (!keepDaemonRunning && _isDaemonHttpReady)
+            _remoteAuthRefreshCts?.Cancel();
+            _remoteSyncCts.Cancel();
+            _remoteRunWatchCts.Cancel();
+            _uiWatchdogCts.Cancel();
+            _uiHeartbeatTimer.Stop();
+            _daemonHealthTimer.Stop();
+            _messageRefreshTimer.Stop();
+            _filePreviewRefreshTimer.Stop();
+            _sendReadinessTimer.Stop();
+            _composerDraftSaveTimer.Stop();
+            _remotePriorityTimer.Stop();
+            _reasoningProgressTimer.Stop();
+            PersistExpandedStateFromTree();
+            var hasActiveRuns = _activeRunsByChat.Count > 0;
+            if (!hasActiveRuns && _isDaemonHttpReady)
             {
                 try
                 {
                     using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-                    keepDaemonRunning = (await _client.ListActiveRunsAsync(cancellationToken: timeout.Token))
+                    hasActiveRuns = (await _client.ListActiveRunsAsync(cancellationToken: timeout.Token))
                         .Any(run => run.Status.Equals("running", StringComparison.OrdinalIgnoreCase));
                 }
                 catch (Exception ex)
@@ -688,7 +697,7 @@ public partial class MainWindow : Window
                         $"type={LogText(ex.GetType().Name)} message={LogText(ex.Message)}");
                 }
             }
-            if (keepDaemonRunning)
+            if (hasActiveRuns)
             {
                 try
                 {
@@ -705,13 +714,21 @@ public partial class MainWindow : Window
                         $"type={LogText(ex.GetType().Name)} message={LogText(ex.Message)}");
                 }
             }
+            // Disconnect local SSE readers without interrupting their turns.
+            // Open streams would otherwise hold the HTTP server open on shutdown.
+            _runStreamShutdownCts.Cancel();
             await _remoteAgent.StopAsync();
-            await _client.ShutdownDaemonAsync();
+            await _client.ShutdownDaemonAsync(closingWindow: true);
         }
-        finally
+        catch (Exception ex)
         {
-            Close();
+            WritePerformanceLog("shutdown-error", $"type={LogText(ex.GetType().Name)} message={LogText(ex.Message)}");
+            ShutdownText.Text = $"終了を確認できませんでした。閉じるボタンで再試行できます。\n{ShortError(ex)}";
+            _isShutdownInProgress = false;
+            return;
         }
+        _canCloseWindow = true;
+        Close();
     }
 
     private async Task InitializeAsync()
@@ -722,9 +739,13 @@ public partial class MainWindow : Window
             {
                 SetBusyMessage("デーモンを起動中...");
                 var wsl = await _client.ResolveDefaultWslEnvironmentAsync();
+                if (_isClosing)
+                    return;
                 _wslDistroName = wsl.DistroName;
                 _wslHomePath = wsl.HomePath;
                 await _client.EnsureDaemonAsync(_wslDistroName);
+                if (_isClosing)
+                    return;
                 _isDaemonHttpReady = true;
                 // Observe runs even if a later startup request times out.
                 _messageRefreshTimer.Start();
@@ -742,6 +763,8 @@ public partial class MainWindow : Window
                 });
                 SetBusyMessage("プロジェクトを読み込み中...");
                 startupOk &= await RunStartupStepAsync("projects", () => RefreshProjectsAsync());
+                if (_isClosing)
+                    return;
                 SetBusyMessage("中断した会話を再開中...");
                 startupOk &= await RunStartupStepAsync("resume", async () =>
                 {
@@ -3054,8 +3077,11 @@ public partial class MainWindow : Window
         finally
         {
             _isRestartingDaemon = false;
-            _messageRefreshTimer.Start();
-            _filePreviewRefreshTimer.Start();
+            if (!_isClosing)
+            {
+                _messageRefreshTimer.Start();
+                _filePreviewRefreshTimer.Start();
+            }
         }
     }
 
@@ -8361,7 +8387,9 @@ public partial class MainWindow : Window
 
     private async Task StreamRunAsync(string runId, string projectId, string chatId, string assistantMessageId, DateTimeOffset sendStartedAt, CancellationToken cancellationToken, long afterSequence = 0)
     {
+        if (_isClosing) return;
         if (!_streamOwners.Add(runId)) return;
+        using var streamLifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _runStreamShutdownCts.Token);
         if (_lastRunEventSequenceByRun.TryGetValue(runId, out var lastProcessed))
             afterSequence = Math.Max(afterSequence, lastProcessed);
         using var phase = EnterUiPhase("StreamRun");
@@ -8401,7 +8429,7 @@ public partial class MainWindow : Window
         heartbeat.Start();
         try
         {
-            await foreach (var item in _client.StreamRunEventsAsync(runId, afterSequence, cancellationToken))
+            await foreach (var item in _client.StreamRunEventsAsync(runId, afterSequence, streamLifetime.Token))
             {
                 if (item.Sequence > 0)
                 {
@@ -8575,12 +8603,16 @@ public partial class MainWindow : Window
                 }
                 _lastRunEventSequenceByRun[runId] = item.Sequence;
             }
-            if (!receivedTerminal && !cancellationToken.IsCancellationRequested)
+            if (!receivedTerminal && !streamLifetime.IsCancellationRequested)
                 throw new IOException("途中経過の配信が完了通知なしで終了しました。");
             if (completed && !receivedOutput)
             {
                 ReplaceMessageContentIfWaiting(chatId, currentAssistantMessageId, "応答のストリーム出力なしで完了しました。");
             }
+        }
+        catch (Exception) when (_runStreamShutdownCts.IsCancellationRequested)
+        {
+            // A closing window intentionally drops its subscriptions.
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
@@ -8646,6 +8678,7 @@ public partial class MainWindow : Window
             EndRunActivity(chatId);
             if (ActiveRunForChat(chatId) is null) HideRunProgressForChat(chatId);
         }
+        if (_isClosing) return;
         if (reconnectAfterStreamLoss)
         {
             await ReconcileActiveRunsAsync();

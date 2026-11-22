@@ -25,7 +25,7 @@ public partial class MainWindow
 
     private void HistorySearch_PreviewKeyDown(object sender, KeyEventArgs e)
     {
-        if (!ConversationTab.IsSelected || _selectedChat is null) return;
+        if (_isClosing || !ConversationTab.IsSelected || _selectedChat is null) return;
         if (e.Key == Key.F && Keyboard.Modifiers == ModifierKeys.Control)
         {
             e.Handled = true;

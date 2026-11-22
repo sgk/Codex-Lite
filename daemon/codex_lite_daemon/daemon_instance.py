@@ -25,6 +25,7 @@ class DaemonInstance:
         self._lock = None
         self._listener: socket.socket | None = None
         self._guard = threading.Lock()
+        self._closed = threading.Event()
         self._clients = 1  # The owner's stdin is the first client lease.
         self._closing = False
         self._stop: Callable[[], None] = lambda: None
@@ -117,6 +118,11 @@ class DaemonInstance:
                 if attached:
                     while stream.read(1):
                         pass
+                    attached = False
+                    if self.release_client():
+                        # Hold the write side open until the final lease's
+                        # shutdown has cleaned up the endpoint and owner lock.
+                        self._closed.wait()
         except (OSError, ValueError) as exc:
             # Do not log request contents; retain the type and OS error for diagnosis.
             logging.getLogger(__name__).warning("daemon control connection failed: %s: %s", type(exc).__name__, exc)
@@ -125,12 +131,15 @@ class DaemonInstance:
             if attached:
                 self.release_client()
 
-    def release_client(self) -> None:
+    def release_client(self) -> bool:
+        """Release one lease and report whether it was the last."""
         with self._guard:
             self._clients -= 1
             if self._clients == 0:
                 self._closing = True
                 self._stop()
+                return True
+            return False
 
     def attach(self, stdin: TextIO, stdout: TextIO) -> bool:
         # A closing owner can disappear during the handshake. Re-enter the
@@ -161,6 +170,11 @@ class DaemonInstance:
                         print(json.dumps(ready), file=stdout, flush=True)
                         for _ in stdin:
                             pass
+                        connection.shutdown(socket.SHUT_WR)
+                        connection.settimeout(None)
+                        # The owner closes this connection after releasing our
+                        # lease, or after shutdown if it was the last one.
+                        stream.read(1)
                         return True
             except OSError as exc:
                 if attached:
@@ -185,3 +199,4 @@ class DaemonInstance:
         if self._lock is not None:
             self._lock.close()
             self._lock = None
+        self._closed.set()

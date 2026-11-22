@@ -159,6 +159,29 @@ def ready(process):
     return json.loads(line)
 
 
+def test_last_attached_lease_waits_until_owner_cleanup(linux_tmp_path):
+    cfg = make_test_config(linux_tmp_path)
+    owner = DaemonInstance(cfg)
+    stopping = threading.Event()
+    assert owner.acquire()
+    try:
+        owner.serve_clients({"event": "ready", "host": "127.0.0.1", "port": 12345}, stopping.set)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(5)
+            connection.connect(str(owner.path))
+            with connection.makefile("rb") as stream:
+                connection.sendall((json.dumps(owner._identity()) + "\n").encode())
+                assert json.loads(stream.readline())["event"] == "ready"
+                assert not owner.release_client()
+                connection.shutdown(socket.SHUT_WR)
+                assert stopping.wait(5)
+                assert not select.select([connection], [], [], 0.1)[0]
+                owner.close()
+                assert stream.read(1) == b""
+    finally:
+        owner.close()
+
+
 @pytest.mark.parametrize("close_owner_first,simultaneous", [(True, False), (False, False), (True, True), (False, True)])
 def test_two_desktops_share_one_server_and_last_disconnect_stops_it(linux_tmp_path, close_owner_first, simultaneous):
     """Real entrypoint, HTTP server, DB and EOF lifecycle; no Codex/API processes."""
@@ -207,6 +230,8 @@ def test_two_desktops_share_one_server_and_last_disconnect_stops_it(linux_tmp_pa
             last = peer if close_owner_first else owner
             first.stdin.close()
             if first is owner:
+                assert select.select([owner.stdout], [], [], 5)[0]
+                assert owner.stdout.readline().strip() == "codex-lite-daemon:lease-released-shared"
                 # The original desktop's output reader also disappears on exit.
                 owner.stdout.close()
             if first is peer:

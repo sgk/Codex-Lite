@@ -1124,13 +1124,14 @@ def _serve_daemon(cfg: Config, instance: DaemonInstance) -> None:
     endpoint_path.chmod(0o600)
     ready = {"event": "ready", "host": host, "port": port, "pid": os.getpid()}
     instance.serve_clients(ready, lambda: setattr(server, "should_exit", True))
-    threading.Thread(target=_release_client_on_stdin_eof, args=(instance,), daemon=True).start()
     print(json.dumps(ready), flush=True)
     # A shared owner may outlive the desktop that launched it. Never leave log
     # writers attached to that desktop's pipes, which can close or fill up.
     log_path = cfg.app_data_dir / "daemon.log"
     print(f"codex-lite-daemon-log: {log_path}", file=sys.stderr, flush=True)
+    lease_output = os.dup(sys.stdout.fileno())
     with RedirectedDaemonLog(log_path, lambda: setattr(server, "should_exit", True)):
+        threading.Thread(target=_release_client_on_stdin_eof, args=(instance, lease_output), daemon=True).start()
         try:
             server.run(sockets=[sock])
         finally:
@@ -1142,10 +1143,17 @@ def _serve_daemon(cfg: Config, instance: DaemonInstance) -> None:
                 pass
 
 
-def _release_client_on_stdin_eof(instance: DaemonInstance) -> None:
-    for _ in sys.stdin.buffer:
-        pass
-    instance.release_client()
+def _release_client_on_stdin_eof(instance: DaemonInstance, lease_output: int) -> None:
+    with os.fdopen(lease_output, "w", encoding="utf-8") as output:
+        for _ in sys.stdin.buffer:
+            pass
+        if not instance.release_client():
+            # Only the original launcher can outlive its own desktop lease.
+            # Acknowledge a shared detach without redirecting logs back there.
+            try:
+                print("codex-lite-daemon:lease-released-shared", file=output, flush=True)
+            except BrokenPipeError:
+                pass
 
 
 if __name__ == "__main__":

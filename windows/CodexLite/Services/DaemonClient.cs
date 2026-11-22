@@ -61,6 +61,8 @@ public sealed class DaemonClient
     private HttpClient _http = CreateHttpClient();
     private readonly StringBuilder _daemonErrors = new();
     private Process? _daemonProcess;
+    private Task<bool>? _daemonSharedDetach;
+    private volatile bool _isClosing;
     private readonly SemaphoreSlim _daemonLifecycle = new(1, 1);
 
     public event Action<string>? StatusChanged;
@@ -145,6 +147,8 @@ public sealed class DaemonClient
 
     private async Task EnsureDaemonCoreAsync(string distroName, CancellationToken cancellationToken = default)
     {
+        if (_isClosing)
+            throw new OperationCanceledException("Codex Liteは終了処理中です。");
         if (_http.BaseAddress is not null && await TryHealthAsync(cancellationToken) is not null)
         {
             return;
@@ -157,6 +161,8 @@ public sealed class DaemonClient
         var previousProcess = _daemonProcess;
         _daemonProcess = null;
         await StopDaemonProcessAsync(previousProcess);
+        if (_isClosing)
+            throw new OperationCanceledException("Codex Liteは終了処理中です。");
         DaemonReady ready;
         _daemonProcess = StartDaemonProcess(distroName);
         try
@@ -169,7 +175,7 @@ public sealed class DaemonClient
             _daemonProcess = null;
             throw;
         }
-        _ = DrainDaemonStdoutAsync(_daemonProcess);
+        _daemonSharedDetach = ObserveDaemonSharedDetachAsync(_daemonProcess);
         _http.BaseAddress = new Uri($"http://{ready.Host}:{ready.Port}");
 
         var deadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(20);
@@ -192,6 +198,8 @@ public sealed class DaemonClient
         await _daemonLifecycle.WaitAsync(healthCheckCancellationToken);
         try
         {
+            if (_isClosing)
+                return false;
             if (await ProbeHealthAsync(healthCheckCancellationToken) is not null)
             {
                 return false;
@@ -211,16 +219,29 @@ public sealed class DaemonClient
         }
     }
 
-    public async Task ShutdownDaemonAsync()
+    public async Task ShutdownDaemonAsync(bool closingWindow = false)
     {
+        if (closingWindow)
+            _isClosing = true;
         await _daemonLifecycle.WaitAsync();
         try
         {
             var process = _daemonProcess;
-            _daemonProcess = null;
             // Closing this launcher's stdin releases only this desktop's lease.
-            // Other desktops may still be using the shared daemon and its turns.
-            await StopDaemonProcessAsync(process);
+            if (process is not null)
+            {
+                if (!process.HasExited)
+                {
+                    await process.StandardInput.DisposeAsync();
+                    // The owner can outlive its launcher lease only if another desktop
+                    // keeps it alive. Otherwise wait for the owner/attached launcher to exit.
+                    if (_daemonSharedDetach is null || !await _daemonSharedDetach)
+                        await process.WaitForExitAsync();
+                }
+                process.Dispose();
+            }
+            _daemonProcess = null;
+            _daemonSharedDetach = null;
             ResetHttpClient();
         }
         finally
@@ -372,22 +393,23 @@ public sealed class DaemonClient
         }
     }
 
-    private static async Task DrainDaemonStdoutAsync(Process process)
+    private static async Task<bool> ObserveDaemonSharedDetachAsync(Process process)
     {
         try
         {
-            while (!process.HasExited)
+            while (await process.StandardOutput.ReadLineAsync() is { } line)
             {
-                var line = await process.StandardOutput.ReadLineAsync();
-                if (line is null)
-                {
-                    return;
-                }
+                if (line == "codex-lite-daemon:lease-released-shared")
+                    return true;
             }
         }
-        catch
+        catch (ObjectDisposedException)
         {
         }
+        catch (IOException)
+        {
+        }
+        return false;
     }
 
     private void PublishStatusForDaemonLine(string line)

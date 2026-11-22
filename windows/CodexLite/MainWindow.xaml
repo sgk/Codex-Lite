@@ -386,7 +386,7 @@
         </Style>
     </Window.Resources>
 
-    <Grid Margin="8">
+    <Grid x:Name="WorkspaceLayout" Margin="8">
         <Grid.RowDefinitions>
             <RowDefinition Height="*"/>
             <RowDefinition Height="Auto"/>
@@ -1964,6 +1964,25 @@
                                FontWeight="SemiBold"
                                TextWrapping="Wrap"/>
                 </StackPanel>
+            </Border>
+        </Grid>
+        <Grid x:Name="ShutdownOverlay"
+              Grid.RowSpan="2"
+              Grid.ColumnSpan="3"
+              Background="#55FFFFFF"
+              Visibility="Collapsed"
+              Panel.ZIndex="1001">
+            <Border HorizontalAlignment="Center"
+                    VerticalAlignment="Center"
+                    Background="White"
+                    BorderBrush="#CCC"
+                    BorderThickness="1"
+                    Padding="18"
+                    CornerRadius="4">
+                <TextBlock x:Name="ShutdownText"
+                           Width="340"
+                           FontWeight="SemiBold"
+                           TextWrapping="Wrap"/>
             </Border>
         </Grid>
     </Grid>
