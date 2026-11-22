@@ -67,9 +67,15 @@ class RemoteGateway:
             project_id = str(project["id"])
             project_chats = self.chats.list_chats(project_id)
             project_chats = self._ordered_chats(project_id, project_chats)
+            chat_ids_by_thread = {}
+            for chat in project_chats:
+                chat_ids_by_thread.setdefault(chat.get("codexSessionId") or chat["id"], chat["id"])
             catalog_chats: list[dict[str, Any]] = []
             for chat in project_chats:
                 catalog_chat = self._catalog_chat_metadata(chat, active_by_chat)
+                parent_chat_id = chat_ids_by_thread.get(chat.get("parentThreadId"))
+                if parent_chat_id and parent_chat_id != chat["id"]:
+                    catalog_chat["parentChatId"] = parent_chat_id
                 if include_history:
                     catalog_chat["history"] = await self._chat_history(project, chat)
                 catalog_chats.append(catalog_chat)

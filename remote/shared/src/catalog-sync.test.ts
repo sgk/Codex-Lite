@@ -14,6 +14,18 @@ const first: CatalogProject[] = [
   { id: "project-2", name: "Two", chats: [] },
 ];
 
+test("サブエージェントの親の追加・解除だけでも差分同期する", () => {
+  const cloud = cloudCatalogSnapshot([{ id: "project-1", name: "One", syncOrder: 0 }], [
+    { id: "chat-1", projectId: "project-1", title: "First", status: "idle", syncOrder: 0 },
+    { id: "chat-2", projectId: "project-1", title: "Second", status: "idle", syncOrder: 1, parentChatId: "chat-1" },
+  ]);
+  assert.equal(cloud[0].chats[1].parentChatId, "chat-1");
+  const ungrouped = structuredClone(cloud);
+  delete ungrouped[0].chats[1].parentChatId;
+  assert.deepEqual(diffCatalog(cloud, ungrouped).changedChats.map(({ chat }) => chat.id), ["chat-2"]);
+  assert.deepEqual(diffCatalog(ungrouped, cloud).changedChats.map(({ chat }) => chat.id), ["chat-2"]);
+});
+
 test("差分同期は変更されたレコードだけを抽出する", () => {
   const current = structuredClone(first);
   current[0].chats[0].historyRevision = "r2";

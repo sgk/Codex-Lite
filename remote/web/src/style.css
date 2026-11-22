@@ -48,6 +48,7 @@ button:disabled { opacity: .5; cursor: default; }
 .tree-label.pc { color: #182230; }
 .tree-label.project { font-weight: 600; }
 .tree-label.chat { font-weight: 500; }
+.subagent-row { padding-inline-start: 18px; }
 .tree-icon { flex: 0 0 16px; width: 16px; color: #667085; text-align: center; }
 .tree-text { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tree-count { margin-left: auto; color: #98a2b3; font-size: 11px; }

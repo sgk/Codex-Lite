@@ -1628,6 +1628,33 @@ async def test_remote_catalog_preserves_desktop_order_and_reports_sync_priority(
         assert catalog["selectedChatId"] == chats[0]["id"]
 
 
+async def test_remote_catalog_resolves_subagent_to_same_project_chat(linux_tmp_path: Path) -> None:
+    app = create_app(make_test_config(linux_tmp_path))
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        async def make_project(name):
+            directory = linux_tmp_path / name
+            directory.mkdir()
+            return (await client.post("/projects", json={"path": str(directory)})).json()["id"]
+
+        async def make_chat(project_id, title):
+            return (await client.post(f"/projects/{project_id}/chats", json={"title": title})).json()["id"]
+
+        project = await make_project("project")
+        other_project = await make_project("other")
+        parent = await make_chat(project, "Parent")
+        child = await make_chat(project, "Child")
+        external = await make_chat(other_project, "External")
+        app.state.db.execute("UPDATE chats SET codex_session_id = ? WHERE id = ?", ("parent-thread", parent))
+        app.state.db.execute("UPDATE chats SET parent_thread_id = ? WHERE id IN (?, ?)", ("parent-thread", child, external))
+        response = await client.get("/remote/v1/catalog?includeHistory=false")
+        assert response.status_code == 200
+        chats = {chat["id"]: chat for item in response.json()["projects"] for chat in item["chats"]}
+        assert chats[child]["parentChatId"] == parent
+        assert "parentChatId" not in chats[parent]
+        assert "parentChatId" not in chats[external]
+        assert "parentThreadId" not in chats[child]
+
+
 def test_remote_history_is_complete_and_redacted() -> None:
     history = _remote_history(
         [

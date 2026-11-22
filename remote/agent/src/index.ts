@@ -418,6 +418,7 @@ async function syncCatalogOnce(): Promise<void> {
       const data: Record<string, unknown> = {
         projectId: change.projectId,
         chatId: change.chat.id,
+        parentChatId: change.chat.parentChatId || deleteField(),
         title: change.chat.title,
         status: change.chat.status,
         syncOrder: change.syncOrder,
@@ -562,6 +563,7 @@ async function loadCloudCatalogSnapshot(): Promise<CatalogProject[]> {
     })),
     existingChats.docs.map((chat) => ({
       id: textField(chat.data(), "chatId") || chat.id,
+      parentChatId: textField(chat.data(), "parentChatId") || undefined,
       projectId: textField(chat.data(), "projectId"),
       title: textField(chat.data(), "title"),
       status: textField(chat.data(), "status"),

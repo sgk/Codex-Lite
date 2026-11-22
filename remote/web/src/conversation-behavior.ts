@@ -1,5 +1,32 @@
 import type { RemoteTaskPayload } from "../../shared/src/types.js";
 
+export function groupChatTree<T extends { id: string }>(chats: readonly T[], parentId: (chat: T) => string): Array<{ chat: T; nested: boolean }> {
+  const ids = new Set(chats.map((chat) => chat.id));
+  const children = new Map<string, T[]>();
+  const nestedIds = new Set<string>();
+  for (const chat of chats) {
+    const parent = parentId(chat);
+    if (parent === chat.id || !ids.has(parent)) continue;
+    const siblings = children.get(parent) ?? [];
+    siblings.push(chat);
+    children.set(parent, siblings);
+    nestedIds.add(chat.id);
+  }
+
+  const rows: Array<{ chat: T; nested: boolean }> = [];
+  const visited = new Set<string>();
+  function append(chat: T, nested: boolean): void {
+    if (visited.has(chat.id)) return;
+    visited.add(chat.id);
+    rows.push({ chat, nested });
+    for (const child of children.get(chat.id) ?? []) append(child, true);
+  }
+  for (const chat of chats) if (!nestedIds.has(chat.id)) append(chat, false);
+  // Keep chats with a cyclic parent relationship selectable as well.
+  for (const chat of chats) append(chat, false);
+  return rows;
+}
+
 export function retryComposerTarget(operation: string, payload: RemoteTaskPayload, activeRunId: string): {
   operation: "create_chat" | "send_message" | "steer_run"; payload: RemoteTaskPayload;
 } {

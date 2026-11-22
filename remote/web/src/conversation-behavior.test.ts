@@ -1,6 +1,20 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { retryComposerTarget } from "./conversation-behavior.js";
+import { groupChatTree, retryComposerTarget } from "./conversation-behavior.js";
+
+test("サブエージェントを明示された親の下に表示し、親が見えないチャットは選択可能にする", () => {
+  const chats = [
+    { id: "worker", parent: "parent" },
+    { id: "orphan", parent: "another-project" },
+    { id: "parent", parent: "" },
+    { id: "worker-2", parent: "parent" },
+    { id: "nested", parent: "worker" },
+    { id: "self", parent: "self" },
+  ];
+  assert.deepEqual(groupChatTree(chats, (chat) => chat.parent).map(({ chat, nested }) => [chat.id, nested]), [
+    ["orphan", false], ["parent", false], ["worker", true], ["nested", true], ["worker-2", true], ["self", false],
+  ]);
+});
 
 test("終了後の再送は古いRunを外し同じチャットへ通常送信する", () => {
   const original = { projectId: "p", chatId: "c", runId: "old", content: "continue", attachments: [] };

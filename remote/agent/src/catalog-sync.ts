@@ -11,6 +11,7 @@ export interface CatalogHistoryItem {
 
 export interface CatalogChat {
   id: string;
+  parentChatId?: string;
   title: string;
   status: string;
   updatedAt?: string;
@@ -37,6 +38,7 @@ export interface CloudCatalogProjectRecord {
 
 export interface CloudCatalogChatRecord {
   id: string;
+  parentChatId?: string;
   projectId: string;
   title: string;
   status: string;
@@ -147,6 +149,7 @@ export function cloudCatalogSnapshot(
     }
     target.project.chats.push({
       id: record.id,
+      ...(record.parentChatId ? { parentChatId: record.parentChatId } : {}),
       title: record.title,
       status: record.status,
       ...(record.updatedAt ? { updatedAt: record.updatedAt } : {}),
@@ -209,6 +212,7 @@ function projectFingerprint(project: CatalogProject, syncOrder: number): string 
 function chatFingerprint(chat: CatalogChat, syncOrder: number): string {
   return JSON.stringify({
     id: chat.id,
+    parentChatId: chat.parentChatId ?? null,
     title: chat.title,
     status: chat.status,
     syncOrder,

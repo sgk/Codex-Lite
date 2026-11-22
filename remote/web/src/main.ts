@@ -21,7 +21,7 @@ import type { FirebasePublicConfig, RemoteAttachment, RemoteOperation, RemoteTas
 import { activityCountLabel, approvalSummary, chatSelectionFromHash, chatSelectionHash, chatTreeIndicator, composerDraftContextKey, composerOperation, createdChatSelectionAction, deepSeekBalanceLabel, historyChunksAreComplete, historyUpdatePosition, isSupportedImageMimeType, loadComposerSendKey, normalizeComposerSendKey, parseHistoryChunk, permissionModeForSettings, permissionSettingsForMode, projectTreeIndicator, remainingChargeLabel, saveComposerSendKey, sidebarSwipeAction, shouldSubmitComposer, sortConversationTimeline, titleFromFirstInstruction, type ChatSelection, type ComposerSendKey } from "./conversation-behavior.js";
 import { messageReadState } from "../../shared/src/unread.js";
 import { renderMarkdown } from "./markdown.js";
-import { retryComposerTarget } from "./conversation-behavior.js";
+import { groupChatTree, retryComposerTarget } from "./conversation-behavior.js";
 
 const buildInfoElements = document.querySelectorAll<HTMLElement>("#build-info, #settings-build-info");
 if (buildInfoElements.length) {
@@ -526,8 +526,8 @@ function renderTree(): void {
         projectGroup.append(projectRow);
         if (projectExpanded) {
           const projectChildren = div("tree-children");
-          for (const chat of projectChats) {
-            const chatRow = div("tree-row chat-row");
+          for (const { chat, nested } of groupChatTree(projectChats, (chat) => text(chat.data().parentChatId))) {
+            const chatRow = div(`tree-row chat-row${nested ? " subagent-row" : ""}`);
             const chatButton = treeButton("●", text(chat.data().title) || "New Chat", "chat", device.id === elements.device.value && project.id === elements.project.value && chat.id === elements.chat.value);
             if (chat.data().hasAutomation === true) appendAutomationIndicator(chatButton, chat.data().hasEnabledAutomation === true);
             appendTreeIndicator(chatButton, chatIndicatorForDocument(device.id, chat), false);
@@ -553,7 +553,7 @@ function treeSignature(): string {
     return `${key}:${text(project.data().displayName)}:${expandedProjectIds.has(key)}:${chats.map((chat) => {
       const activeRunStatus = isObject(chat.data().activeRun) ? text(chat.data().activeRun.status) : "";
       const unread = chatReadStates.get(chatReadKey(device.id, chat.id))?.unread === true;
-      return `${chat.id}:${text(chat.data().title)}:${chat.data().hasAutomation === true}:${chat.data().hasEnabledAutomation === true}:${chatTreeIndicator(activeRunStatus, unread)}`;
+      return `${chat.id}:${text(chat.data().parentChatId)}:${text(chat.data().title)}:${chat.data().hasAutomation === true}:${chat.data().hasEnabledAutomation === true}:${chatTreeIndicator(activeRunStatus, unread)}`;
     }).join(",")}`;
   }).join("|")).join("|");
   return `${elements.device.value}:${elements.project.value}:${elements.chat.value}:${[...expandedDeviceIds].join(",")}:${devicesSignature}:${projectsSignature}`;
