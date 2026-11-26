@@ -6,19 +6,16 @@ Codex Desktop を WSL と組み合わせた際に、PC 全体が重くなるこ�
 
 主な機能は次のとおりです。
 
-- 複数プロジェクトと複数チャットの一覧表示、名前変更、並べ替え、アーカイブ
-- Codex アプリにある既存プロジェクトとチャット履歴の読み込み
-- 新規チャット、メッセージ送信、実行停止、実行中の追加指示
-- ファイル・画像の添付、クリップボード画像の貼り付け
-- Codex の作業状況、ツール実行、回答のストリーミング表示
-- 5時間・1週間の使用容量表示
-- プロジェクト内ファイルの読み取り専用ツリーとプレビュー
-- 一定間隔でプロンプトを実行するオートメーション
-- アクセスポリシー、Codex の状態、実行状態を確認する診断画面
+- 複数プロジェクトとチャットの管理、既存のCodex履歴の選択取り込み、会話内検索（Ctrl+F）
+- 新規チャット、実行中の追加指示、停止、送信キーの設定、ファイル・画像の添付
+- 作業状況、ツール実行、回答のストリーミング表示
+- 履歴を要約して同じチャットに引き継ぐ機能と、アーカイブ済み履歴の復元・削除
+- OpenAI／DeepSeekのモデル選択、OpenAIの5時間・週間の残量履歴とプロジェクト別トークン使用量、DeepSeekの残高表示
+- プロジェクト内のファイルツリー、プレビュー、Explorer・VS Codeとの連携
+- 一定間隔・毎時・毎日のオートメーション。いずれも曜日と時間帯を指定可能
+- オプションのクラウド同期。Web PWAから同じPCのチャットを閲覧・操作可能
 
-詳しい動作とデータの扱いは [codex-lite-spec.md](codex-lite-spec.md) を参照してください。汎用のリモート操作構想は [remote-operation-spec.md](remote-operation-spec.md)、SlackをUIとして使う案は [slack-remote-spec.md](slack-remote-spec.md) に分けています。
-
-リモート操作の初期実装、Firebase設定、Remote Agentの起動方法は [remote/README.md](remote/README.md) にまとめています。
+詳しい動作とデータの扱いは [Codex Lite仕様書](codex-lite-spec.md)、クラウド同期の導入・認証・公開手順は [Codex Lite Remote](remote/README.md) を参照してください。
 
 ## 必要な環境
 
@@ -26,7 +23,9 @@ Codex Desktop を WSL と組み合わせた際に、PC 全体が重くなるこ�
 - WSL 2（起動時に既定のディストリビューションを自動検出します）
 - WSL 側の Python 3.11 以上、`venv`、`pip`
 - WSL 側で実行できる Codex CLI
-- Windows 側の .NET 8 SDKまたは新しい SDK
+- Windows側の .NET 8 Desktop Runtime（配布ZIPはランタイムを同梱しません）
+- クラウド同期を使う場合は、WSL上で `node` を実行できること
+- ソースからビルドする場合は、Windows側の .NET SDKと、WSL側のNode.js・npm（対応バージョンは [Codex Lite Remote](remote/README.md#開発環境とテスト) を参照）
 
 Codex CLI はあらかじめユーザー自身で導入・認証してください。Codex Lite は認証情報を読み取ったり、ログインを代行したりしません。
 
@@ -57,13 +56,20 @@ DEEPSEEK_API_KEY=sk-...
 chmod 600 ~/.config/codex-lite/deepseek.env
 ```
 
-Codex Liteを再起動すると、モデル選択肢に `deepseek-v4-flash` と `deepseek-v4-pro` が表示されます。どちらも同じAPIキー、接続先、DeepSeekアカウント残高を使用し、チャットごとに切り替えられます。ファイルがない、キーが空、`sk-` で始まらない、または空白を含む場合はDeepSeekモデルを候補へ追加しません。APIキーの値は診断画面やログへ表示しません。
+Codex Liteを再起動すると、モデル選択肢に `deepseek-v4-flash`、`deepseek-v4-pro`、画像入力対応の `deepseek-v4-flash-vision-exp` が表示されます。同じAPIキー、接続先、DeepSeekアカウント残高を使用し、チャットごとに切り替えられます。有効なキーを設定していなければ候補に表示されません。APIキーの値は診断画面やログへ表示しません。
 
 ## ビルド方法
 
-WSL のプロジェクトルートで、Windows の .NET SDKを使ってビルドします。
+初回はWSLのリポジトリ直下で、ロックファイルに従ってRemote Agentのビルド依存をインストールします。クラウド同期を使わない場合も、Windows版のビルドにはAgentのバンドルが必要です。
 
 ```bash
+npm --prefix remote ci
+```
+
+配置や起動をせずにビルドする場合は、次を実行します。
+
+```bash
+npm --prefix remote run build:agent
 '/mnt/c/Program Files/dotnet/dotnet.exe' build windows/CodexLite.sln
 ```
 
@@ -84,7 +90,7 @@ make debug-build
 手動復旧手順: Windowsデスクトップ/Codex Lite/recovery.txt
 ```
 
-デプロイ時は実行用と退避2世代の計最大3世代をフォルダーごと保持します。新方式での更新から順に蓄積し、最古の退避1世代だけを削除します。各世代に `daemon/`、`remote-agent/`、その世代の `cloud-sync.json` を含む一式と、準備時刻・クライアント版・SHA256の `deployment-info.json` を残します。自動ロールバックはせず、配置失敗はログへ明示して停止します。
+デプロイ時は実行用と退避2世代の計最大3世代をフォルダーごと保持し、最古の退避1世代だけを削除します。各世代には `daemon/`、`remote-agent/`、設定済みの場合は `cloud-sync.json` を含む一式と、準備時刻・クライアント版・SHA256の `deployment-info.json` を残します。自動ロールバックはせず、配置失敗はログへ明示して停止します。
 
 実行用・退避・更新準備・復旧手順は、すべて既存の `Codex Lite` フォルダー内に置き、デスクトップ直下に新たな項目を増やしません。旧来の親直下にEXEがある配置は、新方式の初回デプロイ時に内側へ移行し、ショートカットを `current/CodexLite.exe` へ更新します。
 
@@ -113,6 +119,8 @@ Start-Process (Join-Path $installDirectory "CodexLite.exe")
 
 起動すると、アプリが `wsl.exe` 経由で同梱の `run-daemon.sh` を実行します。初回は WSL の `$HOME/.local/share/codex-lite/daemon-venv` に仮想環境を作成し、必要なPythonパッケージを導入するため、少し時間がかかることがあります。デーモン依存は Python 3.11以上の複数バージョンで動かしやすいよう、Starlette と標準 uvicorn を中心にした軽量構成です。以後は `pyproject.toml` が変わったときだけ再導入します。
 
+終了時は操作を無効にして「終了処理中」と表示し、デーモンが終了してからウィンドウを閉じます。複数のWindowsクライアントがデーモンを共有している場合は、最後のクライアントだけがデーモンの終了を待ちます。
+
 ## デーモンだけを起動する方法
 
 開発や調査のためにデーモンを単独起動できます。
@@ -128,7 +136,7 @@ CODEX_LITE_PORT=0 python -m codex_lite_daemon.main
 空きポートで起動すると、標準出力へ次の形式で待受情報を1行出力します。以後のstdout/stderrはWSLの `~/.local/share/codex-lite/daemon.log` へ保存します。現行10MiB・退避 `daemon.previous.log` 10MiBの1世代、合計20MiB以内でローテーションし、巨大な既存ログも起動時に末尾だけを退避して縮小します。正常なHTTPアクセスログは保存せず、4xx/5xx・警告・例外は保持します。
 
 ```json
-{"event":"ready","host":"127.0.0.1","port":41237}
+{"event":"ready","host":"127.0.0.1","port":41237,"pid":12345}
 ```
 
 Codexを呼ばずに動作確認する場合は、疑似実行モードを使用できます。
@@ -140,7 +148,9 @@ CODEX_LITE_RUNNER=fake CODEX_LITE_PORT=0 python -m codex_lite_daemon.main
 ## テスト
 
 ```bash
-source activate.sh
-cd daemon
-pytest
+python3 -m venv daemon/.venv
+daemon/.venv/bin/python -m pip install -e 'daemon[dev]'
+(cd daemon && .venv/bin/python -m pytest)
 ```
+
+Web・Remote Agent・Firestore Rulesのテストは [Codex Lite Remote](remote/README.md#開発環境とテスト) を参照してください。
