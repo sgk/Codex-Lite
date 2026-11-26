@@ -6,13 +6,13 @@ namespace CodexLite;
 
 public partial class MainWindow
 {
-    private enum HandoffPhase { Preparing, Ready, Confirming, Cancelling, Failed }
+    private enum HandoffPhase { Stopping, Preparing, Ready, Confirming, Cancelling, Failed }
 
     private sealed class HandoffFlow(string projectId, string chatId)
     {
         public string ProjectId { get; } = projectId;
         public string ChatId { get; } = chatId;
-        public HandoffPhase Phase { get; set; } = HandoffPhase.Preparing;
+        public HandoffPhase Phase { get; set; } = HandoffPhase.Stopping;
         public string? RunId { get; set; }
         public string? Error { get; set; }
     }
@@ -26,7 +26,9 @@ public partial class MainWindow
     private bool CanPrepareHandoff() =>
         _isDaemonHttpReady && !_isClosing && !_isPreparingSend
         && _selectedChat is { CanContinue: true } chat
-        && !IsChatRunning(chat.Id) && SelectedHandoff() is null;
+        && !_cancellingRunChatIds.Contains(chat.Id)
+        && !_queuedComposerSubmissions.Any(item => item.ChatId == chat.Id && item.State != "failed")
+        && SelectedHandoff() is null;
 
     private void UpdateHandoffControls()
     {
@@ -46,6 +48,7 @@ public partial class MainWindow
         ComposerQueueList.Visibility = Visibility.Collapsed;
         HandoffStatusText.Text = flow.Phase switch
         {
+            HandoffPhase.Stopping => "チャットの実行を確認し、停止を待っています…",
             HandoffPhase.Preparing => "引き継ぎ用の要約を作成中…",
             HandoffPhase.Ready => "会話に表示された要約を確認し、いまの履歴の扱いを選んでください。",
             HandoffPhase.Confirming => "新しい履歴に引き継ぎ中…",
@@ -71,6 +74,12 @@ public partial class MainWindow
         HandoffCancelButton.Focus();
         try
         {
+            await StopCurrentRunForHandoffAsync(flow);
+            if (_isClosing || !IsCurrentHandoff(flow))
+                return;
+
+            flow.Phase = HandoffPhase.Preparing;
+            UpdateCommandButtonState();
             var accepted = await _client.StartHandoffPreviewAsync(project.Id, chat.Id, Guid.NewGuid().ToString("N"))
                 ?? throw new InvalidOperationException("要約作成の受付結果を取得できませんでした。");
             flow.RunId = accepted.RunId;
@@ -83,9 +92,33 @@ public partial class MainWindow
         {
             if (flow.Phase == HandoffPhase.Cancelling)
                 FinishHandoff(flow);
+            else if (flow.Phase == HandoffPhase.Stopping)
+                FailHandoff(flow, $"チャットの停止を確認できませんでした。{ShortError(ex)}");
             else
                 FailHandoff(flow, $"引き継ぎ要約を作成できませんでした。{ShortError(ex)}");
         }
+    }
+
+    private async Task StopCurrentRunForHandoffAsync(HandoffFlow flow)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(35));
+        var runs = await _client.ListActiveRunsAsync(flow.ProjectId, flow.ChatId, timeout.Token);
+        var active = runs.SingleOrDefault(run => run.ChatId == flow.ChatId && run.Status is ("queued" or "running"));
+        if (active is null || !IsCurrentHandoff(flow) || _isClosing)
+            return;
+
+        var stopped = await _client.CancelRunAsync(active.Id, timeout.Token);
+        while (stopped?.Status is "queued" or "running")
+        {
+            if (!IsCurrentHandoff(flow) || _isClosing)
+                return;
+
+            // A queued run can acknowledge the stop request before it stops.
+            await Task.Delay(250, timeout.Token);
+            stopped = await _client.GetRunAsync(active.Id, timeout.Token);
+        }
+        if (stopped?.Status is not ("cancelled" or "succeeded" or "failed"))
+            throw new InvalidOperationException("実行の終了状態を取得できませんでした。");
     }
 
     private async void HandoffArchive_Click(object sender, RoutedEventArgs e) => await ConfirmHandoffAsync("archive");
@@ -122,7 +155,7 @@ public partial class MainWindow
         if (SelectedHandoff() is not { } flow)
             return;
 
-        if (flow.Phase is HandoffPhase.Ready or HandoffPhase.Failed)
+        if (flow.Phase is HandoffPhase.Stopping or HandoffPhase.Ready or HandoffPhase.Failed)
             FinishHandoff(flow, focusComposer: true);
         else if (flow.Phase == HandoffPhase.Preparing)
         {
