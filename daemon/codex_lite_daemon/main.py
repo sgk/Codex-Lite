@@ -353,6 +353,14 @@ def create_app(config: Config | None = None) -> Starlette:
     async def get_chat_history_size(project_id: str, chat_id: str) -> dict:
         return await asyncio.to_thread(app_threads.history_size, project_id, chat_id)
 
+    @post("/projects/{project_id}/chats/{chat_id}/permanent-delete")
+    async def delete_chat_permanently(project_id: str, chat_id: str) -> dict:
+        if not use_app_server:
+            raise AppError("chat_delete_unsupported", "履歴の削除にはapp-serverモードが必要です。", 409)
+        result = await app_runs.delete_chat_permanently(project_id, chat_id)
+        remote_gateway.mark_catalog_changed()
+        return result
+
     @get("/projects/{project_id}/chats/{chat_id}")
     async def get_chat(project_id: str, chat_id: str) -> dict:
         if use_app_server:

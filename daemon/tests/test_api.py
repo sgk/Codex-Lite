@@ -2011,6 +2011,57 @@ async def test_archive_chat_hides_it_from_chat_list(linux_tmp_path: Path) -> Non
         assert direct.status_code == 200
 
 
+@pytest.mark.asyncio
+async def test_permanent_chat_delete_blocks_concurrent_submission(linux_tmp_path: Path, monkeypatch) -> None:
+    project_dir = linux_tmp_path / "project"
+    project_dir.mkdir()
+    started, finish = asyncio.Event(), asyncio.Event()
+    requests = []
+
+    async def request(self, method, params=None, timeout=None):
+        requests.append((method, params))
+        assert method == "thread/delete"
+        assert timeout == 120
+        started.set()
+        await finish.wait()
+        return {}
+
+    monkeypatch.setattr(AppServerClient, "request", request)
+    base = make_test_config(linux_tmp_path)
+    cfg = Config(**(base.__dict__ | {"runner_mode": "app-server"}))
+    app = create_app(cfg)
+    db = app.state.db
+    projects = ProjectService(db, cfg)
+    chats = ChatService(db, projects)
+    project_id = projects.create_project(str(project_dir))["id"]
+    keep = chats.upsert_chat_index(project_id, "keep_thread", "Keep", "keep_thread", utc_now(), utc_now())
+    chat = chats.upsert_chat_index(project_id, "delete_thread", "Delete", "delete_thread", utc_now(), utc_now())
+    chat_id = chat["id"]
+    automations = AutomationService(db, projects, chats)
+    rule = automations.create_automation(project_id, chat_id, "Rule", "Prompt", 60, True)
+    path = f"/projects/{project_id}/chats/{chat_id}"
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            db.execute("INSERT INTO runs(id, chat_id, status) VALUES (?, ?, 'queued')", ("queued_run", chat_id))
+            busy = await client.post(f"{path}/permanent-delete", json={})
+            assert busy.status_code == 409 and not requests
+            db.execute("DELETE FROM runs WHERE id='queued_run'")
+            deletion = asyncio.create_task(client.post(f"{path}/permanent-delete", json={}))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=2)
+                blocked = await client.post(f"{path}/messages", json={"content": "new instruction"})
+                assert blocked.status_code == 409 and blocked.json()["error"]["code"] == "chat_deleting"
+            finally:
+                finish.set()
+                response = await asyncio.wait_for(deletion, timeout=2)
+            assert response.status_code == 200 and response.json() == {"deleted": True}
+            assert requests == [("thread/delete", {"threadId": "delete_thread"})]
+            assert [row["id"] for row in chats.list_chats(project_id)] == [keep["id"]]
+            assert db.fetchone("SELECT 1 FROM automations WHERE id=?", (rule["id"],)) is None
+    finally:
+        db.close()
+
+
 def test_insert_message_updates_chat_sort_time(linux_tmp_path: Path) -> None:
     project_dir = linux_tmp_path / "project"
     project_dir.mkdir()

@@ -602,6 +602,8 @@
                                               Tag="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource AncestorType={x:Type ContextMenu}}}"/>
                                     <MenuItem Header="アーカイブ" Click="ArchiveChatMenu_Click"
                                               Tag="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource AncestorType={x:Type ContextMenu}}}"/>
+                                    <MenuItem Header="削除…" Click="DeleteChatMenu_Click"
+                                              Tag="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource AncestorType={x:Type ContextMenu}}}"/>
                                 </ContextMenu>
                             </Grid.ContextMenu>
                             <Grid.ColumnDefinitions>
@@ -748,6 +750,8 @@
                                         <MenuItem Header="変更 (F2)" Click="RenameChatMenu_Click"
                                                   Tag="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource AncestorType={x:Type ContextMenu}}}"/>
                                         <MenuItem Header="アーカイブ" Click="ArchiveChatMenu_Click"
+                                                  Tag="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource AncestorType={x:Type ContextMenu}}}"/>
+                                        <MenuItem Header="削除…" Click="DeleteChatMenu_Click"
                                                   Tag="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource AncestorType={x:Type ContextMenu}}}"/>
                                     </ContextMenu>
                                 </Button.ContextMenu>

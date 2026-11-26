@@ -3837,7 +3837,8 @@ public partial class MainWindow : Window
         }
         UpdateProjectRunningIndicators();
         var hasProjectContext = _selectedProject is not null;
-        var canContinueChat = _selectedChat is { CanContinue: true } && SelectedHandoff() is null;
+        var canContinueChat = _selectedChat is { CanContinue: true } chat
+            && FindChatItem(chat.Id)?.IsArchiving != true && SelectedHandoff() is null;
         var canStartNewChat = _selectedProject is not null && _selectedChat is null;
         var selectedRun = SelectedActiveRun();
         var isCancellingSelectedRun = _selectedChat is not null && _cancellingRunChatIds.Contains(_selectedChat.Id);
@@ -6958,8 +6959,46 @@ public partial class MainWindow : Window
         }
         finally
         {
-            await RemoveArchivedChatFromTreeAsync(item.Project.Id, item.Chat.Id);
+            await RemoveChatFromTreeAsync(item.Project.Id, item.Chat.Id);
             EndActivity();
+        }
+    }
+
+    private async Task DeleteChatAsync(ChatTreeItem item)
+    {
+        var projectId = item.Project.Id;
+        var chatId = item.Chat.Id;
+        if (item.IsArchiving)
+            return;
+        if (IsChatRunning(chatId) || _handoffsByChat.ContainsKey(chatId))
+        {
+            StatusText.Text = "チャットの処理が終わってから削除してください。";
+            return;
+        }
+        if (System.Windows.MessageBox.Show(this,
+                $"「{item.Title}」のチャット履歴と、このチャットに紐づくオートメーションを完全に削除します。よろしいですか？",
+                "チャットの削除", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes)
+            return;
+
+        item.IsArchiving = true;
+        BeginActivity($"チャットを削除中… | {item.Title}");
+        UpdateCommandButtonState();
+        try
+        {
+            await _client.DeleteChatPermanentlyAsync(projectId, chatId);
+            InvalidateProjectChatLoads(projectId);
+            await RemoveChatFromTreeAsync(projectId, chatId);
+            StatusText.Text = $"チャットを削除しました | {item.Title}";
+        }
+        catch (Exception ex)
+        {
+            StatusText.Text = $"チャットの削除を完了できませんでした | {ShortError(ex)}";
+        }
+        finally
+        {
+            item.IsArchiving = false;
+            EndActivity();
+            UpdateCommandButtonState();
         }
     }
 
@@ -6982,7 +7021,7 @@ public partial class MainWindow : Window
         return message.Length > 220 ? message[..217] + "..." : message;
     }
 
-    private async Task RemoveArchivedChatFromTreeAsync(string projectId, string chatId)
+    private async Task RemoveChatFromTreeAsync(string projectId, string chatId)
     {
         var projectItem = _projectTree.FirstOrDefault(item => item.Project.Id == projectId);
         if (projectItem is null)
@@ -7013,7 +7052,6 @@ public partial class MainWindow : Window
         if (!removedWasSelected)
         {
             SaveUiState();
-            StatusText.Text = $"chat archived | {projectItem.Name}";
             return;
         }
 
@@ -7364,6 +7402,12 @@ public partial class MainWindow : Window
         {
             await ArchiveChatAsync(item);
         }
+    }
+
+    private async void DeleteChatMenu_Click(object sender, RoutedEventArgs e)
+    {
+        if (GetChatFromMenu(sender) is ChatTreeItem item)
+            await DeleteChatAsync(item);
     }
 
     private static ChatTreeItem? GetChatFromMenu(object sender)
@@ -8099,7 +8143,7 @@ public partial class MainWindow : Window
         {
             return false;
         }
-        return _selectedChat is null || _selectedChat.CanContinue;
+        return _selectedChat is null || (_selectedChat.CanContinue && FindChatItem(_selectedChat.Id)?.IsArchiving != true);
     }
 
     private void PasteImage_Click(object sender, RoutedEventArgs e)

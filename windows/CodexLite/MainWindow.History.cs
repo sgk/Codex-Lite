@@ -26,6 +26,7 @@ public partial class MainWindow
     private bool CanPrepareHandoff() =>
         _isDaemonHttpReady && !_isClosing && !_isPreparingSend
         && _selectedChat is { CanContinue: true } chat
+        && FindChatItem(chat.Id)?.IsArchiving != true
         && !_cancellingRunChatIds.Contains(chat.Id)
         && !_queuedComposerSubmissions.Any(item => item.ChatId == chat.Id && item.State != "failed")
         && SelectedHandoff() is null;

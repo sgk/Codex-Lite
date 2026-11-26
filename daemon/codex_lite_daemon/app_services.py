@@ -248,19 +248,32 @@ class AppServerThreadService:
             entry = (await asyncio.to_thread(self._archived_histories, project_id, project_path)).get(chat_id)
             if entry is None:
                 raise AppError("archive_not_found", "アーカイブ済み履歴が見つかりません。", 404)
-            _, sources = entry
-            db = self.chats.db
-            if db.fetchone("SELECT 1 FROM runs WHERE chat_id=? AND status IN ('queued', 'running') LIMIT 1", (chat_id,)):
-                raise AppError("archive_busy", "履歴の処理が実行中です。完了後に再試行してください。", 409)
-            for _, thread_id, _ in sources:
-                ensure_unshared_history(db, chat_id, thread_id, active_only=False)
-            for provider, thread_id, saved_path in sources:
-                await self.delete_native_history(provider, thread_id, (saved_path,))
-            with db.transaction():
-                db.executemany("INSERT OR IGNORE INTO handoff_hidden_threads(thread_id) VALUES (?)",
-                               [(thread_id,) for _, thread_id, _ in sources])
-                db.execute("DELETE FROM chats WHERE project_id=? AND id=? AND archived_at IS NOT NULL", (project_id, chat_id))
-            return {"deleted": True}
+            await self._delete_history(project_id, chat_id, entry[1], archived_only=True)
+        return {"deleted": True}
+
+    async def delete_chat_permanently(self, project_id: str, chat_id: str) -> dict:
+        async with self._archive_operation_lock:
+            chat = self.chats.get_chat_row(project_id, chat_id)
+            if chat["archived_at"] is not None:
+                raise AppError("chat_archived", "アーカイブ済み履歴の一覧から削除してください。", 409)
+            await self._delete_history(project_id, chat_id, self._history_sources(project_id, chat))
+        return {"deleted": True}
+
+    async def _delete_history(self, project_id: str, chat_id: str, sources: list[tuple[str, str, str | None]], *, archived_only: bool = False) -> None:
+        db = self.chats.db
+        if db.fetchone("SELECT 1 FROM runs WHERE chat_id=? AND status IN ('queued', 'running') LIMIT 1", (chat_id,)):
+            raise AppError("archive_busy", "履歴の処理が実行中です。完了後に再試行してください。", 409)
+        for _, thread_id, _ in sources:
+            ensure_unshared_history(db, chat_id, thread_id, active_only=False)
+        for provider, thread_id, saved_path in sources:
+            await self.delete_native_history(provider, thread_id, (saved_path,))
+        with db.transaction():
+            db.executemany("INSERT OR IGNORE INTO handoff_hidden_threads(thread_id) VALUES (?)",
+                           [(thread_id,) for _, thread_id, _ in sources])
+            db.execute(
+                "DELETE FROM chats WHERE project_id=? AND id=? AND (?=0 OR archived_at IS NOT NULL)",
+                (project_id, chat_id, archived_only),
+            )
 
     async def delete_native_history(self, provider: str, thread_id: str, saved_paths: tuple[str | None, ...]) -> None:
         client = _app_server_for_provider(self.app_server, provider)
@@ -697,6 +710,7 @@ class AppServerRunService:
         # turn/start per provider; the turns themselves continue concurrently.
         self._provider_turn_start_locks: dict[str, asyncio.Lock] = {}
         self._starting_chats: set[str] = set()
+        self._deleting_chats: set[str] = set()
         self._submission_tasks: dict[str, asyncio.Task] = {}
         self._watcher_tasks: set[asyncio.Task] = set()
         self._cancel_requested_submissions: set[str] = set()
@@ -759,6 +773,19 @@ class AppServerRunService:
     async def start_handoff_preview(self, project_id: str, chat_id: str, request_id: str | None = None) -> dict:
         return await self.submit_message(project_id, chat_id, PREVIEW_PROMPT, request_id=request_id, handoff_preview=True)
 
+    async def delete_chat_permanently(self, project_id: str, chat_id: str) -> dict:
+        async with self._runtime_reconcile_locks.setdefault(chat_id, asyncio.Lock()):
+            self.chats.get_chat_row(project_id, chat_id)
+            if chat_id in self._starting_chats or chat_id in self._deleting_chats or any(
+                run.chat_id == chat_id and run.status in {"queued", "running"} for run in self.runs.values()
+            ):
+                raise AppError("chat_busy", "チャットの処理が実行中です。完了後に再試行してください。", 409)
+            self._deleting_chats.add(chat_id)
+        try:
+            return await self.threads.delete_chat_permanently(project_id, chat_id)
+        finally:
+            self._deleting_chats.discard(chat_id)
+
     async def confirm_handoff(self, project_id: str, chat_id: str, preview_run_id: str, action: str, request_id: str | None = None) -> dict:
         if action not in {"archive", "delete"}:
             raise AppError("validation_error", "古い履歴の扱いを選択してください。", 400)
@@ -785,6 +812,8 @@ class AppServerRunService:
                 if receipt["payload_hash"] != payload_hash:
                     raise AppError("request_id_conflict", "Request ID was already used for different content.", 409)
                 return {"messageId": receipt["message_id"], "runId": receipt["run_id"], "createdAt": receipt["created_at"], "status": self.get_run(str(receipt["run_id"]))["status"], "eventSequence": 0}
+        if chat_id in self._deleting_chats:
+            raise AppError("chat_deleting", "チャットを削除中です。", 409)
         if chat.get("archived_at") is not None or not bool(chat.get("can_continue", 1)):
             raise AppError("chat_read_only", str(chat.get("continue_disabled_reason") or "This chat is read-only."), 409)
         if chat_id in self._starting_chats or any(r.chat_id == chat_id and r.status in {"queued", "running"} for r in self.runs.values()):
@@ -868,10 +897,12 @@ class AppServerRunService:
 
     async def start_message_run(self, project_id: str, chat_id: str, content: str, attachments: list[dict[str, Any]] | None = None) -> dict:
         project = self.projects.get_project_row(project_id)
-        chat = self.chats.get_chat_row(project_id, chat_id)
-        if not bool(chat.get("can_continue", 1)):
-            raise AppError("chat_read_only", str(chat.get("continue_disabled_reason") or "This imported Codex history cannot be continued by Codex Lite."), 409)
         async with self._runtime_reconcile_locks.setdefault(chat_id, asyncio.Lock()):
+            chat = self.chats.get_chat_row(project_id, chat_id)
+            if chat_id in self._deleting_chats:
+                raise AppError("chat_deleting", "チャットを削除中です。", 409)
+            if not bool(chat.get("can_continue", 1)):
+                raise AppError("chat_read_only", str(chat.get("continue_disabled_reason") or "This imported Codex history cannot be continued by Codex Lite."), 409)
             active_count = sum(1 for run in self.runs.values() if run.status == "running")
             if active_count + len(self._starting_chats) >= self.max_concurrent_runs:
                 raise AppError("run_already_active", "Another run is already active.", 409)
@@ -1155,7 +1186,7 @@ class AppServerRunService:
         async with self._runtime_reconcile_locks.setdefault(chat_id, asyncio.Lock()):
             self.projects.get_project_row(project_id)
             self.chats.get_chat_row(project_id, chat_id)
-            if chat_id in self._starting_chats:
+            if chat_id in self._starting_chats or chat_id in self._deleting_chats:
                 return
             for provider_thread in self.chats.list_provider_threads(project_id, chat_id):
                 provider = str(provider_thread["provider"])
