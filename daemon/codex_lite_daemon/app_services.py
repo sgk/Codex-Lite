@@ -228,7 +228,8 @@ class AppServerThreadService:
         for session in self.transcripts.archived_sessions(project_path):
             if session.id not in known:
                 result[session.id] = (
-                    {"id": session.id, "title": session.title, "archived_at": session.archived_at or session.timestamp},
+                    {"id": session.id, "title": session.title, "archived_at": session.archived_at or session.timestamp,
+                     "codex_session_id": session.id, "created_at": session.created_at, "updated_at": session.timestamp},
                     [("openai", session.id, str(session.transcript_path) if session.transcript_path else None)],
                 )
         return result
@@ -258,6 +259,73 @@ class AppServerThreadService:
                 raise AppError("chat_archived", "アーカイブ済み履歴の一覧から削除してください。", 409)
             await self._delete_history(project_id, chat_id, self._history_sources(project_id, chat))
         return {"deleted": True}
+
+    async def restore_archived_history(self, project_id: str, chat_id: str) -> dict:
+        project_path = self.projects.get_project_row(project_id)["path"]
+        async with self._archive_operation_lock:
+            entry = (await asyncio.to_thread(self._archived_histories, project_id, project_path)).get(chat_id)
+            if entry is None:
+                raise AppError("archive_not_found", "アーカイブ済み履歴が見つかりません。", 404)
+            chat, sources = entry
+            db = self.chats.db
+            if db.fetchone("SELECT 1 FROM runs WHERE chat_id=? AND status IN ('queued', 'running') LIMIT 1", (chat_id,)):
+                raise AppError("archive_busy", "履歴の処理が実行中です。完了後に再試行してください。", 409)
+            if db.fetchone(
+                """SELECT 1 FROM handoff_cleanup WHERE archive_chat_id=? AND action='delete'
+                   AND completed_at IS NULL AND (error IS NULL OR error=?)""",
+                (chat_id, DELETE_TIMEOUT_ERROR),
+            ):
+                raise AppError("archive_busy", "削除の結果を確認できていない履歴は戻せません。", 409)
+            if not sources:
+                raise AppError("archive_restore_missing", "戻せる履歴ファイルがありません。", 409)
+
+            paths = []
+            for provider, thread_id, saved_path in sources:
+                ensure_unshared_history(db, chat_id, thread_id, active_only=False)
+                active_root, path = await asyncio.to_thread(
+                    self.transcripts.locate_restorable_history, project_path, provider, thread_id, saved_path,
+                )
+                paths.append((provider, thread_id, active_root, path))
+
+            # Restore secondary histories first to keep the primary chat archived
+            # if a secondary provider fails partway through the operation.
+            primary = chat.get("codex_session_id") or sources[0][1]
+            restored = {}
+            for provider, thread_id, active_root, path in sorted(paths, key=lambda item: item[1] == primary):
+                if not path.is_relative_to(active_root):
+                    client = _app_server_for_provider(self.app_server, provider)
+                    response = await client.request("thread/unarchive", {"threadId": thread_id})
+                    thread = response.get("thread") or {}
+                    if not isinstance(thread, dict) or thread.get("id") != thread_id:
+                        raise AppError("archive_restore_unconfirmed", "履歴の復元を確認できませんでした。", 502)
+                    returned_path = thread.get("path")
+                    _, path = await asyncio.to_thread(
+                        self.transcripts.locate_restorable_history, project_path, provider, thread_id,
+                        returned_path if isinstance(returned_path, str) else None,
+                    )
+                    if not path.is_relative_to(active_root):
+                        raise AppError("archive_restore_unconfirmed", "復元後の履歴ファイルを確認できませんでした。", 502)
+                restored[thread_id] = str(path)
+
+            with db.transaction():
+                if db.fetchone("SELECT 1 FROM chats WHERE id=? AND project_id=?", (chat_id, project_id)):
+                    db.execute(
+                        """UPDATE chats SET archived_at=NULL, can_continue=1, continue_disabled_reason=NULL,
+                                  codex_session_id=?, transcript_path=?, updated_at=?
+                           WHERE id=? AND project_id=?""",
+                        (primary, restored[primary], utc_now(), chat_id, project_id),
+                    )
+                else:
+                    self.chats.upsert_chat_index(
+                        project_id, chat_id, chat["title"], primary, chat.get("created_at"), utc_now(), restored[primary],
+                    )
+                for provider, thread_id, _ in sources:
+                    thread = self.chats.get_provider_thread(project_id, chat_id, provider)
+                    if thread is None or thread["thread_id"] == thread_id:
+                        self.chats.upsert_provider_thread(project_id, chat_id, provider, thread_id, restored[thread_id], history_initialized=True)
+                db.executemany("DELETE FROM handoff_hidden_threads WHERE thread_id=?", [(thread_id,) for thread_id in restored])
+                db.execute("DELETE FROM handoff_cleanup WHERE archive_chat_id=?", (chat_id,))
+        return self.chats.get_chat(project_id, chat_id)
 
     async def _delete_history(self, project_id: str, chat_id: str, sources: list[tuple[str, str, str | None]], *, archived_only: bool = False) -> None:
         db = self.chats.db

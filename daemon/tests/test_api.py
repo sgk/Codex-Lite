@@ -3667,6 +3667,13 @@ async def test_chat_handoff_uses_confirmed_summary_and_keeps_automation(
             if method == "thread/start":
                 self.requests.append((method, params))
                 return {"thread": {"id": "new_thread"}}
+            if method == "thread/archive":
+                archived_transcript.parent.mkdir()
+                transcript.rename(archived_transcript)
+            if method == "thread/unarchive":
+                self.requests.append((method, params))
+                archived_transcript.rename(transcript)
+                return {"thread": {"id": params["threadId"], "path": str(transcript)}}
             if method == "thread/delete":
                 assert timeout == 120
                 if delete_result != "success":
@@ -3681,6 +3688,7 @@ async def test_chat_handoff_uses_confirmed_summary_and_keeps_automation(
     project_path = linux_tmp_path / "project"
     project_path.mkdir()
     transcript = cfg.codex_home / "sessions" / "rollout-2026-11-26T00-00-00-old_thread.jsonl"
+    archived_transcript = cfg.codex_home / "archived_sessions" / transcript.name
     transcript.parent.mkdir(parents=True)
     transcript.write_text(json_line({"type": "session_meta", "payload": {"id": "old_thread", "cwd": str(project_path)}}), encoding="utf-8")
     write_codex_state_db(cfg, [
@@ -3775,7 +3783,14 @@ async def test_chat_handoff_uses_confirmed_summary_and_keeps_automation(
             repeated = await runs.confirm_handoff(project_id, chat_id, preview["runId"], action, request_id="confirmed-handoff")
             assert repeated["runId"] == accepted["runId"]
             if action == "archive":
-                await threads.delete_archived_history(project_id, archived[0]["id"])
+                restored = await threads.restore_archived_history(project_id, archived[0]["id"])
+                assert restored["id"] != chat_id and restored["codexSessionId"] == "old_thread"
+                assert chats.get_chat_row(project_id, chat_id)["codex_session_id"] == "new_thread"
+                assert automations.list_automations(project_id, restored["id"]) == []
+                assert len(chats.list_chats(project_id)) == 2
+                assert chats.archive_confirmed_imported_chats(project_id, {"old_thread"}) == 1
+                assert [row["id"] for row in chats.list_chats(project_id)] == [chat_id]
+                await threads.delete_archived_history(project_id, restored["id"])
                 assert server.requests[-1] == ("thread/delete", {"threadId": "old_thread"})
                 assert threads.list_archived_histories(project_id) == []
                 assert automations.get_automation(project_id, chat_id, automation["id"]) == automation
@@ -3851,6 +3866,62 @@ async def test_history_sizes_and_permanent_archive_deletion(linux_tmp_path: Path
         assert threads.list_archived_histories(project_id) == []
         assert active_path.is_file()
         assert not archived_path.exists()
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("registered", [False, True])
+async def test_restore_archived_history_to_project(linux_tmp_path: Path, registered: bool, monkeypatch) -> None:
+    base = make_test_config(linux_tmp_path)
+    cfg = Config(**(base.__dict__ | {"runner_mode": "app-server"}))
+    project_path = linux_tmp_path / "project"
+    project_path.mkdir()
+    thread_id = "restored_thread"
+    archived = cfg.codex_home / "archived_sessions" / f"rollout-2026-11-25T00-00-00-{thread_id}.jsonl"
+    active = cfg.codex_home / "sessions" / archived.name
+    archived.parent.mkdir(parents=True)
+    active.parent.mkdir()
+    archived.write_text(json_line({"type": "session_meta", "payload": {"id": thread_id, "cwd": str(project_path)}}), encoding="utf-8")
+    write_codex_state_db(cfg, [
+        (thread_id, str(project_path), "Restore me", str(archived), 1, 1_782_550_800_000, 1_782_550_801_000, 1_782_550_802_000),
+    ])
+    requests = []
+
+    async def request(self, method, params=None):
+        requests.append((method, params))
+        assert method == "thread/unarchive"
+        archived.rename(active)
+        with sqlite3.connect(cfg.codex_sqlite_home / "state_5.sqlite") as native:
+            native.execute("UPDATE threads SET archived=0, archived_at_ms=NULL, rollout_path=? WHERE id=?", (str(active), thread_id))
+        return {"thread": {"id": thread_id, "path": str(active)}}
+
+    monkeypatch.setattr(AppServerClient, "request", request)
+    app = create_app(cfg)
+    db = app.state.db
+    projects = ProjectService(db, cfg)
+    chats = ChatService(db, projects)
+    project_id = projects.create_project(str(project_path))["id"]
+    automations = AutomationService(db, projects, chats)
+    rule = None
+    if registered:
+        chats.upsert_chat_index(project_id, thread_id, "Restore me", thread_id, utc_now(), utc_now(),
+                               str(archived))
+        rule = automations.create_automation(project_id, thread_id, "Existing", "Prompt", 60, True)
+        chats.archive_chat(project_id, thread_id)
+    path = f"/projects/{project_id}"
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            assert [row["id"] for row in (await client.get(f"{path}/archived-histories")).json()] == [thread_id]
+            response = await client.post(f"{path}/archived-histories/{thread_id}/restore", json={})
+            assert response.status_code == 200
+            assert response.json()["id"] == thread_id
+            assert [row["id"] for row in (await client.get(f"{path}/chats?sync=true")).json()] == [thread_id]
+            assert (await client.get(f"{path}/archived-histories")).json() == []
+        assert requests == [("thread/unarchive", {"threadId": thread_id})]
+        assert chats.get_chat_row(project_id, thread_id)["transcript_path"] == str(active)
+        if rule is not None:
+            assert automations.get_automation(project_id, thread_id, rule["id"]) == rule
     finally:
         db.close()
 

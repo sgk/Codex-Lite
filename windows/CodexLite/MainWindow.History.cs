@@ -305,11 +305,14 @@ public partial class MainWindow
         }
     }
 
-    private void OpenArchivedHistories_Click(object sender, RoutedEventArgs e)
+    private async void OpenArchivedHistories_Click(object sender, RoutedEventArgs e)
     {
         if (_selectedProject is { } project)
         {
-            new ArchivedHistoriesDialog(_client, project) { Owner = this }.ShowDialog();
+            var dialog = new ArchivedHistoriesDialog(_client, project) { Owner = this };
+            dialog.ShowDialog();
+            if (dialog.RestoredAny && FindProjectItem(project.Id) is { } item)
+                await LoadProjectChatsAsync(item);
         }
     }
 

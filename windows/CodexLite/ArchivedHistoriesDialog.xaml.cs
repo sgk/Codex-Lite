@@ -16,7 +16,10 @@ public partial class ArchivedHistoriesDialog : Window
     private readonly ObservableCollection<HistoryRow> _rows = new();
     private bool _busy;
     private bool _deleting;
+    private bool _restoring;
     private bool _stopDeletionRequested;
+
+    public bool RestoredAny { get; private set; }
 
     public ArchivedHistoriesDialog(DaemonClient client, ProjectDto project)
     {
@@ -29,7 +32,7 @@ public partial class ArchivedHistoriesDialog : Window
 
     private async void Window_Loaded(object sender, RoutedEventArgs e) => await RefreshAsync();
     private async void Refresh_Click(object sender, RoutedEventArgs e) => await RefreshAsync();
-    private void Window_Closing(object? sender, CancelEventArgs e) => e.Cancel = _deleting;
+    private void Window_Closing(object? sender, CancelEventArgs e) => e.Cancel = _deleting || _restoring;
 
     private async Task RefreshAsync()
     {
@@ -115,6 +118,42 @@ public partial class ArchivedHistoriesDialog : Window
         }
     }
 
+    private async void Restore_Click(object sender, RoutedEventArgs e)
+    {
+        var selected = HistoriesGrid.SelectedItems.Cast<HistoryRow>().ToArray();
+        if (_busy || selected.Length == 0)
+            return;
+
+        _restoring = true;
+        SetBusy(true);
+        var restored = 0;
+        try
+        {
+            foreach (var row in selected)
+            {
+                StatusLabel.Text = $"復元中 {restored:N0} / {selected.Length:N0} 件完了 — {row.Title}";
+                try
+                {
+                    await _client.RestoreArchivedHistoryAsync(_project.Id, row.Id);
+                }
+                catch (Exception ex)
+                {
+                    StatusLabel.Text = $"{restored:N0} / {selected.Length:N0} 件完了。「{row.Title}」を戻せませんでした。{ex.Message}";
+                    return;
+                }
+                RestoredAny = true;
+                restored++;
+                _rows.Remove(row);
+            }
+            StatusLabel.Text = $"{restored:N0} 件のチャットをプロジェクトツリーに戻しました。";
+        }
+        finally
+        {
+            _restoring = false;
+            SetBusy(false);
+        }
+    }
+
     private void StopDeletion_Click(object sender, RoutedEventArgs e)
     {
         if (!_deleting || !StopDeletionButton.IsEnabled)
@@ -127,8 +166,8 @@ public partial class ArchivedHistoriesDialog : Window
 
     private void Histories_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (DeleteButton is not null && HistoriesGrid is not null)
-            UpdateDeleteButton();
+        if (DeleteButton is not null && RestoreButton is not null && HistoriesGrid is not null)
+            UpdateSelectionButtons();
     }
 
     private void SetBusy(bool busy)
@@ -136,14 +175,16 @@ public partial class ArchivedHistoriesDialog : Window
         _busy = busy;
         HistoriesGrid.IsEnabled = !busy;
         RefreshButton.IsEnabled = !busy;
-        CloseButton.IsEnabled = !_deleting;
-        UpdateDeleteButton();
+        CloseButton.IsEnabled = !_deleting && !_restoring;
+        RestoreButton.Visibility = _deleting ? Visibility.Collapsed : Visibility.Visible;
+        UpdateSelectionButtons();
     }
 
-    private void UpdateDeleteButton()
+    private void UpdateSelectionButtons()
     {
         var count = HistoriesGrid.SelectedItems.Count;
         DeleteButton.IsEnabled = !_busy && count > 0;
+        RestoreButton.IsEnabled = !_busy && count > 0;
         DeleteButton.Content = count > 0 ? $"選択した {count:N0} 件を完全に削除…" : "選択した履歴を完全に削除…";
     }
 

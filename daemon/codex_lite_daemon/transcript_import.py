@@ -411,6 +411,17 @@ class TranscriptImportService:
             if session.path == project and session.archived_state_known and session.archived and not session.hidden
         ]
 
+    def locate_restorable_history(self, project_path: str, provider: str, thread_id: str, saved_path: str | None) -> tuple[Path, Path]:
+        internal = provider == DEEPSEEK_PROVIDER
+        home = self.config.deepseek_codex_home if internal else self.config.codex_home
+        if home is not None:
+            scope = home.resolve()
+            active_root = scope / "sessions"
+            path = self.find_transcript_path(project_path, thread_id, saved_path, include_internal=internal, include_archived=True)
+            if path is not None and (path.is_relative_to(active_root) or path.is_relative_to(scope / "archived_sessions")):
+                return active_root, path
+        raise AppError("archive_restore_missing", "戻せる履歴ファイルが見つかりません。", 409)
+
     def confirms_history_deleted(self, provider: str, thread_id: str, saved_paths: tuple[str | None, ...]) -> bool:
         home = self.config.codex_home
         state = self.codex_state

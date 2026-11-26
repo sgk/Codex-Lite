@@ -562,12 +562,15 @@ public sealed class DaemonClient
         _http.GetFromJsonAsync<List<ArchivedHistoryDto>>($"/projects/{projectId}/archived-histories", JsonOptions, cancellationToken);
 
     public Task DeleteArchivedHistoryAsync(string projectId, string chatId, CancellationToken cancellationToken = default) =>
-        DeleteHistoryAsync($"/projects/{projectId}/archived-histories/{chatId}/delete", cancellationToken);
+        ChangeStoredHistoryAsync($"/projects/{projectId}/archived-histories/{chatId}/delete", cancellationToken);
+
+    public Task RestoreArchivedHistoryAsync(string projectId, string chatId, CancellationToken cancellationToken = default) =>
+        ChangeStoredHistoryAsync($"/projects/{projectId}/archived-histories/{chatId}/restore", cancellationToken);
 
     public Task DeleteChatPermanentlyAsync(string projectId, string chatId, CancellationToken cancellationToken = default) =>
-        DeleteHistoryAsync($"/projects/{projectId}/chats/{chatId}/permanent-delete", cancellationToken);
+        ChangeStoredHistoryAsync($"/projects/{projectId}/chats/{chatId}/permanent-delete", cancellationToken);
 
-    private async Task DeleteHistoryAsync(string path, CancellationToken cancellationToken)
+    private async Task ChangeStoredHistoryAsync(string path, CancellationToken cancellationToken)
     {
         // One chat may contain several native threads, each with its own delete deadline.
         using var client = new HttpClient { BaseAddress = _http.BaseAddress, Timeout = TimeSpan.FromMinutes(8) };

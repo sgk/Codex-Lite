@@ -12,6 +12,8 @@
                          AutomationProperties.Name="削除の進捗"/>
         </StackPanel>
         <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
+            <Button x:Name="RestoreButton" Content="プロジェクトツリーに戻す" Click="Restore_Click"
+                    IsEnabled="False" Padding="12,5" Margin="0,0,8,0"/>
             <Button x:Name="DeleteButton" Content="選択した履歴を完全に削除…" Click="Delete_Click"
                     IsEnabled="False" Padding="12,5" Margin="0,0,8,0"/>
             <Button x:Name="StopDeletionButton" Content="残りの削除を中止" Click="StopDeletion_Click"

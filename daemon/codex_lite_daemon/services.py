@@ -576,7 +576,8 @@ class ChatService:
             SET archived_at = ?, updated_at = ?
             WHERE project_id = ?
               AND archived_at IS NULL
-              AND ((id IN ({placeholders}) AND id NOT IN (SELECT thread_id FROM handoff_hidden_threads))
+              AND ((id IN ({placeholders}) AND (codex_session_id IS NULL OR codex_session_id=id)
+                    AND id NOT IN (SELECT thread_id FROM handoff_hidden_threads))
                 OR (codex_session_id IN ({placeholders}) AND codex_session_id NOT IN (SELECT thread_id FROM handoff_hidden_threads)))
             """,
             (now, now, project_id, *sorted(confirmed_chat_ids), *sorted(confirmed_chat_ids)),

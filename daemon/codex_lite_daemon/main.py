@@ -349,6 +349,14 @@ def create_app(config: Config | None = None) -> Starlette:
             raise AppError("archive_delete_unsupported", "履歴の削除にはapp-serverモードが必要です。", 409)
         return await app_threads.delete_archived_history(project_id, chat_id)
 
+    @post("/projects/{project_id}/archived-histories/{chat_id}/restore")
+    async def restore_archived_history(project_id: str, chat_id: str) -> dict:
+        if not use_app_server:
+            raise AppError("archive_restore_unsupported", "履歴を戻すにはapp-serverモードが必要です。", 409)
+        chat = await app_threads.restore_archived_history(project_id, chat_id)
+        remote_gateway.mark_catalog_changed()
+        return chat
+
     @get("/projects/{project_id}/chats/{chat_id}/history-size")
     async def get_chat_history_size(project_id: str, chat_id: str) -> dict:
         return await asyncio.to_thread(app_threads.history_size, project_id, chat_id)
