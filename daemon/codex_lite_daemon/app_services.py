@@ -18,7 +18,7 @@ from typing import Any
 from .app_server import SERVER_REQUEST_ID_KEY, AppServerClient, AppServerNotification
 from .deepseek import DEEPSEEK_PROVIDER, model_provider_for_model, read_deepseek_balance
 from .db import Database
-from .handoff import PREVIEW_PROMPT, Handoff, confirmed_handoff, ensure_unshared_history, switch_history
+from .handoff import DELETE_TIMEOUT_ERROR, PREVIEW_PROMPT, Handoff, confirmed_handoff, ensure_unshared_history, remove_deleted_handoff_archive, switch_history
 from .history_store import HistoryStore
 from .errors import AppError
 from .dynamic_tools import LIST_AUTOMATIONS_TOOL, CodexLiteDynamicTools
@@ -35,6 +35,7 @@ REASONING_PROGRESS_BATCH_SECONDS = 0.15
 REASONING_PROGRESS_MAX_BATCH_CHARS = 4096
 CANCEL_IDLE_WAIT_SECONDS = 15.0
 CANCEL_IDLE_POLL_SECONDS = 0.1
+THREAD_DELETE_TIMEOUT_SECONDS = 120
 RUN_STATE_RECONCILE_SECONDS = 5.0
 IDLE_RECONCILE_NOTIFICATION_GRACE_SECONDS = 0.5
 OVERLOAD_RETRY_DELAYS_SECONDS = (30.0, 60.0, 120.0)
@@ -254,19 +255,47 @@ class AppServerThreadService:
             for _, thread_id, _ in sources:
                 ensure_unshared_history(db, chat_id, thread_id, active_only=False)
             for provider, thread_id, saved_path in sources:
-                client = _app_server_for_provider(self.app_server, provider)
-                try:
-                    await client.request("thread/delete", {"threadId": thread_id})
-                except AppError as exc:
-                    if not _is_thread_not_found(exc) or (await asyncio.to_thread(
-                        self._measure_history, project_path, [(provider, thread_id, saved_path)], True,
-                    ))["files"]:
-                        raise
+                await self.delete_native_history(provider, thread_id, (saved_path,))
             with db.transaction():
                 db.executemany("INSERT OR IGNORE INTO handoff_hidden_threads(thread_id) VALUES (?)",
                                [(thread_id,) for _, thread_id, _ in sources])
                 db.execute("DELETE FROM chats WHERE project_id=? AND id=? AND archived_at IS NOT NULL", (project_id, chat_id))
             return {"deleted": True}
+
+    async def delete_native_history(self, provider: str, thread_id: str, saved_paths: tuple[str | None, ...]) -> None:
+        client = _app_server_for_provider(self.app_server, provider)
+        try:
+            await client.request("thread/delete", {"threadId": thread_id}, timeout=THREAD_DELETE_TIMEOUT_SECONDS)
+        except AppError as exc:
+            if exc.code != "app_server_timeout" and not _is_thread_not_found(exc):
+                raise
+            if not await asyncio.to_thread(self.transcripts.confirms_history_deleted, provider, thread_id, saved_paths):
+                raise
+
+    def handoff_cleanup_rows(self, run_id: str | None = None) -> list[dict]:
+        if run_id is None:
+            predicate, value = "h.action='delete' AND h.error=?", DELETE_TIMEOUT_ERROR
+        else:
+            predicate, value = "h.run_id=? AND h.error IS NULL", run_id
+        return self.chats.db.fetchall(
+            f"""SELECT h.*, CASE WHEN a.codex_session_id=h.thread_id THEN a.transcript_path END AS transcript_path,
+                   p.transcript_path AS provider_path
+                FROM handoff_cleanup h JOIN chats a ON a.id=h.archive_chat_id
+                LEFT JOIN chat_provider_threads p ON p.chat_id=a.id AND p.provider=h.provider AND p.thread_id=h.thread_id
+                WHERE {predicate} AND h.completed_at IS NULL""",
+            (value,),
+        )
+
+    def reconcile_handoff_delete_timeouts(self) -> None:
+        db = self.chats.db
+        for row in self.handoff_cleanup_rows():
+            if self.transcripts.confirms_history_deleted(row["provider"], row["thread_id"], (row["transcript_path"], row["provider_path"])):
+                with db.transaction():
+                    db.execute(
+                        "UPDATE handoff_cleanup SET completed_at=?, error=NULL WHERE run_id=? AND provider=? AND thread_id=?",
+                        (utc_now(), row["run_id"], row["provider"], row["thread_id"]),
+                    )
+                    remove_deleted_handoff_archive(db, row["run_id"])
 
     async def list_messages(self, project_id: str, chat_id: str) -> list[dict]:
         return await asyncio.to_thread(self._read_messages, project_id, chat_id)
@@ -986,38 +1015,33 @@ class AppServerRunService:
 
     async def _finish_handoff_cleanup(self, run_id: str, chat_id: str) -> None:
         db = self.chats.db
-        rows = db.fetchall(
-            "SELECT * FROM handoff_cleanup WHERE run_id=? AND completed_at IS NULL AND error IS NULL",
-            (run_id,),
-        )
+        rows = self.threads.handoff_cleanup_rows(run_id)
         for row in rows:
-            client = _app_server_for_provider(self.app_server, row["provider"])
             try:
-                await client.request(f'thread/{row["action"]}', {"threadId": row["thread_id"]})
+                if row["action"] == "delete":
+                    await self.events.publish(run_id, "progress", {"method": "thread/delete", "summary": "古い履歴の削除を待っています。"})
+                    await self.threads.delete_native_history(
+                        row["provider"], row["thread_id"], (row["transcript_path"], row["provider_path"]),
+                    )
+                else:
+                    client = _app_server_for_provider(self.app_server, row["provider"])
+                    await client.request("thread/archive", {"threadId": row["thread_id"]})
             except Exception as exc:
                 db.execute(
                     "UPDATE handoff_cleanup SET error=? WHERE run_id=? AND provider=? AND thread_id=?",
                     (str(exc), run_id, row["provider"], row["thread_id"]),
                 )
-                self.messages.insert_message(
-                    chat_id, "assistant",
-                    f"新しい履歴に切り替えました。古い履歴の処理に失敗しました。{exc}",
-                    run_id=run_id, kind="work",
-                )
+                if isinstance(exc, AppError) and exc.code == "app_server_timeout" and row["action"] == "delete":
+                    message = "新しい履歴に切り替えました。古い履歴の削除の完了を確認できませんでした。診断タブの「アーカイブ済み履歴」で確認できます。"
+                else:
+                    message = f"新しい履歴に切り替えました。古い履歴の処理に失敗しました。{exc}"
+                self.messages.insert_message(chat_id, "assistant", message, run_id=run_id, kind="work")
             else:
                 db.execute(
                     "UPDATE handoff_cleanup SET completed_at=? WHERE run_id=? AND provider=? AND thread_id=?",
                     (utc_now(), run_id, row["provider"], row["thread_id"]),
                 )
-        with db.transaction():
-            db.execute(
-                """DELETE FROM chats WHERE archived_at IS NOT NULL AND id IN (
-                       SELECT archive_chat_id FROM handoff_cleanup WHERE run_id=? AND action='delete'
-                   ) AND NOT EXISTS (
-                       SELECT 1 FROM handoff_cleanup WHERE run_id=? AND completed_at IS NULL
-                   )""",
-                (run_id, run_id),
-            )
+        remove_deleted_handoff_archive(db, run_id)
 
     async def _start_turn(self, app_server: Any, thread_id: str, project_path: str, input_items: list[dict[str, Any]], settings: AppServerRuntimeSettings) -> dict:
         try:

@@ -92,6 +92,8 @@ def create_app(config: Config | None = None) -> Starlette:
         maintenance_task: asyncio.Task | None = None
         capacity_task: asyncio.Task | None = None
         try:
+            if use_app_server:
+                await asyncio.to_thread(app_threads.reconcile_handoff_delete_timeouts)
             scheduler_task = asyncio.create_task(run_automation_scheduler(automations, automation_runner, scheduler_stop))
             maintenance_task = asyncio.create_task(run_history_maintenance(db, scheduler_stop))
             if use_app_server:

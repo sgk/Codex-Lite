@@ -86,6 +86,18 @@ class CodexStateService:
     def diagnostics(self) -> dict[str, Any]:
         return dict(self._status)
 
+    def confirms_thread_absent(self, thread_id: str) -> bool:
+        try:
+            db_path = self._find_state_db()
+            if db_path is None:
+                return False
+            with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2) as conn:
+                if not {"id", "cwd", "title", "rollout_path", "archived"}.issubset(_table_columns(conn, "threads")):
+                    return False
+                return conn.execute("SELECT 1 FROM threads WHERE id=?", (thread_id,)).fetchone() is None
+        except (sqlite3.Error, OSError):
+            return False
+
     def _find_state_db(self) -> Path | None:
         root = self.config.codex_sqlite_home
         if not root.exists():

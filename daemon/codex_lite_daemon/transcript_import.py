@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import threading
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,7 @@ from urllib.parse import quote
 
 from .codex_state import CodexStateService, CodexThreadMetadata
 from .config import Config
+from .deepseek import DEEPSEEK_PROVIDER
 from .errors import AppError
 from .provider_context import visible_user_request
 from .services import ChatService, ProjectService
@@ -408,6 +410,47 @@ class TranscriptImportService:
             session for session in self._transcript_sessions()
             if session.path == project and session.archived_state_known and session.archived and not session.hidden
         ]
+
+    def confirms_history_deleted(self, provider: str, thread_id: str, saved_paths: tuple[str | None, ...]) -> bool:
+        home = self.config.codex_home
+        state = self.codex_state
+        if provider == DEEPSEEK_PROVIDER:
+            home = self.config.deepseek_codex_home
+            sqlite_home = self.config.deepseek_codex_sqlite_home
+            if home is None or sqlite_home is None:
+                return False
+            state = CodexStateService(replace(self.config, codex_home=home, codex_sqlite_home=sqlite_home))
+        if state is None or not state.confirms_thread_absent(thread_id):
+            return False
+
+        def raise_scan_error(error: OSError) -> None:
+            raise error
+
+        try:
+            roots = [home.resolve() / name for name in ("sessions", "archived_sessions")]
+            for value in saved_paths:
+                if not value:
+                    continue
+                path = Path(value).resolve()
+                if not any(path.is_relative_to(root) for root in roots):
+                    return False
+                try:
+                    path.stat()
+                except FileNotFoundError:
+                    continue
+                return False
+            suffix = f"-{thread_id}.jsonl"
+            for root in roots:
+                try:
+                    root.stat()
+                except FileNotFoundError:
+                    continue
+                for _, _, names in os.walk(root, onerror=raise_scan_error):
+                    if any(name.endswith(suffix) for name in names):
+                        return False
+        except OSError:
+            return False
+        return True
 
     def find_transcript_path(self, project_path: str, session_id: str, transcript_path: str | None = None, include_internal: bool = False, include_archived: bool = False) -> Path | None:
         if transcript_path:

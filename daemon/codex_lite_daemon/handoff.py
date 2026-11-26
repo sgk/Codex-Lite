@@ -17,6 +17,18 @@ PREVIEW_PROMPT = (
     "引き継ぎの実行や設定変更はせず、確認用の要約だけを最終回答に出してください。"
 )
 MAX_SUMMARY_CHARS = 32_000
+DELETE_TIMEOUT_ERROR = "Codex app-server request timed out: thread/delete"
+
+
+def remove_deleted_handoff_archive(db: Database, run_id: str) -> None:
+    db.execute(
+        """DELETE FROM chats WHERE archived_at IS NOT NULL AND id IN (
+               SELECT archive_chat_id FROM handoff_cleanup WHERE run_id=? AND action='delete'
+           ) AND NOT EXISTS (
+               SELECT 1 FROM handoff_cleanup WHERE run_id=? AND completed_at IS NULL
+           )""",
+        (run_id, run_id),
+    )
 
 
 @dataclass(frozen=True)

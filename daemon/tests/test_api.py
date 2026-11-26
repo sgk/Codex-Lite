@@ -3597,37 +3597,57 @@ async def test_app_server_command_approval_is_streamed_and_resolved(linux_tmp_pa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("action", "turn_status", "expected_method"), [
-    ("archive", "completed", "thread/archive"),
-    ("delete", "completed", "thread/delete"),
-    ("delete", "failed", None),
+@pytest.mark.parametrize(("action", "turn_status", "expected_method", "delete_result"), [
+    ("archive", "completed", "thread/archive", "success"),
+    ("delete", "completed", "thread/delete", "success"),
+    ("delete", "completed", "thread/delete", "deleted_before_timeout"),
+    ("delete", "completed", "thread/delete", "deleted_after_timeout"),
+    ("delete", "failed", None, "success"),
 ])
 async def test_chat_handoff_uses_confirmed_summary_and_keeps_automation(
-    linux_tmp_path: Path, action: str, turn_status: str, expected_method: str | None,
+    linux_tmp_path: Path, action: str, turn_status: str, expected_method: str | None, delete_result: str,
 ) -> None:
+    def delete_native_metadata() -> None:
+        with sqlite3.connect(cfg.codex_sqlite_home / "state_5.sqlite") as native:
+            native.execute("DELETE FROM threads WHERE id='old_thread'")
+
     class HandoffAppServer(TurnStartAppServer):
-        async def request(self, method: str, params: dict) -> dict:
+        async def request(self, method: str, params: dict, timeout: float | None = None) -> dict:
             if method == "thread/start":
                 self.requests.append((method, params))
                 return {"thread": {"id": "new_thread"}}
+            if method == "thread/delete":
+                assert timeout == 120
+                if delete_result != "success":
+                    self.requests.append((method, params))
+                    if delete_result == "deleted_before_timeout":
+                        transcript.unlink()
+                        delete_native_metadata()
+                    raise AppError("app_server_timeout", "Codex app-server request timed out: thread/delete", 504)
             return await super().request(method, params)
 
     cfg = make_test_config(linux_tmp_path)
     project_path = linux_tmp_path / "project"
     project_path.mkdir()
+    transcript = cfg.codex_home / "sessions" / "rollout-2026-11-26T00-00-00-old_thread.jsonl"
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text(json_line({"type": "session_meta", "payload": {"id": "old_thread", "cwd": str(project_path)}}), encoding="utf-8")
+    write_codex_state_db(cfg, [
+        ("old_thread", str(project_path), "継続作業", str(transcript), 0, 1_782_550_800_000, 1_782_550_801_000, None),
+    ])
     db = Database(cfg.database_path)
     db.migrate()
     projects = ProjectService(db, cfg)
     chats = ChatService(db, projects)
     messages = MessageService(db, chats)
     automations = AutomationService(db, projects, chats)
-    transcripts = TranscriptImportService(cfg, projects, chats)
+    transcripts = TranscriptImportService(cfg, projects, chats, CodexStateService(cfg))
     server = HandoffAppServer()
     settings = make_runtime_settings()
     threads = AppServerThreadService(projects, chats, messages, transcripts, server, settings)
     runs = AppServerRunService(projects, threads, messages, server, 1, settings, db=db)
     project_id = projects.create_project(str(project_path))["id"]
-    chat_id = chats.upsert_chat_index(project_id, "old_thread", "継続作業", "old_thread", utc_now(), utc_now())["id"]
+    chat_id = chats.upsert_chat_index(project_id, "old_thread", "継続作業", "old_thread", utc_now(), utc_now(), str(transcript))["id"]
     original = messages.insert_message(chat_id, "user", "繰り返し実行する際は差分を確認する。", kind="instruction")
     automation = automations.create_automation(project_id, chat_id, "確認", "差分を確認する", 60, True)
     summary = "既存の作業を続け、繰り返し実行する際は差分を確認する。"
@@ -3680,7 +3700,22 @@ async def test_chat_handoff_uses_confirmed_summary_and_keeps_automation(
         else:
             assert previous_actions == [(expected_method, "old_thread")]
             assert chats.get_chat_row(project_id, chat_id)["codex_session_id"] == "new_thread"
-            assert [row["content"] for row in messages.list_messages(project_id, chat_id)] == [seed]
+            new_messages = [row["content"] for row in messages.list_messages(project_id, chat_id)]
+            if delete_result == "deleted_after_timeout":
+                assert len(new_messages) == 2 and new_messages[0] == seed and "削除の完了を確認できません" in new_messages[1]
+                threads.reconcile_handoff_delete_timeouts()
+                assert len(threads.list_archived_histories(project_id)) == 1
+                archived_rollout = cfg.codex_home / "archived_sessions" / transcript.name
+                archived_rollout.parent.mkdir()
+                transcript.rename(archived_rollout)
+                delete_native_metadata()
+                threads.reconcile_handoff_delete_timeouts()
+                assert len(threads.list_archived_histories(project_id)) == 1
+                archived_rollout.unlink()
+                threads.reconcile_handoff_delete_timeouts()
+                assert server.requests.count(("thread/delete", {"threadId": "old_thread"})) == 1
+            else:
+                assert new_messages == [seed]
             assert db.fetchone("SELECT 1 FROM handoff_hidden_threads WHERE thread_id='old_thread'")
             assert not db.fetchone("SELECT 1 FROM handoff_hidden_threads WHERE thread_id='new_thread'")
             assert chats.archive_confirmed_imported_chats(project_id, {"old_thread"}) == 0
@@ -3717,9 +3752,10 @@ async def test_history_sizes_and_permanent_archive_deletion(linux_tmp_path: Path
     ])
 
     class DeleteAppServer(TurnStartAppServer):
-        async def request(self, method: str, params: dict) -> dict:
+        async def request(self, method: str, params: dict, timeout: float | None = None) -> dict:
             result = await super().request(method, params)
             if method == "thread/delete":
+                assert timeout == 120
                 assert params["threadId"] == "archived"
                 archived_path.unlink()
             return result
