@@ -225,6 +225,8 @@ class ChatService:
     def should_resume_run(self, chat_id: str, run_id: str | None) -> bool:
         if not run_id:
             return False
+        if self.db.fetchone("SELECT 1 FROM handoff_runs WHERE run_id=?", (run_id,)):
+            return False
         run = self.db.fetchone("SELECT rowid AS run_order, status, terminal_reason FROM runs WHERE id = ? AND chat_id = ?", (run_id, chat_id))
         if run is None or run["status"] == "succeeded":
             return False
@@ -574,7 +576,8 @@ class ChatService:
             SET archived_at = ?, updated_at = ?
             WHERE project_id = ?
               AND archived_at IS NULL
-              AND (id IN ({placeholders}) OR codex_session_id IN ({placeholders}))
+              AND ((id IN ({placeholders}) AND id NOT IN (SELECT thread_id FROM handoff_hidden_threads))
+                OR (codex_session_id IN ({placeholders}) AND codex_session_id NOT IN (SELECT thread_id FROM handoff_hidden_threads)))
             """,
             (now, now, project_id, *sorted(confirmed_chat_ids), *sorted(confirmed_chat_ids)),
         )

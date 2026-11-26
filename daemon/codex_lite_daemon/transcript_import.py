@@ -122,23 +122,26 @@ class TranscriptImportService:
         for session in sessions:
             if session.hidden or session.archived or not session.can_continue:
                 continue
-            self.chats.upsert_chat_index(
-                project["id"],
-                session.id,
-                session.title,
-                session.id,
-                session.created_at or session.timestamp,
-                session.timestamp,
-                str(session.transcript_path) if session.transcript_path is not None else None,
-                session.archived_at if session.archived else None,
-                session.archived_state_known,
-                session.can_continue,
-                session.continue_disabled_reason,
-            )
-            self.chats.db.execute(
-                "UPDATE chats SET parent_thread_id = ? WHERE project_id = ? AND codex_session_id = ? AND parent_thread_id IS NOT ?",
-                (session.parent_thread_id, project["id"], session.id, session.parent_thread_id),
-            )
+            with self.chats.db._lock:
+                if self.chats.db.fetchone("SELECT 1 FROM handoff_hidden_threads WHERE thread_id=?", (session.id,)):
+                    continue
+                self.chats.upsert_chat_index(
+                    project["id"],
+                    session.id,
+                    session.title,
+                    session.id,
+                    session.created_at or session.timestamp,
+                    session.timestamp,
+                    str(session.transcript_path) if session.transcript_path is not None else None,
+                    session.archived_at if session.archived else None,
+                    session.archived_state_known,
+                    session.can_continue,
+                    session.continue_disabled_reason,
+                )
+                self.chats.db.execute(
+                    "UPDATE chats SET parent_thread_id = ? WHERE project_id = ? AND codex_session_id = ? AND parent_thread_id IS NOT ?",
+                    (session.parent_thread_id, project["id"], session.id, session.parent_thread_id),
+                )
             indexed += 1
         self.chats.archive_confirmed_imported_chats(project["id"], confirmed_hidden_ids)
         return indexed
@@ -397,7 +400,16 @@ class TranscriptImportService:
                 page.append(message)
         return page, has_more
 
-    def find_transcript_path(self, project_path: str, session_id: str, transcript_path: str | None = None, include_internal: bool = False) -> Path | None:
+    def archived_sessions(self, project_path: str) -> list[TranscriptSession]:
+        if self.codex_state is None:
+            return []
+        project = Path(project_path).resolve()
+        return [
+            session for session in self._transcript_sessions()
+            if session.path == project and session.archived_state_known and session.archived and not session.hidden
+        ]
+
+    def find_transcript_path(self, project_path: str, session_id: str, transcript_path: str | None = None, include_internal: bool = False, include_archived: bool = False) -> Path | None:
         if transcript_path:
             transcript = self._validated_transcript_path(
                 transcript_path,
@@ -408,7 +420,18 @@ class TranscriptImportService:
             )
             if transcript is not None:
                 return transcript
-        return self._find_transcript_path(project_path, session_id, include_internal=include_internal)
+        path = self._find_transcript_path(project_path, session_id, include_internal=include_internal)
+        if path is not None and path.is_file():
+            return path
+        if include_archived:
+            homes = self._all_codex_homes() if include_internal else self._codex_homes()
+            for home in homes:
+                for candidate in (home / "archived_sessions").glob("*.jsonl"):
+                    if candidate.stem.endswith(f"-{session_id}"):
+                        resolved = self._validated_transcript_path(str(candidate), project_path, session_id, include_internal=include_internal)
+                        if resolved is not None:
+                            return resolved
+        return path
 
     def _find_transcript_path(self, project_path: str, session_id: str, include_internal: bool = False) -> Path | None:
         try:

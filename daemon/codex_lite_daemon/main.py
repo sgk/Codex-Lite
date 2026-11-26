@@ -32,6 +32,7 @@ from .dynamic_tools import CodexLiteDynamicTools
 from .errors import AppError
 from .file_service import FileService
 from .history_retention import run_history_maintenance
+from .handoff import latest_handoff_preview
 from .process_env import codex_process_env
 from .remote_gateway import RemoteGateway
 from .run_service import RunService
@@ -336,6 +337,20 @@ def create_app(config: Config | None = None) -> Starlette:
         remote_gateway.mark_catalog_changed()
         return chat
 
+    @get("/projects/{project_id}/archived-histories")
+    async def list_archived_histories(project_id: str) -> list[dict]:
+        return await asyncio.to_thread(app_threads.list_archived_histories, project_id)
+
+    @post("/projects/{project_id}/archived-histories/{chat_id}/delete")
+    async def delete_archived_history(project_id: str, chat_id: str) -> dict:
+        if not use_app_server:
+            raise AppError("archive_delete_unsupported", "履歴の削除にはapp-serverモードが必要です。", 409)
+        return await app_threads.delete_archived_history(project_id, chat_id)
+
+    @get("/projects/{project_id}/chats/{chat_id}/history-size")
+    async def get_chat_history_size(project_id: str, chat_id: str) -> dict:
+        return await asyncio.to_thread(app_threads.history_size, project_id, chat_id)
+
     @get("/projects/{project_id}/chats/{chat_id}")
     async def get_chat(project_id: str, chat_id: str) -> dict:
         if use_app_server:
@@ -448,6 +463,7 @@ def create_app(config: Config | None = None) -> Starlette:
 
     @post("/projects/{project_id}/chats/{chat_id}/messages")
     async def create_message(project_id: str, chat_id: str, body: dict) -> dict:
+        content = _required_str(body, "content", min_length=1)
         if use_app_server:
             followup_run_id = _optional_str(body, "followupRunId")
             if followup_run_id:
@@ -455,12 +471,32 @@ def create_app(config: Config | None = None) -> Starlette:
                 chats.get_chat_row(project_id, chat_id)
                 if previous["chatId"] != chat_id:
                     raise AppError("run_chat_mismatch", "Run does not belong to this chat.", 409)
-                result = await app_runs.submit_followup(followup_run_id, _required_str(body, "content", min_length=1), _attachments(body), _optional_str(body, "requestId"))
+                result = await app_runs.submit_followup(followup_run_id, content, _attachments(body), _optional_str(body, "requestId"))
             else:
-                result = await app_runs.submit_message(project_id, chat_id, _required_str(body, "content", min_length=1), _attachments(body), _optional_str(body, "requestId"))
+                result = await app_runs.submit_message(project_id, chat_id, content, _attachments(body), _optional_str(body, "requestId"))
         else:
-            result = runs.start_message_run(project_id, chat_id, _required_str(body, "content", min_length=1))
+            result = runs.start_message_run(project_id, chat_id, content)
         return result
+
+    @post("/projects/{project_id}/chats/{chat_id}/handoff/preview")
+    async def create_handoff_preview(project_id: str, chat_id: str, body: dict) -> dict:
+        if not use_app_server:
+            raise AppError("handoff_unsupported", "引き継ぎにはapp-serverモードが必要です。", 409)
+        return await app_runs.start_handoff_preview(project_id, chat_id, _optional_str(body, "requestId"))
+
+    @get("/projects/{project_id}/chats/{chat_id}/handoff/preview")
+    async def get_handoff_preview(project_id: str, chat_id: str) -> dict:
+        chats.get_chat_row(project_id, chat_id)
+        return latest_handoff_preview(chats, chat_id)
+
+    @post("/projects/{project_id}/chats/{chat_id}/handoff/confirm")
+    async def confirm_handoff(project_id: str, chat_id: str, body: dict) -> dict:
+        if not use_app_server:
+            raise AppError("handoff_unsupported", "引き継ぎにはapp-serverモードが必要です。", 409)
+        return await app_runs.confirm_handoff(
+            project_id, chat_id, _required_str(body, "previewRunId", min_length=1),
+            _required_str(body, "action", min_length=1), _optional_str(body, "requestId"),
+        )
 
     @get("/projects/{project_id}/chats/{chat_id}/submissions/{request_id}")
     async def get_submission_receipt(project_id: str, chat_id: str, request_id: str) -> dict | None:

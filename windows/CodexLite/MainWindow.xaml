@@ -600,6 +600,10 @@
                                 <ContextMenu>
                                     <MenuItem Header="変更 (F2)" Click="RenameChatMenu_Click"
                                               Tag="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource AncestorType={x:Type ContextMenu}}}"/>
+                                    <MenuItem Header="引き継ぎ要約を作成" Click="StartHandoffPreview_Click"
+                                              Tag="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource AncestorType={x:Type ContextMenu}}}"/>
+                                    <MenuItem Header="引き継ぎを確認…" Click="ConfirmHandoff_Click"
+                                              Tag="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource AncestorType={x:Type ContextMenu}}}"/>
                                     <MenuItem Header="アーカイブ" Click="ArchiveChatMenu_Click"
                                               Tag="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource AncestorType={x:Type ContextMenu}}}"/>
                                 </ContextMenu>
@@ -746,6 +750,10 @@
                                 <Button.ContextMenu>
                                     <ContextMenu>
                                         <MenuItem Header="変更 (F2)" Click="RenameChatMenu_Click"
+                                                  Tag="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource AncestorType={x:Type ContextMenu}}}"/>
+                                        <MenuItem Header="引き継ぎ要約を作成" Click="StartHandoffPreview_Click"
+                                                  Tag="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource AncestorType={x:Type ContextMenu}}}"/>
+                                        <MenuItem Header="引き継ぎを確認…" Click="ConfirmHandoff_Click"
                                                   Tag="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource AncestorType={x:Type ContextMenu}}}"/>
                                         <MenuItem Header="アーカイブ" Click="ArchiveChatMenu_Click"
                                                   Tag="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource AncestorType={x:Type ContextMenu}}}"/>
@@ -1899,8 +1907,14 @@
                             <RowDefinition Height="Auto"/>
                             <RowDefinition Height="*"/>
                         </Grid.RowDefinitions>
-                        <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
-                            <TextBlock Text="権限・承認はチャット欄のCodexモードに連動します" Foreground="#666" VerticalAlignment="Center"/>
+                        <StackPanel Margin="0,0,0,8">
+                            <TextBlock Text="権限・承認はチャット欄のCodexモードに連動します" Foreground="#666"/>
+                            <DockPanel Margin="0,6,0,0">
+                                <Button x:Name="ArchivedHistoriesButton" DockPanel.Dock="Right"
+                                        Content="アーカイブ済み履歴…" Click="OpenArchivedHistories_Click" IsEnabled="False"/>
+                                <TextBlock x:Name="DiagnosticsHistorySizeText" Margin="0,0,8,0"
+                                           VerticalAlignment="Center" TextWrapping="Wrap" Text="履歴ファイル：チャットを選択"/>
+                            </DockPanel>
                         </StackPanel>
                         <Border Grid.Row="1"
                                 Background="#F6F8FA"

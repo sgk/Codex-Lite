@@ -18,9 +18,10 @@ from typing import Any
 from .app_server import SERVER_REQUEST_ID_KEY, AppServerClient, AppServerNotification
 from .deepseek import DEEPSEEK_PROVIDER, model_provider_for_model, read_deepseek_balance
 from .db import Database
+from .handoff import PREVIEW_PROMPT, Handoff, confirmed_handoff, ensure_unshared_history, switch_history
 from .history_store import HistoryStore
 from .errors import AppError
-from .dynamic_tools import CodexLiteDynamicTools
+from .dynamic_tools import LIST_AUTOMATIONS_TOOL, CodexLiteDynamicTools
 from .provider_context import PROVIDER_CONTEXT_PREFIX
 from .run_service import EventHub
 from .services import ChatService, MessageService, ProjectService
@@ -65,6 +66,7 @@ class AppServerThreadService:
         self.settings = settings
         self.dynamic_tools = dynamic_tools
         self.history = HistoryStore(messages.db)
+        self._archive_operation_lock = asyncio.Lock()
 
     async def list_chats(self, project_id: str, sync: bool = False) -> list[dict]:
         project = self.projects.get_project_row(project_id)
@@ -174,6 +176,97 @@ class AppServerThreadService:
         # app-server's permanent delete operation.
         self.chats.get_chat_row(project_id, chat_id)
         self.chats.delete_chat(project_id, chat_id)
+
+    def _history_sources(self, project_id: str, chat: dict) -> list[tuple[str, str, str | None]]:
+        chat_id = chat["id"]
+        primary = chat.get("codex_session_id")
+        sources = [
+            (row["provider"], row["thread_id"],
+             row["transcript_path"] or (chat.get("transcript_path") if row["thread_id"] == primary else None))
+            for row in self.chats.list_provider_threads(project_id, chat_id)
+        ]
+        if primary and not any(thread_id == primary for _, thread_id, _ in sources):
+            sources.append(("openai", primary, chat.get("transcript_path")))
+        return sorted(sources, key=lambda source: (source[1] != primary, source[0] != "openai"))
+
+    def _measure_history(self, project_path: str, sources: list[tuple[str, str, str | None]], archived: bool = False) -> dict:
+        files = []
+        counted = set()
+        for provider, thread_id, saved_path in sources:
+            internal = provider == DEEPSEEK_PROVIDER
+            path = self.transcripts.find_transcript_path(
+                project_path, thread_id, saved_path, include_internal=internal, include_archived=archived,
+            )
+            if path is None or path in counted:
+                continue
+            try:
+                size = path.stat().st_size
+            except FileNotFoundError:
+                continue
+            counted.add(path)
+            files.append({"provider": provider, "bytes": size})
+        return {"totalBytes": sum(file["bytes"] for file in files), "files": files}
+
+    def history_size(self, project_id: str, chat_id: str) -> dict:
+        project = self.projects.get_project_row(project_id)
+        with self.chats.db._lock:
+            chat = self.chats.get_chat_row(project_id, chat_id)
+            sources = self._history_sources(project_id, chat)
+        return self._measure_history(project["path"], sources, chat["archived_at"] is not None)
+
+    def _archived_histories(self, project_id: str, project_path: str) -> dict[str, tuple[dict, list[tuple[str, str, str | None]]]]:
+        db = self.chats.db
+        with db._lock:
+            rows = db.fetchall("SELECT * FROM chats WHERE project_id=? AND archived_at IS NOT NULL", (project_id,))
+            known = {row["thread_id"] for row in db.fetchall(
+                """SELECT id AS thread_id FROM chats UNION SELECT codex_session_id FROM chats
+                   UNION SELECT thread_id FROM chat_provider_threads
+                   UNION SELECT thread_id FROM handoff_hidden_threads""",
+            )}
+            result = {row["id"]: (row, self._history_sources(project_id, row)) for row in rows}
+        for session in self.transcripts.archived_sessions(project_path):
+            if session.id not in known:
+                result[session.id] = (
+                    {"id": session.id, "title": session.title, "archived_at": session.archived_at or session.timestamp},
+                    [("openai", session.id, str(session.transcript_path) if session.transcript_path else None)],
+                )
+        return result
+
+    def list_archived_histories(self, project_id: str) -> list[dict]:
+        project_path = self.projects.get_project_row(project_id)["path"]
+        result = [
+            {"id": row["id"], "title": row["title"], "archivedAt": row["archived_at"],
+             **self._measure_history(project_path, sources, archived=True)}
+            for row, sources in self._archived_histories(project_id, project_path).values()
+        ]
+        return sorted(result, key=lambda row: (-row["totalBytes"], row["title"], row["id"]))
+
+    async def delete_archived_history(self, project_id: str, chat_id: str) -> dict:
+        project_path = self.projects.get_project_row(project_id)["path"]
+        async with self._archive_operation_lock:
+            entry = (await asyncio.to_thread(self._archived_histories, project_id, project_path)).get(chat_id)
+            if entry is None:
+                raise AppError("archive_not_found", "アーカイブ済み履歴が見つかりません。", 404)
+            _, sources = entry
+            db = self.chats.db
+            if db.fetchone("SELECT 1 FROM runs WHERE chat_id=? AND status IN ('queued', 'running') LIMIT 1", (chat_id,)):
+                raise AppError("archive_busy", "履歴の処理が実行中です。完了後に再試行してください。", 409)
+            for _, thread_id, _ in sources:
+                ensure_unshared_history(db, chat_id, thread_id, active_only=False)
+            for provider, thread_id, saved_path in sources:
+                client = _app_server_for_provider(self.app_server, provider)
+                try:
+                    await client.request("thread/delete", {"threadId": thread_id})
+                except AppError as exc:
+                    if not _is_thread_not_found(exc) or (await asyncio.to_thread(
+                        self._measure_history, project_path, [(provider, thread_id, saved_path)], True,
+                    ))["files"]:
+                        raise
+            with db.transaction():
+                db.executemany("INSERT OR IGNORE INTO handoff_hidden_threads(thread_id) VALUES (?)",
+                               [(thread_id,) for _, thread_id, _ in sources])
+                db.execute("DELETE FROM chats WHERE project_id=? AND id=? AND archived_at IS NOT NULL", (project_id, chat_id))
+            return {"deleted": True}
 
     async def list_messages(self, project_id: str, chat_id: str) -> list[dict]:
         return await asyncio.to_thread(self._read_messages, project_id, chat_id)
@@ -332,6 +425,13 @@ class AppServerThreadService:
                 history_initialized=True,
             )
 
+        thread_id = await self.start_provider_thread(app_server, provider, project_path, settings, chat["title"])
+        return self.chats.upsert_provider_thread(project_id, chat_id, provider, thread_id, history_initialized=False)
+
+    async def start_provider_thread(
+        self, app_server: Any, provider: str, project_path: str, settings: AppServerRuntimeSettings, title: str,
+        *, handoff_staging: bool = False,
+    ) -> str:
         start_params: dict[str, Any] = {"cwd": project_path}
         if settings.model:
             start_params["model"] = settings.model
@@ -343,12 +443,14 @@ class AppServerThreadService:
         thread_id = thread.get("id")
         if not isinstance(thread_id, str) or not thread_id:
             raise AppError("app_server_error", "thread/start did not return a thread id.", 502)
+        if handoff_staging:
+            self.chats.db.execute("INSERT INTO handoff_hidden_threads(thread_id) VALUES (?)", (thread_id,))
         await _apply_codex_lite_thread_settings(app_server, thread_id, settings)
         try:
-            await app_server.request("thread/name/set", {"threadId": thread_id, "name": chat.get("title") or "New Chat"})
+            await app_server.request("thread/name/set", {"threadId": thread_id, "name": title or "New Chat"})
         except AppError:
             pass
-        return self.chats.upsert_provider_thread(project_id, chat_id, provider, thread_id, history_initialized=False)
+        return thread_id
 
     async def context_for_provider(self, project_id: str, chat_id: str, provider: str, exclude_content: str | None = None, exclude_message_id: str | None = None) -> str:
         target_thread = self.chats.get_provider_thread(project_id, chat_id, provider)
@@ -471,6 +573,8 @@ class AppServerActiveRun:
     adopted: bool = False
     overload_retry_waiting: bool = False
     overload_retry_cancel: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    handoff: Handoff | None = field(default=None, repr=False)
+    handoff_preview: bool = False
 
 
 def _app_server_for_provider(app_server: Any, provider: str) -> Any:
@@ -622,11 +726,27 @@ class AppServerRunService:
         finally:
             await _release_run_lease(app_server)
 
-    async def submit_message(self, project_id: str, chat_id: str, content: str, attachments: list[dict[str, Any]] | None = None, request_id: str | None = None) -> dict:
+    async def start_handoff_preview(self, project_id: str, chat_id: str, request_id: str | None = None) -> dict:
+        return await self.submit_message(project_id, chat_id, PREVIEW_PROMPT, request_id=request_id, handoff_preview=True)
+
+    async def confirm_handoff(self, project_id: str, chat_id: str, preview_run_id: str, action: str, request_id: str | None = None) -> dict:
+        if action not in {"archive", "delete"}:
+            raise AppError("validation_error", "古い履歴の扱いを選択してください。", 400)
+        return await self.submit_message(
+            project_id, chat_id, "", request_id=request_id, handoff_confirmation=(preview_run_id, action),
+        )
+
+    async def submit_message(
+        self, project_id: str, chat_id: str, content: str, attachments: list[dict[str, Any]] | None = None,
+        request_id: str | None = None, *, handoff_preview: bool = False, handoff_confirmation: tuple[str, str] | None = None,
+    ) -> dict:
         """Save acceptance immediately; execution is owned by the daemon."""
         project = self.projects.get_project_row(project_id)
         chat = self.chats.get_chat_row(project_id, chat_id)
-        payload_hash = hashlib.sha256(json.dumps([project_id, chat_id, content, attachments or []], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        payload = [project_id, chat_id, content, attachments or []]
+        if handoff_preview or handoff_confirmation is not None:
+            payload.extend([handoff_preview, handoff_confirmation])
+        payload_hash = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
         if request_id is not None:
             if not request_id or len(request_id) > 200:
                 raise AppError("invalid_request_id", "Invalid submission request ID.", 400)
@@ -635,7 +755,7 @@ class AppServerRunService:
                 if receipt["payload_hash"] != payload_hash:
                     raise AppError("request_id_conflict", "Request ID was already used for different content.", 409)
                 return {"messageId": receipt["message_id"], "runId": receipt["run_id"], "createdAt": receipt["created_at"], "status": self.get_run(str(receipt["run_id"]))["status"], "eventSequence": 0}
-        if not bool(chat.get("can_continue", 1)):
+        if chat.get("archived_at") is not None or not bool(chat.get("can_continue", 1)):
             raise AppError("chat_read_only", str(chat.get("continue_disabled_reason") or "This chat is read-only."), 409)
         if chat_id in self._starting_chats or any(r.chat_id == chat_id and r.status in {"queued", "running"} for r in self.runs.values()):
             raise AppError("run_already_active_in_chat", "Another run is already active in this chat.", 409)
@@ -643,8 +763,14 @@ class AppServerRunService:
             raise AppError("run_already_active", "Another run is already active.", 409)
         settings = self.threads.settings_for_chat(project_id, chat_id)
         run_id = new_id("run")
+        handoff = None
         with self.chats.db.transaction():
+            if handoff_confirmation is not None:
+                handoff = confirmed_handoff(self.chats, chat_id, *handoff_confirmation)
+                content = handoff.instruction
             self._insert_run_row(run_id, chat_id)
+            if handoff_preview or handoff is not None:
+                self.chats.db.execute("INSERT INTO handoff_runs VALUES (?, ?)", (run_id, "confirm" if handoff else "preview"))
             message = self.messages.insert_message(chat_id, "user", _content_with_attachment_summary(content, attachments or []), run_id=run_id, kind="instruction", attachments=attachments)
             if request_id is not None:
                 self.chats.db.execute("INSERT INTO submission_receipts(request_id, payload_hash, run_id, message_id, created_at) VALUES (?, ?, ?, ?, ?)", (request_id, payload_hash, run_id, message["id"], message["createdAt"]))
@@ -652,13 +778,13 @@ class AppServerRunService:
         # never hold the admission path for other chats.
         self._starting_chats.add(chat_id)
         self.runs[run_id] = AppServerActiveRun("", "", chat_id, provider=model_provider_for_model(settings.model), status="queued")
-        self._submission_tasks[run_id] = asyncio.create_task(self._execute_submission(run_id, project_id, chat_id, content, attachments, project, chat, message, settings))
+        self._submission_tasks[run_id] = asyncio.create_task(self._execute_submission(run_id, project_id, chat_id, content, attachments, project, chat, message, settings, handoff, handoff_preview))
         return {"messageId": message["id"], "runId": run_id, "status": "queued", "createdAt": message["createdAt"], "eventSequence": 0}
 
-    async def _execute_submission(self, run_id: str, project_id: str, chat_id: str, content: str, attachments: list[dict[str, Any]] | None, project: dict, chat: dict, message: dict, settings: AppServerRuntimeSettings) -> None:
+    async def _execute_submission(self, run_id: str, project_id: str, chat_id: str, content: str, attachments: list[dict[str, Any]] | None, project: dict, chat: dict, message: dict, settings: AppServerRuntimeSettings, handoff: Handoff | None = None, handoff_preview: bool = False) -> None:
         try:
             await self.events.publish(run_id, "status", {"status": "queued", "messageId": message["id"], "createdAt": message["createdAt"]})
-            await self._start_message_run_reserved(project_id, chat_id, content, attachments, project, chat, run_id, message, settings)
+            await self._start_message_run_reserved(project_id, chat_id, content, attachments, project, chat, run_id, message, settings, handoff, handoff_preview)
             if chat.get("resume_on_start") and chat.get("resume_run_id"):
                 self.chats.clear_resume_on_start(chat_id, run_id=str(chat["resume_run_id"]))
         except (Exception, asyncio.CancelledError) as exc:
@@ -739,6 +865,8 @@ class AppServerRunService:
         accepted_run_id: str | None = None,
         accepted_message: dict | None = None,
         accepted_settings: AppServerRuntimeSettings | None = None,
+        handoff: Handoff | None = None,
+        handoff_preview: bool = False,
     ) -> dict:
         run_id = accepted_run_id or new_id("run")
         run_settings = accepted_settings or self.threads.settings_for_chat(project_id, chat_id)
@@ -748,10 +876,12 @@ class AppServerRunService:
         # actually sent, regardless of whether the user changed the dropdown
         # immediately beforehand.
         self.chats.record_model_reasoning_choice(run_settings.model, run_settings.reasoning_effort)
-        prior_context = await self.threads.context_for_provider(
-            project_id, chat_id, provider, exclude_content=content,
-            exclude_message_id=accepted_message.get("id") if accepted_message else None,
-        )
+        prior_context = ""
+        if handoff is None:
+            prior_context = await self.threads.context_for_provider(
+                project_id, chat_id, provider, exclude_content=content,
+                exclude_message_id=accepted_message.get("id") if accepted_message else None,
+            )
         provider_rows_before = self.chats.list_provider_threads(project_id, chat_id)
         last_provider = _latest_provider(provider_rows_before)
         if accepted_run_id is None:
@@ -772,13 +902,19 @@ class AppServerRunService:
         thread_id: str | None = None
         try:
             async with self._provider_turn_start_locks.setdefault(provider, asyncio.Lock()):
-                provider_thread = await self.threads.ensure_provider_thread(project_id, chat_id, project["path"], run_settings)
+                if handoff is None:
+                    provider_thread = await self.threads.ensure_provider_thread(project_id, chat_id, project["path"], run_settings)
+                else:
+                    new_thread_id = await self.threads.start_provider_thread(
+                        app_server, provider, project["path"], run_settings, chat["title"], handoff_staging=True,
+                    )
+                    provider_thread = {"thread_id": new_thread_id, "history_initialized": True}
                 input_items = _build_turn_input(content, attachments or [])
                 if prior_context and (not bool(provider_thread.get("history_initialized")) or (last_provider is not None and last_provider != provider)):
                     input_items[0]["text"] = _provider_context_prompt(prior_context, str(input_items[0].get("text") or ""))
                 candidate_thread_ids = [str(provider_thread["thread_id"])]
                 legacy_id = chat.get("codex_session_id")
-                if provider == "openai" and legacy_id and str(legacy_id) not in candidate_thread_ids:
+                if handoff is None and provider == "openai" and legacy_id and str(legacy_id) not in candidate_thread_ids:
                     candidate_thread_ids.append(str(legacy_id))
                 notification_queue = app_server.subscribe_queue(candidate_thread_ids[0])
                 response = None
@@ -800,9 +936,13 @@ class AppServerRunService:
                         "Codex thread was not found by app-server. No replacement session was created.",
                         404,
                     ) from last_thread_not_found
-                if thread_id != str(provider_thread["thread_id"]):
-                    self.chats.upsert_provider_thread(project_id, chat_id, provider, thread_id, history_initialized=bool(provider_thread.get("history_initialized")))
-                self.chats.upsert_provider_thread(project_id, chat_id, provider, thread_id, history_initialized=True)
+                if handoff is not None:
+                    if not _turn_id_from_response(response):
+                        raise AppError("app_server_error", "新しい履歴への送信を確認できませんでした。", 502)
+                else:
+                    if thread_id != str(provider_thread["thread_id"]):
+                        self.chats.upsert_provider_thread(project_id, chat_id, provider, thread_id, history_initialized=bool(provider_thread.get("history_initialized")))
+                    self.chats.upsert_provider_thread(project_id, chat_id, provider, thread_id, history_initialized=True)
         except (Exception, asyncio.CancelledError) as exc:
             if notification_queue is not None:
                 app_server.unsubscribe_queue(notification_queue)
@@ -832,11 +972,52 @@ class AppServerRunService:
             provider=provider,
             started_at=utc_now(),
             notification_queue=notification_queue,
+            handoff=handoff,
+            handoff_preview=handoff_preview,
         )
         self._start_run_row(run_id, thread_id, turn_id, provider)
         await self.events.publish(run_id, "status", {"status": "running"})
         self._start_watcher(run_id, notification_queue, app_server)
         return {"messageId": user_message["id"], "runId": run_id}
+
+    def _switch_handoff(self, project_id: str, chat_id: str, run_id: str, provider: str, thread_id: str, handoff: Handoff) -> None:
+        with self.threads.history.lock(chat_id):
+            switch_history(self.chats, project_id, chat_id, run_id, provider, thread_id, handoff)
+
+    async def _finish_handoff_cleanup(self, run_id: str, chat_id: str) -> None:
+        db = self.chats.db
+        rows = db.fetchall(
+            "SELECT * FROM handoff_cleanup WHERE run_id=? AND completed_at IS NULL AND error IS NULL",
+            (run_id,),
+        )
+        for row in rows:
+            client = _app_server_for_provider(self.app_server, row["provider"])
+            try:
+                await client.request(f'thread/{row["action"]}', {"threadId": row["thread_id"]})
+            except Exception as exc:
+                db.execute(
+                    "UPDATE handoff_cleanup SET error=? WHERE run_id=? AND provider=? AND thread_id=?",
+                    (str(exc), run_id, row["provider"], row["thread_id"]),
+                )
+                self.messages.insert_message(
+                    chat_id, "assistant",
+                    f"新しい履歴に切り替えました。古い履歴の処理に失敗しました。{exc}",
+                    run_id=run_id, kind="work",
+                )
+            else:
+                db.execute(
+                    "UPDATE handoff_cleanup SET completed_at=? WHERE run_id=? AND provider=? AND thread_id=?",
+                    (utc_now(), run_id, row["provider"], row["thread_id"]),
+                )
+        with db.transaction():
+            db.execute(
+                """DELETE FROM chats WHERE archived_at IS NOT NULL AND id IN (
+                       SELECT archive_chat_id FROM handoff_cleanup WHERE run_id=? AND action='delete'
+                   ) AND NOT EXISTS (
+                       SELECT 1 FROM handoff_cleanup WHERE run_id=? AND completed_at IS NULL
+                   )""",
+                (run_id, run_id),
+            )
 
     async def _start_turn(self, app_server: Any, thread_id: str, project_path: str, input_items: list[dict[str, Any]], settings: AppServerRuntimeSettings) -> dict:
         try:
@@ -1260,6 +1441,8 @@ class AppServerRunService:
                 return _run_out(run_id, run) | {"messageId": receipt["message_id"], "createdAt": receipt["created_at"]}
         if run.status != "running":
             raise AppError("steer_run_finished", "Run has already finished.", 409)
+        if run.handoff is not None or run.handoff_preview:
+            raise AppError("handoff_in_progress", "引き継ぎの処理が終わってから指示を送ってください。", 409)
         if run.overload_retry_waiting:
             raise AppError("overload_retry_waiting", "混雑のため再試行待ちです。再開後に追加指示を送ってください。", 409)
         clean_content = content.strip()
@@ -1572,6 +1755,8 @@ class AppServerRunService:
                                     await self.events.publish(run_id, "error", {"code": "server_overloaded", "message": run.error})
                                     return
                                 await complete_all_agent_messages()
+                                if run.handoff is not None:
+                                    raise AppError("handoff_completion_unverified", "新しい履歴での完了を確認できませんでした。古い履歴は維持しました。", 502)
                                 run.status = "succeeded"
                                 run.finished_at = utc_now()
                                 run.terminal_reason = "thread_idle_reconciled"
@@ -1647,8 +1832,15 @@ class AppServerRunService:
                     raw_request_id = notification.params[SERVER_REQUEST_ID_KEY]
                     request_id = str(raw_request_id)
                     if notification.method == "item/tool/call" and self.dynamic_tools is not None:
+                        tool = str(notification.params.get("tool") or "")
+                        if run.handoff is not None or (run.handoff_preview and tool != LIST_AUTOMATIONS_TOOL):
+                            await app_server.respond_server_request(raw_request_id, {
+                                "success": False,
+                                "contentItems": [{"type": "inputText", "text": "引き継ぎ中は設定を変更できません。"}],
+                            })
+                            continue
                         execution = await self.dynamic_tools.execute(
-                            str(notification.params.get("tool") or ""),
+                            tool,
                             notification.params.get("arguments"),
                             run.chat_id,
                             run.thread_id,
@@ -1808,7 +2000,7 @@ class AppServerRunService:
                         if not _notification_matches(notification, run):
                             continue
                         turn = notification.params.get("turn") or {}
-                        turn_status = str(turn.get("status") or "completed")
+                        turn_status = str(turn.get("status") or ("unknown" if run.handoff is not None else "completed"))
                         if turn_status == "failed" and overload_error is not None and overload_retries < len(OVERLOAD_RETRY_DELAYS_SECONDS):
                             await flush_all_pending_agent_output()
                             delay = OVERLOAD_RETRY_DELAYS_SECONDS[overload_retries]
@@ -1824,6 +2016,13 @@ class AppServerRunService:
                         if delay is None:
                             if turn_status == "completed":
                                 await complete_all_agent_messages()
+                                if run.handoff is not None:
+                                    chat = self.chats.get_chat_row_by_id(run.chat_id)
+                                    async with self.threads._archive_operation_lock:
+                                        await asyncio.to_thread(
+                                            self._switch_handoff, str(chat["project_id"]), run.chat_id, run_id, run.provider, run.thread_id, run.handoff,
+                                        )
+                                        await self._finish_handoff_cleanup(run_id, run.chat_id)
                             else:
                                 await flush_all_pending_agent_output()
                             run.status = "succeeded" if turn_status == "completed" else "cancelled" if turn_status in {"cancelled", "interrupted"} else "failed"
@@ -1836,7 +2035,10 @@ class AppServerRunService:
                             if run.error:
                                 await self.events.publish(run_id, "error", {"code": "server_overloaded", "message": run.error})
                             else:
-                                await self.events.publish(run_id, "done", {"status": run.status, "exitCode": 0 if run.status == "succeeded" else None})
+                                payload = {"status": run.status, "exitCode": 0 if run.status == "succeeded" else None}
+                                if run.status == "succeeded" and run.handoff is not None:
+                                    payload["historyThreadId"] = run.thread_id
+                                await self.events.publish(run_id, "done", payload)
                             return
                     try:
                         await asyncio.wait_for(run.overload_retry_cancel.wait(), timeout=delay)

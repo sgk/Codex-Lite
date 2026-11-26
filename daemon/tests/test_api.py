@@ -3597,6 +3597,168 @@ async def test_app_server_command_approval_is_streamed_and_resolved(linux_tmp_pa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("action", "turn_status", "expected_method"), [
+    ("archive", "completed", "thread/archive"),
+    ("delete", "completed", "thread/delete"),
+    ("delete", "failed", None),
+])
+async def test_chat_handoff_uses_confirmed_summary_and_keeps_automation(
+    linux_tmp_path: Path, action: str, turn_status: str, expected_method: str | None,
+) -> None:
+    class HandoffAppServer(TurnStartAppServer):
+        async def request(self, method: str, params: dict) -> dict:
+            if method == "thread/start":
+                self.requests.append((method, params))
+                return {"thread": {"id": "new_thread"}}
+            return await super().request(method, params)
+
+    cfg = make_test_config(linux_tmp_path)
+    project_path = linux_tmp_path / "project"
+    project_path.mkdir()
+    db = Database(cfg.database_path)
+    db.migrate()
+    projects = ProjectService(db, cfg)
+    chats = ChatService(db, projects)
+    messages = MessageService(db, chats)
+    automations = AutomationService(db, projects, chats)
+    transcripts = TranscriptImportService(cfg, projects, chats)
+    server = HandoffAppServer()
+    settings = make_runtime_settings()
+    threads = AppServerThreadService(projects, chats, messages, transcripts, server, settings)
+    runs = AppServerRunService(projects, threads, messages, server, 1, settings, db=db)
+    project_id = projects.create_project(str(project_path))["id"]
+    chat_id = chats.upsert_chat_index(project_id, "old_thread", "継続作業", "old_thread", utc_now(), utc_now())["id"]
+    original = messages.insert_message(chat_id, "user", "繰り返し実行する際は差分を確認する。", kind="instruction")
+    automation = automations.create_automation(project_id, chat_id, "確認", "差分を確認する", 60, True)
+    summary = "既存の作業を続け、繰り返し実行する際は差分を確認する。"
+
+    async def wait_for_submission(run_id: str) -> asyncio.Queue:
+        task = runs._submission_tasks.get(run_id)
+        if task:
+            await asyncio.wait_for(task, timeout=2)
+        assert runs.get_run(run_id)["status"] == "running"
+        return server.subscribers[-1]
+
+    async def wait_for_watcher() -> None:
+        await asyncio.wait_for(asyncio.gather(*runs._watcher_tasks), timeout=2)
+
+    try:
+        with pytest.raises(AppError, match="直前の引き継ぎ要約"):
+            await runs.confirm_handoff(project_id, chat_id, "missing", action)
+        preview = await runs.start_handoff_preview(project_id, chat_id)
+        queue = await wait_for_submission(preview["runId"])
+        await queue.put(AppServerNotification("item/completed", {
+            "threadId": "old_thread", "turnId": "turn_1",
+            "item": {"id": "summary", "type": "agentMessage", "phase": "final_answer", "text": summary},
+        }))
+        await queue.put(AppServerNotification("turn/completed", {
+            "threadId": "old_thread", "turn": {"id": "turn_1", "status": "completed"},
+        }))
+        await wait_for_watcher()
+        assert not any(method == "thread/start" for method, _ in server.requests)
+
+        accepted = await runs.confirm_handoff(project_id, chat_id, preview["runId"], action, request_id="confirmed-handoff")
+        queue = await wait_for_submission(accepted["runId"])
+        assert chats.get_chat_row(project_id, chat_id)["codex_session_id"] == "old_thread"
+        assert not any(method in {"thread/archive", "thread/delete"} for method, _ in server.requests)
+        seed = next(params["input"][0]["text"] for method, params in server.requests
+                    if method == "turn/start" and params["threadId"] == "new_thread")
+        assert seed.endswith(summary)
+        await queue.put(AppServerNotification("turn/completed", {
+            "threadId": "new_thread", "turn": {"id": "turn_1", "status": turn_status},
+        }))
+        await wait_for_watcher()
+
+        assert automations.get_automation(project_id, chat_id, automation["id"]) == automation
+        assert [chat["id"] for chat in chats.list_chats(project_id)] == [chat_id]
+        previous_actions = [(method, params["threadId"]) for method, params in server.requests
+                            if method in {"thread/archive", "thread/delete"}]
+        if expected_method is None:
+            assert previous_actions == []
+            assert chats.get_chat_row(project_id, chat_id)["codex_session_id"] == "old_thread"
+            assert original["id"] in {row["id"] for row in messages.list_messages(project_id, chat_id)}
+        else:
+            assert previous_actions == [(expected_method, "old_thread")]
+            assert chats.get_chat_row(project_id, chat_id)["codex_session_id"] == "new_thread"
+            assert [row["content"] for row in messages.list_messages(project_id, chat_id)] == [seed]
+            assert db.fetchone("SELECT 1 FROM handoff_hidden_threads WHERE thread_id='old_thread'")
+            assert not db.fetchone("SELECT 1 FROM handoff_hidden_threads WHERE thread_id='new_thread'")
+            assert chats.archive_confirmed_imported_chats(project_id, {"old_thread"}) == 0
+            archived = threads.list_archived_histories(project_id)
+            assert [row["title"] for row in archived] == (["継続作業"] if action == "archive" else [])
+            repeated = await runs.confirm_handoff(project_id, chat_id, preview["runId"], action, request_id="confirmed-handoff")
+            assert repeated["runId"] == accepted["runId"]
+            if action == "archive":
+                await threads.delete_archived_history(project_id, archived[0]["id"])
+                assert server.requests[-1] == ("thread/delete", {"threadId": "old_thread"})
+                assert threads.list_archived_histories(project_id) == []
+                assert automations.get_automation(project_id, chat_id, automation["id"]) == automation
+    finally:
+        await runs.close_submissions()
+        await runs.close_watchers()
+        await runs.flush_events()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_history_sizes_and_permanent_archive_deletion(linux_tmp_path: Path) -> None:
+    cfg = make_test_config(linux_tmp_path)
+    project_path = linux_tmp_path / "project"
+    project_path.mkdir()
+    active_path = cfg.codex_home / "sessions" / "active.jsonl"
+    archived_path = cfg.codex_home / "archived_sessions" / "archived.jsonl"
+    for path, thread_id in [(active_path, "active"), (archived_path, "archived")]:
+        path.parent.mkdir(parents=True)
+        path.write_text(json_line({"type": "session_meta", "payload": {"id": thread_id, "cwd": str(project_path)}}),
+                        encoding="utf-8")
+    write_codex_state_db(cfg, [
+        ("active", str(project_path), "Active", str(active_path), 0, 1_782_550_800_000, 1_782_550_801_000, None),
+        ("archived", str(project_path), "Archived", str(archived_path), 1, 1_782_550_800_000, 1_782_550_801_000, 1_782_550_802_000),
+    ])
+
+    class DeleteAppServer(TurnStartAppServer):
+        async def request(self, method: str, params: dict) -> dict:
+            result = await super().request(method, params)
+            if method == "thread/delete":
+                assert params["threadId"] == "archived"
+                archived_path.unlink()
+            return result
+
+    db = Database(cfg.database_path)
+    db.migrate()
+    projects = ProjectService(db, cfg)
+    chats = ChatService(db, projects)
+    transcripts = TranscriptImportService(cfg, projects, chats, CodexStateService(cfg))
+    threads = AppServerThreadService(projects, chats, MessageService(db, chats), transcripts, DeleteAppServer(), make_runtime_settings())
+    try:
+        project = projects.create_project(str(project_path))
+        project_id = project["id"]
+        transcripts.index_project(project)
+        chats.upsert_provider_thread(project_id, "active", "openai", "active", history_initialized=True)
+        chats.upsert_provider_thread(project_id, "active", "deepseek", "active", history_initialized=True)
+        size = active_path.stat().st_size
+        assert threads.history_size(project_id, "active") == {
+            "totalBytes": size, "files": [{"provider": "openai", "bytes": size}],
+        }
+        archived = threads.list_archived_histories(project_id)
+        assert [(row["id"], row["totalBytes"]) for row in archived] == [("archived", archived_path.stat().st_size)]
+        with pytest.raises(AppError, match="アーカイブ済み履歴が見つかりません"):
+            await threads.delete_archived_history(project_id, "active")
+        chats.upsert_chat_index(project_id, "archived", "Archived", "archived", utc_now(), utc_now(),
+                               str(archived_path), utc_now(), True, False)
+        chats.upsert_provider_thread(project_id, "active", "openai", "archived", history_initialized=True)
+        with pytest.raises(AppError, match="同じ履歴"):
+            await threads.delete_archived_history(project_id, "archived")
+        chats.upsert_provider_thread(project_id, "active", "openai", "active", history_initialized=True)
+        assert await threads.delete_archived_history(project_id, "archived") == {"deleted": True}
+        assert threads.list_archived_histories(project_id) == []
+        assert active_path.is_file()
+        assert not archived_path.exists()
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
 async def test_app_server_dynamic_tool_call_creates_automation_and_responds(linux_tmp_path: Path) -> None:
     project_dir = linux_tmp_path / "project"
     project_dir.mkdir()

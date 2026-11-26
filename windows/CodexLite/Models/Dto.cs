@@ -107,6 +107,11 @@ public sealed record ChatDto(
     string LatestMessageVersion = "",
     string? ParentThreadId = null);
 
+public sealed record HandoffPreviewDto(string RunId, string Summary);
+public sealed record HistoryFileSizeDto(string Provider, long Bytes);
+public sealed record ChatHistorySizeDto(long TotalBytes, List<HistoryFileSizeDto> Files);
+public sealed record ArchivedHistoryDto(string Id, string Title, string? ArchivedAt, long TotalBytes, List<HistoryFileSizeDto> Files);
+
 public sealed record AutomationDto(
     string Id,
     string ProjectId,

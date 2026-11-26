@@ -2202,6 +2202,20 @@ public partial class MainWindow : Window
             else
             {
                 chatItem = existingChatItem;
+                var oldThreadId = chatItem.Chat.CodexSessionId;
+                if (oldThreadId is not null && chat.CodexSessionId is not null
+                    && !string.Equals(oldThreadId, chat.CodexSessionId, StringComparison.Ordinal))
+                {
+                    RemoveChatHistoryCache(ChatHistoryCacheKey(projectItem.Project.Id, chat.Id));
+                    _chatsWithUnloadedHistory.Remove((projectItem.Project.Id, chat.Id));
+                    if (_selectedProject?.Id == projectItem.Project.Id && _selectedChat?.Id == chat.Id)
+                    {
+                        _selectedChat = chat;
+                        ShowEmptyMessageCollection();
+                        _ = RefreshMessagesAsync();
+                        _ = RefreshChatHistorySizeAsync();
+                    }
+                }
                 chatItem.SetChat(chat);
                 var currentIndex = projectItem.Chats.IndexOf(chatItem);
                 if (currentIndex < 0)
@@ -3097,6 +3111,7 @@ public partial class MainWindow : Window
         ClearAutomationContext();
         UpdateRightPaneVisibility();
         ApplySavedTabSelection();
+        _ = RefreshChatHistorySizeAsync();
         if (FindProjectItem(project.Id) is ProjectTreeItem projectItem)
         {
             await LoadProjectChatsAsync(projectItem);
@@ -3132,6 +3147,7 @@ public partial class MainWindow : Window
         RefreshSendTransportReadiness();
         UpdateRightPaneVisibility();
         ApplySavedTabSelection();
+        _ = RefreshChatHistorySizeAsync();
         StatusText.Text = $"project | {project.Name} | {project.Path}";
         NewChatMessageBox.Focus();
         SaveUiState();
@@ -3168,6 +3184,7 @@ public partial class MainWindow : Window
         ClearAutomationContext();
         UpdateRightPaneVisibility();
         ApplySavedTabSelection();
+        _ = RefreshChatHistorySizeAsync();
         BeginChatHistoryLoading(generation, item.Chat.Title);
         try
         {
@@ -5047,6 +5064,7 @@ public partial class MainWindow : Window
             if (CurrentChatHistoryCache() is { IsLoaded: true } entry && (entry.PendingScrollUpdate || entry.WasNearEnd))
                 ScheduleHistoryScrollUpdate(entry);
         }
+        _ = RefreshChatHistorySizeAsync();
         SaveUiState();
     }
 
@@ -5392,6 +5410,7 @@ public partial class MainWindow : Window
                 _json);
             DiagnosticsBox.Text = diagnostics.ToJsonString(_json);
         });
+        await RefreshChatHistorySizeAsync();
     }
 
     private async Task RefreshModelListAsync(CancellationToken cancellationToken = default)
@@ -8637,7 +8656,10 @@ public partial class MainWindow : Window
                         // The completed stream already contains the visible answer.
                         // Replacing it with the persisted row is best-effort and must
                         // neither delay run completion nor fabricate an error answer.
-                        _ = ReconcileTerminalRunConclusionAsync(projectId, chatId, runId);
+                        if (ExtractSseString(item.Data, "historyThreadId").Length > 0 && FindProjectItem(projectId) is { } projectItem)
+                            await LoadProjectChatsAsync(projectItem);
+                        else
+                            _ = ReconcileTerminalRunConclusionAsync(projectId, chatId, runId);
                     }
                     _lastRunEventSequenceByRun.Remove(runId);
                     break;

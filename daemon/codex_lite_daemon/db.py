@@ -80,6 +80,26 @@ CREATE TABLE IF NOT EXISTS chat_provider_threads (
   PRIMARY KEY(chat_id, provider)
 );
 
+CREATE TABLE IF NOT EXISTS handoff_hidden_threads (
+  thread_id TEXT PRIMARY KEY
+);
+
+CREATE TABLE IF NOT EXISTS handoff_runs (
+  run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+  phase TEXT NOT NULL CHECK(phase IN ('preview', 'confirm'))
+);
+
+CREATE TABLE IF NOT EXISTS handoff_cleanup (
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  archive_chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+  provider TEXT NOT NULL,
+  thread_id TEXT NOT NULL,
+  action TEXT NOT NULL CHECK(action IN ('archive', 'delete')),
+  completed_at TEXT,
+  error TEXT,
+  PRIMARY KEY (run_id, provider, thread_id)
+);
+
 CREATE TABLE IF NOT EXISTS model_reasoning_history (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   model TEXT NOT NULL,

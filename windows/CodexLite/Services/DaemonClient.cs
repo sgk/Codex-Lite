@@ -539,6 +539,31 @@ public sealed class DaemonClient
     public Task<ChatDto?> ArchiveChatAsync(string projectId, string chatId, CancellationToken cancellationToken = default) =>
         PostAsync<ChatDto>($"/projects/{projectId}/chats/{chatId}/archive", new { }, cancellationToken);
 
+    public Task<MessagePostResult?> StartHandoffPreviewAsync(string projectId, string chatId, string requestId, CancellationToken cancellationToken = default) =>
+        PostAsync<MessagePostResult>($"/projects/{projectId}/chats/{chatId}/handoff/preview", new { requestId }, cancellationToken);
+
+    public async Task<HandoffPreviewDto?> GetHandoffPreviewAsync(string projectId, string chatId, CancellationToken cancellationToken = default)
+    {
+        using var response = await _http.GetAsync($"/projects/{projectId}/chats/{chatId}/handoff/preview", cancellationToken);
+        if (!response.IsSuccessStatusCode)
+        {
+            throw DaemonRequestException.FromResponse(response.StatusCode, await response.Content.ReadAsStringAsync(cancellationToken));
+        }
+        return await response.Content.ReadFromJsonAsync<HandoffPreviewDto>(JsonOptions, cancellationToken);
+    }
+
+    public Task<MessagePostResult?> ConfirmHandoffAsync(string projectId, string chatId, string previewRunId, string action, string requestId, CancellationToken cancellationToken = default) =>
+        PostAsync<MessagePostResult>($"/projects/{projectId}/chats/{chatId}/handoff/confirm", new { previewRunId, action, requestId }, cancellationToken);
+
+    public Task<ChatHistorySizeDto?> GetChatHistorySizeAsync(string projectId, string chatId, CancellationToken cancellationToken = default) =>
+        _http.GetFromJsonAsync<ChatHistorySizeDto>($"/projects/{projectId}/chats/{chatId}/history-size", JsonOptions, cancellationToken);
+
+    public Task<List<ArchivedHistoryDto>?> ListArchivedHistoriesAsync(string projectId, CancellationToken cancellationToken = default) =>
+        _http.GetFromJsonAsync<List<ArchivedHistoryDto>>($"/projects/{projectId}/archived-histories", JsonOptions, cancellationToken);
+
+    public Task DeleteArchivedHistoryAsync(string projectId, string chatId, CancellationToken cancellationToken = default) =>
+        PostAsync<object>($"/projects/{projectId}/archived-histories/{chatId}/delete", new { }, cancellationToken);
+
     public Task<AppSettingsDto?> GetChatSettingsAsync(string projectId, string chatId, CancellationToken cancellationToken = default) =>
         _http.GetFromJsonAsync<AppSettingsDto>($"/projects/{projectId}/chats/{chatId}/settings", JsonOptions, cancellationToken);
 
