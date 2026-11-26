@@ -1,3 +1,5 @@
+using System.Collections.ObjectModel;
+using System.ComponentModel;
 using System.Windows;
 using System.Windows.Controls;
 using CodexLite.Models;
@@ -10,32 +12,40 @@ public partial class ArchivedHistoriesDialog : Window
 {
     private readonly DaemonClient _client;
     private readonly ProjectDto _project;
+    private readonly ObservableCollection<HistoryRow> _rows = new();
     private bool _busy;
+    private bool _deleting;
 
     public ArchivedHistoriesDialog(DaemonClient client, ProjectDto project)
     {
         _client = client;
         _project = project;
         InitializeComponent();
+        HistoriesGrid.ItemsSource = _rows;
         Title = $"{Title} — {project.Name}";
     }
 
     private async void Window_Loaded(object sender, RoutedEventArgs e) => await RefreshAsync();
     private async void Refresh_Click(object sender, RoutedEventArgs e) => await RefreshAsync();
+    private void Window_Closing(object? sender, CancelEventArgs e) => e.Cancel = _deleting;
 
     private async Task RefreshAsync()
     {
+        if (_busy)
+            return;
+
         SetBusy(true);
         StatusLabel.Text = "読み込み中…";
         try
         {
             var rows = await _client.ListArchivedHistoriesAsync(_project.Id) ?? [];
-            HistoriesGrid.ItemsSource = rows.Select(row => new HistoryRow(row)).ToList();
+            _rows.Clear();
+            foreach (var row in rows)
+                _rows.Add(new HistoryRow(row));
             StatusLabel.Text = rows.Count == 0 ? "アーカイブ済みの履歴はありません。" : $"履歴ファイルのサイズ順で {rows.Count:N0} 件";
         }
         catch (Exception ex)
         {
-            HistoriesGrid.ItemsSource = null;
             StatusLabel.Text = $"一覧の取得に失敗しました。{ex.Message}";
         }
         finally
@@ -46,28 +56,47 @@ public partial class ArchivedHistoriesDialog : Window
 
     private async void Delete_Click(object sender, RoutedEventArgs e)
     {
-        if (_busy || HistoriesGrid.SelectedItem is not HistoryRow row)
+        var selected = HistoriesGrid.SelectedItems.Cast<HistoryRow>().ToArray();
+        if (_busy || selected.Length == 0)
             return;
 
-        if (MessageBox.Show(this, $"「{row.Title}」（{row.Size}）の履歴ファイルと、このアーカイブに紐づく設定を完全に削除します。よろしいですか？",
+        var totalSize = MainWindow.FormatHistoryBytes(selected.Sum(row => row.Bytes));
+        var target = selected.Length == 1 ? $"「{selected[0].Title}」" : $"選択した {selected.Length:N0} 件";
+        if (MessageBox.Show(this, $"{target}（合計 {totalSize}）の履歴ファイルと、各アーカイブに紐づく設定を完全に削除します。よろしいですか？",
                 "アーカイブ済み履歴の削除", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes)
         {
             return;
         }
 
+        _deleting = true;
         SetBusy(true);
-        StatusLabel.Text = "削除中…";
+        DeleteProgressBar.Maximum = selected.Length;
+        DeleteProgressBar.Value = 0;
+        DeleteProgressBar.Visibility = Visibility.Visible;
+        var deleted = 0;
         try
         {
-            await _client.DeleteArchivedHistoryAsync(_project.Id, row.Id);
-            await RefreshAsync();
-        }
-        catch (Exception ex)
-        {
-            StatusLabel.Text = $"削除に失敗しました。{ex.Message}";
+            foreach (var row in selected)
+            {
+                StatusLabel.Text = $"削除中 {deleted:N0} / {selected.Length:N0} 件完了 — {row.Title}";
+                try
+                {
+                    await _client.DeleteArchivedHistoryAsync(_project.Id, row.Id);
+                }
+                catch (Exception ex)
+                {
+                    StatusLabel.Text = $"{deleted:N0} / {selected.Length:N0} 件完了。「{row.Title}」で削除を停止しました。{ex.Message}";
+                    return;
+                }
+                DeleteProgressBar.Value = ++deleted;
+                _rows.Remove(row);
+            }
+            StatusLabel.Text = $"{deleted:N0} 件の履歴を削除しました。";
         }
         finally
         {
+            _deleting = false;
+            DeleteProgressBar.Visibility = Visibility.Collapsed;
             SetBusy(false);
         }
     }
@@ -75,14 +104,23 @@ public partial class ArchivedHistoriesDialog : Window
     private void Histories_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (DeleteButton is not null && HistoriesGrid is not null)
-            DeleteButton.IsEnabled = !_busy && HistoriesGrid.SelectedItem is HistoryRow;
+            UpdateDeleteButton();
     }
 
     private void SetBusy(bool busy)
     {
         _busy = busy;
+        HistoriesGrid.IsEnabled = !busy;
         RefreshButton.IsEnabled = !busy;
-        DeleteButton.IsEnabled = !busy && HistoriesGrid.SelectedItem is HistoryRow;
+        CloseButton.IsEnabled = !_deleting;
+        UpdateDeleteButton();
+    }
+
+    private void UpdateDeleteButton()
+    {
+        var count = HistoriesGrid.SelectedItems.Count;
+        DeleteButton.IsEnabled = !_busy && count > 0;
+        DeleteButton.Content = count > 0 ? $"選択した {count:N0} 件を完全に削除…" : "選択した履歴を完全に削除…";
     }
 
     private sealed class HistoryRow(ArchivedHistoryDto source)

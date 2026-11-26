@@ -1139,7 +1139,8 @@ public partial class MainWindow : Window
         }
         return _selectedChat is null
             ? HasNewChatComposerContent() || HasQueuedComposerSubmissionForCurrentContext()
-            : _selectedChat.CanContinue && (HasChatComposerContent() || HasQueuedComposerSubmissionForCurrentContext());
+            : _selectedChat.CanContinue && SelectedHandoff() is null
+                && (HasChatComposerContent() || HasQueuedComposerSubmissionForCurrentContext());
     }
 
     private bool HasQueuedComposerSubmissionForCurrentContext()
@@ -3281,6 +3282,7 @@ public partial class MainWindow : Window
     {
         RefreshVisibleComposerQueue();
         RestoreCurrentComposerDraft();
+        UpdateHandoffControls();
         if (_treeLoadingDepth > 0)
         {
             MainTabs.Visibility = Visibility.Collapsed;
@@ -3835,7 +3837,7 @@ public partial class MainWindow : Window
         }
         UpdateProjectRunningIndicators();
         var hasProjectContext = _selectedProject is not null;
-        var canContinueChat = _selectedChat is { CanContinue: true };
+        var canContinueChat = _selectedChat is { CanContinue: true } && SelectedHandoff() is null;
         var canStartNewChat = _selectedProject is not null && _selectedChat is null;
         var selectedRun = SelectedActiveRun();
         var isCancellingSelectedRun = _selectedChat is not null && _cancellingRunChatIds.Contains(_selectedChat.Id);
@@ -3896,6 +3898,7 @@ public partial class MainWindow : Window
             : "Codex Liteで開始した応答中のみ停止できます。Codexアプリ側で開始した処理はここから停止できません。";
         UpdateComposerHint(canContinueChat, canStartNewChat, hasChatComposerContent, hasNewChatComposerContent, externalProcessing, hasLiteRun, isViewingActiveRunChat);
         SyncSelectedRunProgress(selectedRun);
+        UpdateHandoffControls();
     }
 
     private ActiveUiRun? SelectedActiveRun()
@@ -7840,7 +7843,7 @@ public partial class MainWindow : Window
 
     private void QueueCurrentComposerSubmission()
     {
-        if (_selectedProject is not ProjectDto project)
+        if (_selectedProject is not ProjectDto project || SelectedHandoff() is not null)
         {
             return;
         }
@@ -7893,6 +7896,9 @@ public partial class MainWindow : Window
             await System.Windows.Threading.Dispatcher.Yield(DispatcherPriority.Background);
             while (!_isClosing)
             {
+                if (SelectedHandoff() is not null)
+                    return;
+
                 var projectId = _selectedProject?.Id;
                 var chatId = _selectedChat?.Id;
                 var index = _queuedComposerSubmissions.FindIndex(item =>
@@ -8089,7 +8095,7 @@ public partial class MainWindow : Window
 
     private bool CanAttachToComposer()
     {
-        if (_selectedProject is null || _isPreparingSend || IsLikelyExternalProcessing())
+        if (_selectedProject is null || _isPreparingSend || SelectedHandoff() is not null || IsLikelyExternalProcessing())
         {
             return false;
         }
@@ -8661,6 +8667,7 @@ public partial class MainWindow : Window
                         else
                             _ = ReconcileTerminalRunConclusionAsync(projectId, chatId, runId);
                     }
+                    await CompleteHandoffRunAsync(chatId, runId, terminalStatus, ExtractSseString(item.Data, "message"));
                     _lastRunEventSequenceByRun.Remove(runId);
                     break;
                 }
@@ -8737,8 +8744,8 @@ public partial class MainWindow : Window
                 _activeRunsByChat.Remove(chatId);
                 activeRun.Cancellation.Dispose();
             }
-            UpdateCommandButtonState();
             EndRunActivity(chatId);
+            UpdateCommandButtonState();
             if (ActiveRunForChat(chatId) is null) HideRunProgressForChat(chatId);
         }
         if (_isClosing) return;

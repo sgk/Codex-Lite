@@ -1,76 +1,238 @@
 using System.Windows;
 using CodexLite.Models;
+using ConfirmMessageBox = System.Windows.MessageBox;
 
 namespace CodexLite;
 
 public partial class MainWindow
 {
+    private enum HandoffPhase { Preparing, Ready, Confirming, Cancelling, Failed }
+
+    private sealed class HandoffFlow(string projectId, string chatId)
+    {
+        public string ProjectId { get; } = projectId;
+        public string ChatId { get; } = chatId;
+        public HandoffPhase Phase { get; set; } = HandoffPhase.Preparing;
+        public string? RunId { get; set; }
+        public string? Error { get; set; }
+    }
+
+    private readonly Dictionary<string, HandoffFlow> _handoffsByChat = new();
     private long _historySizeRefresh;
+
+    private HandoffFlow? SelectedHandoff() =>
+        _selectedChat is { } chat ? _handoffsByChat.GetValueOrDefault(chat.Id) : null;
+
+    private bool CanPrepareHandoff() =>
+        _isDaemonHttpReady && !_isClosing && !_isPreparingSend
+        && _selectedChat is { CanContinue: true } chat
+        && !IsChatRunning(chat.Id) && SelectedHandoff() is null;
+
+    private void UpdateHandoffControls()
+    {
+        if (PrepareHandoffButton is null || HandoffPanel is null)
+            return;
+
+        var flow = SelectedHandoff();
+        PrepareHandoffButton.IsEnabled = CanPrepareHandoff();
+        ChatComposerPanel.Visibility = flow is null ? Visibility.Visible : Visibility.Collapsed;
+        HandoffPanel.Visibility = flow is null ? Visibility.Collapsed : Visibility.Visible;
+        if (flow is null)
+        {
+            ComposerQueueList.ClearValue(VisibilityProperty);
+            return;
+        }
+
+        ComposerQueueList.Visibility = Visibility.Collapsed;
+        HandoffStatusText.Text = flow.Phase switch
+        {
+            HandoffPhase.Preparing => "引き継ぎ用の要約を作成中…",
+            HandoffPhase.Ready => "会話に表示された要約を確認し、いまの履歴の扱いを選んでください。",
+            HandoffPhase.Confirming => "新しい履歴に引き継ぎ中…",
+            HandoffPhase.Cancelling => "要約の作成を停止中…",
+            _ => flow.Error
+        };
+        var canConfirm = flow.Phase == HandoffPhase.Ready && _isDaemonHttpReady && !IsChatRunning(flow.ChatId);
+        HandoffArchiveButton.IsEnabled = canConfirm;
+        HandoffDeleteButton.IsEnabled = canConfirm;
+        HandoffCancelButton.IsEnabled = flow.Phase is not (HandoffPhase.Confirming or HandoffPhase.Cancelling);
+    }
 
     private async void StartHandoffPreview_Click(object sender, RoutedEventArgs e)
     {
-        if (GetChatFromMenu(sender) is not { } item)
+        if (!CanPrepareHandoff() || _selectedProject is not { } project || _selectedChat is not { } chat)
             return;
 
+        var flow = new HandoffFlow(project.Id, chat.Id);
+        _handoffsByChat.Add(chat.Id, flow);
+        ConversationTab.IsSelected = true;
+        UpdateCommandButtonState();
+        ScrollMessagesToEnd();
+        HandoffCancelButton.Focus();
         try
         {
-            var accepted = await _client.StartHandoffPreviewAsync(item.Project.Id, item.Chat.Id, Guid.NewGuid().ToString("N"));
-            StatusText.Text = "引き継ぎ要約を作成中です。完了後、チャットメニューから確認できます。";
-            if (accepted is not null)
-                await TrackHandoffRunAsync(accepted.RunId, item.Project.Id, item.Chat.Id);
+            var accepted = await _client.StartHandoffPreviewAsync(project.Id, chat.Id, Guid.NewGuid().ToString("N"))
+                ?? throw new InvalidOperationException("要約作成の受付結果を取得できませんでした。");
+            flow.RunId = accepted.RunId;
+            if (flow.Phase == HandoffPhase.Cancelling)
+                await StopHandoffPreviewAsync(flow);
+            else
+                await ObserveHandoffRunAsync(flow, accepted.RunId);
         }
         catch (Exception ex)
         {
-            StatusText.Text = $"引き継ぎ要約を作成できませんでした | {ShortError(ex)}";
+            if (flow.Phase == HandoffPhase.Cancelling)
+                FinishHandoff(flow);
+            else
+                FailHandoff(flow, $"引き継ぎ要約を作成できませんでした。{ShortError(ex)}");
         }
     }
 
-    private async void ConfirmHandoff_Click(object sender, RoutedEventArgs e)
+    private async void HandoffArchive_Click(object sender, RoutedEventArgs e) => await ConfirmHandoffAsync("archive");
+    private async void HandoffDelete_Click(object sender, RoutedEventArgs e) => await ConfirmHandoffAsync("delete");
+
+    private async Task ConfirmHandoffAsync(string action)
     {
-        if (GetChatFromMenu(sender) is not { } item)
+        if (SelectedHandoff() is not { Phase: HandoffPhase.Ready, RunId: { } previewRunId } flow
+            || IsChatRunning(flow.ChatId))
             return;
 
+        if (action == "delete" && ConfirmMessageBox.Show(this, "引き継ぎが完了すると、いまの履歴を完全に削除します。よろしいですか？",
+                "引き継ぎの確認", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes)
+            return;
+
+        flow.Phase = HandoffPhase.Confirming;
+        flow.RunId = null;
+        UpdateCommandButtonState();
         try
         {
-            var preview = await _client.GetHandoffPreviewAsync(item.Project.Id, item.Chat.Id);
-            if (preview is null || _isClosing)
-                return;
-
-            var dialog = new HandoffPreviewDialog(item.Chat.Title, preview.Summary) { Owner = this };
-            if (dialog.ShowDialog() != true || dialog.HistoryAction is not { } action)
-                return;
-
-            var accepted = await _client.ConfirmHandoffAsync(item.Project.Id, item.Chat.Id, preview.RunId, action, Guid.NewGuid().ToString("N"));
-            StatusText.Text = "新しい履歴で引き継ぎ指示を実行中です。";
-            if (accepted is not null)
-                await TrackHandoffRunAsync(accepted.RunId, item.Project.Id, item.Chat.Id);
+            var accepted = await _client.ConfirmHandoffAsync(flow.ProjectId, flow.ChatId, previewRunId, action, Guid.NewGuid().ToString("N"))
+                ?? throw new InvalidOperationException("引き継ぎの受付結果を取得できませんでした。");
+            flow.RunId = accepted.RunId;
+            await ObserveHandoffRunAsync(flow, accepted.RunId);
         }
         catch (Exception ex)
         {
-            StatusText.Text = $"引き継ぎを開始できませんでした | {ShortError(ex)}";
+            FailHandoff(flow, $"引き継ぎを開始できませんでした。{ShortError(ex)}");
         }
     }
 
-    private async Task TrackHandoffRunAsync(string runId, string projectId, string chatId)
+    private async void HandoffCancel_Click(object sender, RoutedEventArgs e)
     {
-        RunDto? run;
+        if (SelectedHandoff() is not { } flow)
+            return;
+
+        if (flow.Phase is HandoffPhase.Ready or HandoffPhase.Failed)
+            FinishHandoff(flow, focusComposer: true);
+        else if (flow.Phase == HandoffPhase.Preparing)
+        {
+            flow.Phase = HandoffPhase.Cancelling;
+            UpdateCommandButtonState();
+            if (flow.RunId is not null)
+                await StopHandoffPreviewAsync(flow);
+        }
+    }
+
+    private async Task StopHandoffPreviewAsync(HandoffFlow flow)
+    {
         try
         {
-            run = await _client.GetRunAsync(runId);
+            await _client.CancelRunAsync(flow.RunId!);
         }
         catch (Exception ex)
         {
-            StatusText.Text = $"引き継ぎを受け付けました。実行状況の取得に失敗しました | {ShortError(ex)}";
+            StatusText.Text = $"要約作成の停止を確認できませんでした。{ShortError(ex)}";
+        }
+        finally
+        {
+            FinishHandoff(flow, focusComposer: true);
+        }
+    }
+
+    private async Task ObserveHandoffRunAsync(HandoffFlow flow, string runId)
+    {
+        var run = await _client.GetRunAsync(runId)
+            ?? throw new InvalidOperationException("実行状況を取得できませんでした。");
+        if (_isClosing || flow.Phase == HandoffPhase.Cancelling || !IsCurrentHandoff(flow))
+            return;
+
+        // Reconciliation may already own the SSE connection for this run.
+        if (ActiveRunForChat(flow.ChatId)?.RunId == runId)
+        {
+            if (run.Status is not ("queued" or "running"))
+                await CompleteHandoffRunAsync(flow.ChatId, runId, run.Status, run.Error ?? "");
             return;
         }
-        if (run is null || _isClosing || _activeRunsByChat.ContainsKey(chatId))
-            return;
 
         var cancellation = new CancellationTokenSource();
-        _activeRunsByChat[chatId] = new ActiveUiRun(runId, projectId, chatId, cancellation);
-        UpdateChatRunningIndicator(chatId);
+        _activeRunsByChat[flow.ChatId] = new ActiveUiRun(runId, flow.ProjectId, flow.ChatId, cancellation);
         UpdateCommandButtonState();
-        _ = TrackRecoveredRunAsync(run with { ProjectId = projectId }, 0, cancellation.Token);
+        await TrackRecoveredRunAsync(run with { ProjectId = flow.ProjectId }, 0, cancellation.Token);
+        if (flow.RunId == runId && IsCurrentHandoff(flow)
+            && (flow.Phase is HandoffPhase.Preparing or HandoffPhase.Confirming)
+            && ActiveRunForChat(flow.ChatId)?.RunId != runId)
+        {
+            FailHandoff(flow, "処理の完了を確認できませんでした。");
+        }
+    }
+
+    private async Task CompleteHandoffRunAsync(string chatId, string runId, string status, string error)
+    {
+        if (!_handoffsByChat.TryGetValue(chatId, out var flow) || flow.RunId != runId
+            || flow.Phase is not (HandoffPhase.Preparing or HandoffPhase.Confirming))
+            return;
+
+        if (status != "succeeded")
+        {
+            FailHandoff(flow, string.IsNullOrWhiteSpace(error) ? "引き継ぎの処理が完了しませんでした。" : error);
+            return;
+        }
+        if (flow.Phase == HandoffPhase.Confirming)
+        {
+            FinishHandoff(flow, focusComposer: true);
+            return;
+        }
+
+        try
+        {
+            var preview = await _client.GetHandoffPreviewAsync(flow.ProjectId, chatId);
+            if (flow.Phase != HandoffPhase.Preparing || !IsCurrentHandoff(flow))
+                return;
+            if (preview?.RunId != runId)
+                throw new InvalidOperationException("会話が更新されました。要約を作り直してください。");
+            flow.Phase = HandoffPhase.Ready;
+            UpdateCommandButtonState();
+        }
+        catch (Exception ex)
+        {
+            if (flow.Phase == HandoffPhase.Preparing)
+                FailHandoff(flow, $"要約を取得できませんでした。{ShortError(ex)}");
+        }
+    }
+
+    private bool IsCurrentHandoff(HandoffFlow flow) =>
+        ReferenceEquals(_handoffsByChat.GetValueOrDefault(flow.ChatId), flow);
+
+    private void FailHandoff(HandoffFlow flow, string error)
+    {
+        if (!IsCurrentHandoff(flow))
+            return;
+
+        flow.Phase = HandoffPhase.Failed;
+        flow.Error = error;
+        UpdateCommandButtonState();
+    }
+
+    private void FinishHandoff(HandoffFlow flow, bool focusComposer = false)
+    {
+        if (!IsCurrentHandoff(flow))
+            return;
+
+        var selected = ReferenceEquals(SelectedHandoff(), flow);
+        _handoffsByChat.Remove(flow.ChatId);
+        UpdateCommandButtonState();
+        if (selected && focusComposer && ReferenceEquals(MainTabs.SelectedItem, ConversationTab))
+            MessageBox.Focus();
     }
 
     private async Task RefreshChatHistorySizeAsync()
