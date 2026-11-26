@@ -3736,7 +3736,8 @@ async def test_chat_handoff_uses_confirmed_summary_and_keeps_automation(
 
 
 @pytest.mark.asyncio
-async def test_history_sizes_and_permanent_archive_deletion(linux_tmp_path: Path) -> None:
+@pytest.mark.parametrize("missing_rollout", [False, True])
+async def test_history_sizes_and_permanent_archive_deletion(linux_tmp_path: Path, missing_rollout: bool) -> None:
     cfg = make_test_config(linux_tmp_path)
     project_path = linux_tmp_path / "project"
     project_path.mkdir()
@@ -3757,6 +3758,8 @@ async def test_history_sizes_and_permanent_archive_deletion(linux_tmp_path: Path
             if method == "thread/delete":
                 assert timeout == 120
                 assert params["threadId"] == "archived"
+                if missing_rollout:
+                    raise AppError("app_server_error", "no rollout found for thread id archived", 502)
                 archived_path.unlink()
             return result
 
@@ -3786,6 +3789,13 @@ async def test_history_sizes_and_permanent_archive_deletion(linux_tmp_path: Path
         with pytest.raises(AppError, match="同じ履歴"):
             await threads.delete_archived_history(project_id, "archived")
         chats.upsert_provider_thread(project_id, "active", "openai", "active", history_initialized=True)
+        if missing_rollout:
+            with sqlite3.connect(cfg.codex_sqlite_home / "state_5.sqlite") as native:
+                native.execute("DELETE FROM threads WHERE id='archived'")
+            with pytest.raises(AppError, match="no rollout found"):
+                await threads.delete_archived_history(project_id, "archived")
+            assert [row["id"] for row in threads.list_archived_histories(project_id)] == ["archived"]
+            archived_path.unlink()
         assert await threads.delete_archived_history(project_id, "archived") == {"deleted": True}
         assert threads.list_archived_histories(project_id) == []
         assert active_path.is_file()

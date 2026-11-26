@@ -267,7 +267,8 @@ class AppServerThreadService:
         try:
             await client.request("thread/delete", {"threadId": thread_id}, timeout=THREAD_DELETE_TIMEOUT_SECONDS)
         except AppError as exc:
-            if exc.code != "app_server_timeout" and not _is_thread_not_found(exc):
+            missing_rollout = exc.message.strip().casefold() == f"no rollout found for thread id {thread_id}".casefold()
+            if exc.code != "app_server_timeout" and not (_is_thread_not_found(exc) or missing_rollout):
                 raise
             if not await asyncio.to_thread(self.transcripts.confirms_history_deleted, provider, thread_id, saved_paths):
                 raise
