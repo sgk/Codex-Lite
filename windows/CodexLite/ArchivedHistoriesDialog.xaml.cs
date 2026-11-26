@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Threading;
 using CodexLite.Models;
 using CodexLite.Services;
 using MessageBox = System.Windows.MessageBox;
@@ -15,6 +16,7 @@ public partial class ArchivedHistoriesDialog : Window
     private readonly ObservableCollection<HistoryRow> _rows = new();
     private bool _busy;
     private bool _deleting;
+    private bool _stopDeletionRequested;
 
     public ArchivedHistoriesDialog(DaemonClient client, ProjectDto project)
     {
@@ -69,7 +71,9 @@ public partial class ArchivedHistoriesDialog : Window
         }
 
         _deleting = true;
+        _stopDeletionRequested = false;
         SetBusy(true);
+        StopDeletionButton.Visibility = selected.Length > 1 ? Visibility.Visible : Visibility.Collapsed;
         DeleteProgressBar.Maximum = selected.Length;
         DeleteProgressBar.Value = 0;
         DeleteProgressBar.Visibility = Visibility.Visible;
@@ -78,6 +82,10 @@ public partial class ArchivedHistoriesDialog : Window
         {
             foreach (var row in selected)
             {
+                if (_stopDeletionRequested)
+                    break;
+
+                StopDeletionButton.IsEnabled = deleted + 1 < selected.Length;
                 StatusLabel.Text = $"削除中 {deleted:N0} / {selected.Length:N0} 件完了 — {row.Title}";
                 try
                 {
@@ -90,15 +98,31 @@ public partial class ArchivedHistoriesDialog : Window
                 }
                 DeleteProgressBar.Value = ++deleted;
                 _rows.Remove(row);
+                if (deleted < selected.Length)
+                    await System.Windows.Threading.Dispatcher.Yield(DispatcherPriority.Background);
             }
-            StatusLabel.Text = $"{deleted:N0} 件の履歴を削除しました。";
+            StatusLabel.Text = _stopDeletionRequested
+                ? $"残りの削除を中止しました。{deleted:N0} 件を削除し、残り {selected.Length - deleted:N0} 件を保持しました。"
+                : $"{deleted:N0} 件の履歴を削除しました。";
         }
         finally
         {
             _deleting = false;
+            StopDeletionButton.IsEnabled = false;
+            StopDeletionButton.Visibility = Visibility.Collapsed;
             DeleteProgressBar.Visibility = Visibility.Collapsed;
             SetBusy(false);
         }
+    }
+
+    private void StopDeletion_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_deleting || !StopDeletionButton.IsEnabled)
+            return;
+
+        _stopDeletionRequested = true;
+        StopDeletionButton.IsEnabled = false;
+        StatusLabel.Text = $"中止を受け付けました。{DeleteProgressBar.Value:N0} / {DeleteProgressBar.Maximum:N0} 件完了。処理中の結果を待っています…";
     }
 
     private void Histories_SelectionChanged(object sender, SelectionChangedEventArgs e)
