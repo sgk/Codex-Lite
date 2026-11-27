@@ -206,6 +206,15 @@ public sealed class ChatTreeItem : INotifyPropertyChanged
 
     public bool HasOnlyDisabledAutomations => Chat.HasAutomation && !Chat.HasEnabledAutomation;
 
+    public bool HasHistoryWarning => Chat.MissingHistoryProvider is not null;
+
+    public string HistoryWarningText => Chat.MissingHistoryProvider switch
+    {
+        "openai" => "OpenAI側の履歴ファイルが見つかりません",
+        "deepseek" => "DeepSeek側の履歴ファイルが見つかりません",
+        _ => "",
+    };
+
     private bool _isEditing;
     private bool _isArchiving;
     private bool _showDropBefore;
@@ -326,6 +335,7 @@ public sealed class ChatTreeItem : INotifyPropertyChanged
         var titleChanged = Chat.Title != chat.Title;
         var automationChanged = Chat.HasAutomation != chat.HasAutomation
             || Chat.HasEnabledAutomation != chat.HasEnabledAutomation;
+        var historyWarningChanged = Chat.MissingHistoryProvider != chat.MissingHistoryProvider;
         Chat = chat;
         if (titleChanged)
         {
@@ -338,6 +348,11 @@ public sealed class ChatTreeItem : INotifyPropertyChanged
             OnPropertyChanged(nameof(HasAutomation));
             OnPropertyChanged(nameof(HasEnabledAutomation));
             OnPropertyChanged(nameof(HasOnlyDisabledAutomations));
+        }
+        if (historyWarningChanged)
+        {
+            OnPropertyChanged(nameof(HasHistoryWarning));
+            OnPropertyChanged(nameof(HistoryWarningText));
         }
         if (titleChanged)
         {

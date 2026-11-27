@@ -5,6 +5,7 @@ import json
 import shutil
 import sqlite3
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -5843,6 +5844,70 @@ async def test_app_server_list_chats_syncs_codex_state(linux_tmp_path: Path) -> 
     assert cached == []
     assert [(chat["id"], chat["title"], chat["canContinue"]) for chat in listed] == [("thr_from_db", "Synced from DB with a very long title that should be collapsed before it reac...", True)]
     db.close()
+
+
+@pytest.mark.asyncio
+async def test_chat_list_warns_only_for_missing_history_of_selected_provider(linux_tmp_path: Path) -> None:
+    cfg = replace(
+        make_test_config(linux_tmp_path),
+        runner_mode="app-server",
+        model="gpt-6.2-sol",
+        deepseek_codex_home=linux_tmp_path / "deepseek",
+    )
+    project_path = linux_tmp_path / "project"
+    project_path.mkdir()
+    openai_id = "12345678-1234-1234-1234-123456789abc"
+    openai_path = cfg.codex_home / "sessions" / f"rollout-2026-11-27T00-00-00-{openai_id}.jsonl"
+    deepseek_path = linux_tmp_path / "deepseek" / "sessions" / "existing.jsonl"
+    deepseek_path.parent.mkdir(parents=True)
+    deepseek_path.touch()
+
+    db = Database(cfg.database_path)
+    db.migrate()
+    try:
+        projects = ProjectService(db, cfg)
+        chats = ChatService(db, projects)
+        project_id = projects.create_project(str(project_path))["id"]
+        chat_id = chats.upsert_chat_index(project_id, openai_id, "Imported", openai_id,
+                                          utc_now(), utc_now(), str(openai_path))["id"]
+        fresh_id = chats.create_chat(project_id, "Fresh")["id"]
+        chats.upsert_provider_thread(project_id, fresh_id, "openai", "fresh-thread", history_initialized=False)
+    finally:
+        db.close()
+
+    app = create_app(cfg)
+    endpoint = f"/projects/{project_id}/chats"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        async def warnings() -> dict:
+            response = await client.get(endpoint, params={"includeHistoryStatus": "true"})
+            assert response.status_code == 200
+            return {row["id"]: row.get("missingHistoryProvider") for row in response.json()}
+
+        assert await warnings() == {chat_id: "openai", fresh_id: None}
+        response = await client.patch(f"{endpoint}/{chat_id}/settings", json={"model": "deepseek-v4-flash"})
+        assert response.status_code == 200
+        assert await warnings() == {chat_id: None, fresh_id: None}
+
+        store = Database(cfg.database_path)
+        try:
+            chats = ChatService(store, ProjectService(store, cfg))
+            chats.upsert_provider_thread(project_id, chat_id, "deepseek", "deepseek-thread",
+                                         str(deepseek_path), history_initialized=True)
+        finally:
+            store.close()
+        assert await warnings() == {chat_id: None, fresh_id: None}
+        deepseek_path.unlink()
+        assert await warnings() == {chat_id: "deepseek", fresh_id: None}
+
+        response = await client.patch(f"{endpoint}/{chat_id}/settings", json={"model": "gpt-6.2-sol"})
+        assert response.status_code == 200
+        moved_path = openai_path.parent / "2026" / openai_path.name
+        moved_path.parent.mkdir(parents=True)
+        moved_path.touch()
+        assert await warnings() == {chat_id: None, fresh_id: None}
+        moved_path.unlink()
+        assert await warnings() == {chat_id: "openai", fresh_id: None}
+        assert all("missingHistoryProvider" not in row for row in (await client.get(endpoint)).json())
 
 
 def test_codex_state_sync_restores_locally_archived_active_thread(linux_tmp_path: Path) -> None:

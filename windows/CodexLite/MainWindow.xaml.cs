@@ -6508,6 +6508,10 @@ public partial class MainWindow : Window
         }
         var modeSettings = SettingsForPermissionMode(mode);
 
+        var selectionGeneration = _selectionGeneration;
+        var selectedProject = _selectedProject;
+        var selectedChat = _selectedChat;
+        ProjectTreeItem? projectToRefresh = null;
         _isApplyingRuntimeSetting = true;
         try
         {
@@ -6518,7 +6522,7 @@ public partial class MainWindow : Window
                     SelectedModel(modelBox),
                     SelectedReasoningEffort(reasoningBox),
                     modeSettings.ApprovalsReviewer)
-                : _selectedProject is ProjectDto project && _selectedChat is ChatDto chat
+                : selectedProject is ProjectDto project && selectedChat is ChatDto chat
                     ? await _client.UpdateChatSettingsAsync(
                         project.Id,
                         chat.Id,
@@ -6534,11 +6538,17 @@ public partial class MainWindow : Window
                 {
                     ApplyRuntimeSettingsSelection(settings);
                 }
-                else
+                else if (selectedProject is not null
+                    && IsSelectionCurrent(selectionGeneration, selectedProject.Id, selectedChat?.Id))
                 {
                     ApplyChatRuntimeSettingsSelection(settings);
                 }
                 StatusText.Text = $"このチャットの実行設定 | {DisplayRuntimeSettings(settings)}";
+                if (!isNewChat && ReferenceEquals(source, modelBox)
+                    && selectedProject is not null)
+                {
+                    projectToRefresh = FindProjectItem(selectedProject.Id);
+                }
             }
         }
         catch (Exception ex)
@@ -6548,6 +6558,10 @@ public partial class MainWindow : Window
         finally
         {
             _isApplyingRuntimeSetting = false;
+        }
+        if (projectToRefresh is not null)
+        {
+            await LoadProjectChatsAsync(projectToRefresh);
         }
     }
 
@@ -7324,6 +7338,58 @@ public partial class MainWindow : Window
     private void ChatMenu_Click(object sender, RoutedEventArgs e)
     {
         OpenContextMenu(sender, e);
+    }
+
+    private void HistoryWarning_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { ContextMenu: not null } button)
+        {
+            button.ContextMenu.PlacementTarget = button;
+            button.ContextMenu.IsOpen = true;
+            e.Handled = true;
+        }
+    }
+
+    private async void RecheckHistoryWarning_Click(object sender, RoutedEventArgs e)
+    {
+        if (GetChatFromMenu(sender) is ChatTreeItem item
+            && FindProjectItem(item.Project.Id) is ProjectTreeItem project)
+        {
+            await LoadProjectChatsAsync(project);
+        }
+    }
+
+    private async void ChooseModelForHistoryWarning_Click(object sender, RoutedEventArgs e)
+    {
+        if (GetChatFromMenu(sender) is not ChatTreeItem item)
+        {
+            return;
+        }
+
+        try
+        {
+            var generation = _selectionGeneration;
+            if (!IsSelectionCurrent(generation, item.Project.Id, item.Chat.Id))
+            {
+                generation = ++_selectionGeneration;
+                await SelectChatAsync(item, generation);
+                if (!IsSelectionCurrent(generation, item.Project.Id, item.Chat.Id))
+                {
+                    return;
+                }
+                await SelectTreeItemAsync(item);
+            }
+            if (IsSelectionCurrent(generation, item.Project.Id, item.Chat.Id) && ChatModelBox.IsEnabled)
+            {
+                ConversationTab.IsSelected = true;
+                ChatModelBox.Focus();
+                ChatModelBox.IsDropDownOpen = true;
+            }
+        }
+        catch (Exception ex)
+        {
+            StatusText.Text = $"モデルの選択を開けませんでした | {ShortError(ex)}";
+        }
     }
 
     private static void OpenContextMenu(object sender, RoutedEventArgs e)

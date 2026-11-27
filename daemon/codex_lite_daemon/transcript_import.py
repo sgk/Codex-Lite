@@ -411,6 +411,46 @@ class TranscriptImportService:
             if session.path == project and session.archived_state_known and session.archived and not session.hidden
         ]
 
+    def missing_active_transcripts(self, provider: str, sources: dict[str, tuple[str, str | None]]) -> set[str]:
+        home = self.config.deepseek_codex_home if provider == DEEPSEEK_PROVIDER else self.config.codex_home
+        if home is None:
+            return set()
+        pending: dict[str, str] = {}
+        try:
+            root = home.resolve() / "sessions"
+            for chat_id, (thread_id, saved_path) in sources.items():
+                if saved_path:
+                    path = Path(saved_path).resolve()
+                    if not path.is_relative_to(root):
+                        continue
+                    if path.is_file():
+                        continue
+                pending[chat_id] = thread_id
+            if not pending:
+                return set()
+
+            # Check standard rollout names within this provider's active
+            # sessions once for all candidates, without reading JSONL contents.
+            def raise_scan_error(error: OSError) -> None:
+                if not isinstance(error, FileNotFoundError):
+                    raise error
+
+            thread_ids = set(pending.values())
+            found = set()
+            for directory, _, names in os.walk(root, onerror=raise_scan_error):
+                for name in names:
+                    if name.startswith("rollout-") and name.endswith(".jsonl"):
+                        # Rollout filenames end with a UUID, which itself contains '-'.
+                        thread_id = name.removesuffix(".jsonl")[-36:]
+                        if thread_id in thread_ids:
+                            path = (Path(directory) / name).resolve()
+                            if path.is_relative_to(root) and path.is_file():
+                                found.add(thread_id)
+            return {chat_id for chat_id, thread_id in pending.items() if thread_id not in found}
+        except (OSError, ValueError, RuntimeError):
+            # Inaccessible or invalid paths cannot establish missing files.
+            return set()
+
     def locate_restorable_history(self, project_path: str, provider: str, thread_id: str, saved_path: str | None) -> tuple[Path, Path]:
         internal = provider == DEEPSEEK_PROVIDER
         home = self.config.deepseek_codex_home if internal else self.config.codex_home

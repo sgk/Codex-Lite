@@ -75,6 +75,57 @@ class AppServerThreadService:
             await asyncio.to_thread(self.transcripts.index_project, project)
         return self.chats.list_chats(project_id)
 
+    def add_history_status(self, project_id: str, chats: list[dict]) -> None:
+        if not chats:
+            return
+        rows = self.chats.db.fetchall(
+            """SELECT c.id, c.model, c.codex_session_id, c.transcript_path AS primary_path,
+                      t.provider, t.thread_id, t.transcript_path, t.history_initialized
+               FROM chats c LEFT JOIN chat_provider_threads t ON t.chat_id=c.id
+               WHERE c.project_id=? AND c.archived_at IS NULL""",
+            (project_id,),
+        )
+        by_chat: dict[str, list[dict]] = {}
+        for row in rows:
+            by_chat.setdefault(row["id"], []).append(row)
+
+        pending: dict[str, dict[str, tuple[str, str | None]]] = {}
+        for chat in chats:
+            sources = by_chat.get(chat["id"])
+            if not sources:
+                continue
+            primary = sources[0]
+            provider = model_provider_for_model(primary["model"] or self.settings.model)
+            source = next((row for row in sources if row["provider"] == provider), None)
+            if source:
+                thread_id = source["thread_id"]
+                path = source["transcript_path"]
+                if thread_id == primary["codex_session_id"]:
+                    path = path or primary["primary_path"]
+                if not path and not source["history_initialized"]:
+                    continue  # app-server may create a thread before writing its first turn.
+            elif (
+                provider == "openai"
+                and primary["codex_session_id"]
+                and primary["primary_path"]
+                and not any(row["thread_id"] == primary["codex_session_id"] for row in sources)
+            ):
+                # Imported OpenAI chats can predate the provider mapping.
+                thread_id = primary["codex_session_id"]
+                path = primary["primary_path"]
+            else:
+                continue  # First use of this provider.
+            pending.setdefault(provider, {})[chat["id"]] = (thread_id, path)
+
+        missing_by_chat = {
+            chat_id: provider
+            for provider, sources in pending.items()
+            for chat_id in self.transcripts.missing_active_transcripts(provider, sources)
+        }
+        for chat in chats:
+            if chat["id"] in missing_by_chat:
+                chat["missingHistoryProvider"] = missing_by_chat[chat["id"]]
+
     async def get_chat(self, project_id: str, chat_id: str) -> dict:
         return self.chats.get_chat(project_id, chat_id)
 

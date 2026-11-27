@@ -610,19 +610,20 @@
                                 <ColumnDefinition Width="*" MinWidth="0"/>
                                 <ColumnDefinition Width="16"/>
                                 <ColumnDefinition Width="14"/>
+                                <ColumnDefinition Width="Auto"/>
                                 <ColumnDefinition Width="24"/>
                             </Grid.ColumnDefinitions>
                             <Border Height="2"
                                     Background="#2F6FED"
                                     VerticalAlignment="Top"
                                     Panel.ZIndex="2"
-                                    Grid.ColumnSpan="4"
+                                    Grid.ColumnSpan="5"
                                     Visibility="{Binding ShowDropBefore, Converter={StaticResource BooleanToVisibilityConverter}}"/>
                             <Border Height="2"
                                     Background="#2F6FED"
                                     VerticalAlignment="Bottom"
                                     Panel.ZIndex="2"
-                                    Grid.ColumnSpan="4"
+                                    Grid.ColumnSpan="5"
                                     Visibility="{Binding ShowDropAfter, Converter={StaticResource BooleanToVisibilityConverter}}"/>
                             <TextBlock Grid.Column="0" Text="{Binding Title}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" MinWidth="0" Margin="{Binding TitleMargin}">
                                 <TextBlock.Style>
@@ -744,7 +745,22 @@
                                     </EventTrigger>
                                 </Viewbox.Triggers>
                             </Viewbox>
-                            <Button Grid.Column="3" Content="..." Style="{StaticResource TreeInlineIconButton}" Click="ChatMenu_Click" Tag="{Binding}" IsEnabled="{Binding IsAvailable}">
+                            <Button Grid.Column="3" Content="⚠" Style="{StaticResource TreeInlineIconButton}"
+                                    FontSize="16" Foreground="#9B5300" Focusable="True" KeyboardNavigation.IsTabStop="True"
+                                    ToolTip="{Binding HistoryWarningText}" AutomationProperties.Name="{Binding HistoryWarningText}"
+                                    Visibility="{Binding HasHistoryWarning, Converter={StaticResource BooleanToVisibilityConverter}}"
+                                    Click="HistoryWarning_Click" Tag="{Binding}" IsEnabled="{Binding IsAvailable}">
+                                <Button.ContextMenu>
+                                    <ContextMenu>
+                                        <MenuItem Header="{Binding PlacementTarget.DataContext.HistoryWarningText, RelativeSource={RelativeSource AncestorType={x:Type ContextMenu}}}"
+                                                  IsEnabled="False"/>
+                                        <Separator/>
+                                        <MenuItem Header="履歴ファイルを再確認" Click="RecheckHistoryWarning_Click"/>
+                                        <MenuItem Header="使用するモデルを切り替える…" Click="ChooseModelForHistoryWarning_Click"/>
+                                    </ContextMenu>
+                                </Button.ContextMenu>
+                            </Button>
+                            <Button Grid.Column="4" Content="..." Style="{StaticResource TreeInlineIconButton}" Click="ChatMenu_Click" Tag="{Binding}" IsEnabled="{Binding IsAvailable}">
                                 <Button.ContextMenu>
                                     <ContextMenu>
                                         <MenuItem Header="変更 (F2)" Click="RenameChatMenu_Click"

@@ -105,7 +105,8 @@ public sealed record ChatDto(
     bool HasAutomation = false,
     bool HasEnabledAutomation = false,
     string LatestMessageVersion = "",
-    string? ParentThreadId = null);
+    string? ParentThreadId = null,
+    string? MissingHistoryProvider = null);
 
 public sealed record HandoffPreviewDto(string RunId, string Summary);
 public sealed record HistoryFileSizeDto(string Provider, long Bytes);

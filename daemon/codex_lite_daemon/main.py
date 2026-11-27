@@ -320,9 +320,11 @@ def create_app(config: Config | None = None) -> Starlette:
         return projects_created
 
     @get("/projects/{project_id}/chats")
-    async def list_chats(project_id: str, sync: bool = False) -> list[dict]:
+    async def list_chats(project_id: str, sync: bool = False, includeHistoryStatus: bool = False) -> list[dict]:
         if use_app_server:
             result = await app_threads.list_chats(project_id, sync)
+            if includeHistoryStatus:
+                await asyncio.to_thread(app_threads.add_history_status, project_id, result)
             if sync:
                 remote_gateway.mark_catalog_changed()
             return result
