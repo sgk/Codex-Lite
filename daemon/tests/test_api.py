@@ -5074,6 +5074,54 @@ async def test_readonly_files_api(linux_tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_directory_revision_detects_external_changes_without_listing_unchanged_directories(
+    linux_tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project_dir = linux_tmp_path / "project"
+    source = project_dir / "source"
+    destination = project_dir / "destination"
+    source.mkdir(parents=True)
+    destination.mkdir()
+    (source / "moved.txt").write_text("file contents", encoding="utf-8")
+    (source / "deleted.txt").touch()
+
+    app = create_app(make_test_config(linux_tmp_path))
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        project_id = (await client.post("/projects", json={"path": str(project_dir)})).json()["id"]
+
+        async def listing(path, revision=""):
+            return await client.get(f"/projects/{project_id}/files", params={"path": path, "known_revision": revision})
+
+        root_revision = (await listing("")).json()["revision"]
+        source_revision = (await listing("source")).json()["revision"]
+        destination_revision = (await listing("destination")).json()["revision"]
+
+        def unexpected_listing(_):
+            pytest.fail("Conditional request enumerated an unchanged directory")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "iterdir", unexpected_listing)
+            assert (await listing("source", source_revision)).json() == {
+                "path": "source", "revision": source_revision, "entries": None,
+            }
+
+        (source / "deleted.txt").unlink()
+        (source / "moved.txt").rename(destination / "moved.txt")
+        assert (await listing("", root_revision)).json()["entries"] is None
+        changed_source = (await listing("source", source_revision)).json()
+        assert changed_source["revision"] != source_revision
+        assert changed_source["entries"] == []
+        assert [entry["name"] for entry in (await listing("destination", destination_revision)).json()["entries"]] == ["moved.txt"]
+
+        source.rmdir()
+        assert (await listing("source", changed_source["revision"])).status_code == 404
+        assert [entry["name"] for entry in (await listing("", root_revision)).json()["entries"]] == ["destination"]
+        source.write_text("replaced with a regular file", encoding="utf-8")
+        assert (await listing("source", changed_source["revision"])).status_code == 404
+        assert (await listing("../outside", root_revision)).status_code == 400
+
+
+@pytest.mark.asyncio
 async def test_files_api_rejects_symlink(linux_tmp_path: Path) -> None:
     project_dir = linux_tmp_path / "project"
     project_dir.mkdir()
@@ -5084,6 +5132,7 @@ async def test_files_api_rejects_symlink(linux_tmp_path: Path) -> None:
     app = create_app(make_test_config(linux_tmp_path))
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         project_id = (await client.post("/projects", json={"path": str(project_dir)})).json()["id"]
+        assert (await client.get(f"/projects/{project_id}/files")).json()["entries"] == []
         response = await client.get(f"/projects/{project_id}/files/content", params={"path": "link.txt"})
         assert response.status_code == 400
         assert response.json()["error"]["code"] == "file_path_invalid"

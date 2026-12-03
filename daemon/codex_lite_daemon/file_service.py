@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import mimetypes
 from pathlib import Path
+from stat import S_ISDIR, S_ISREG
 
 from .db import Database
 from .errors import AppError
@@ -19,34 +20,53 @@ class FileService:
         self.db = db
         self.projects = projects
 
-    def list_files(self, project_id: str, rel_path: str = "") -> dict:
+    def list_files(self, project_id: str, rel_path: str = "", known_revision: str = "") -> dict:
         root, target = self._resolve(project_id, rel_path)
-        if not target.exists():
+        try:
+            directory_stat = target.stat()
+        except (FileNotFoundError, NotADirectoryError):
             raise AppError("file_not_found", "File path was not found.", 404)
-        if not target.is_dir():
+        if not S_ISDIR(directory_stat.st_mode):
+            if known_revision:
+                raise AppError("file_not_found", "Directory no longer exists at this path.", 404)
             raise AppError("file_path_invalid", "Path is not a directory.")
+        path = "" if target == root else target.relative_to(root).as_posix()
+        revision = f"{directory_stat.st_dev}:{directory_stat.st_ino}:{directory_stat.st_mtime_ns}:{directory_stat.st_ctime_ns}"
+        if revision == known_revision:
+            return {"path": path, "revision": revision, "entries": None}
+
+        # Read the revision before enumerating; a concurrent filesystem change
+        # can then still be observed at the next check.
+        try:
+            children = list(target.iterdir())
+        except (FileNotFoundError, NotADirectoryError):
+            raise AppError("file_not_found", "File path was not found.", 404)
         entries = []
-        for child in sorted(target.iterdir(), key=lambda item: (not item.is_dir(), item.name.lower())):
+        for child in children:
             try:
-                stat = child.stat()
+                stat = child.lstat()
             except OSError:
                 continue
+            is_directory = S_ISDIR(stat.st_mode)
+            if not is_directory and not S_ISREG(stat.st_mode):
+                continue
             child_rel = child.relative_to(root).as_posix()
-            kind = "directory" if child.is_dir() else "file"
-            viewer_kind = "directory" if child.is_dir() else self._viewer_kind(child, stat.st_size)
+            kind = "directory" if is_directory else "file"
+            viewer_kind = "directory" if is_directory else self._viewer_kind(child, stat.st_size)
             entries.append(
                 {
                     "name": child.name,
                     "path": child_rel,
                     "kind": kind,
-                    "size": None if child.is_dir() else stat.st_size,
+                    "size": None if is_directory else stat.st_size,
                     "modifiedAt": _mtime_to_iso(stat.st_mtime),
                     "revision": _revision(stat),
-                    "isText": None if child.is_dir() else viewer_kind in PREVIEW_TEXT_KINDS,
+                    "isText": None if is_directory else viewer_kind in PREVIEW_TEXT_KINDS,
                     "viewerKind": viewer_kind,
                 }
             )
-        return {"path": "" if target == root else target.relative_to(root).as_posix(), "entries": entries}
+        entries.sort(key=lambda entry: (entry["kind"] != "directory", entry["name"].lower(), entry["name"]))
+        return {"path": path, "revision": revision, "entries": entries}
 
     def read_metadata(self, project_id: str, rel_path: str) -> dict:
         root, target = self._resolve(project_id, rel_path)
@@ -147,7 +167,8 @@ class FileService:
         if mime and mime.startswith("image/"):
             return "image"
         try:
-            sample = path.read_bytes()[:4096]
+            with path.open("rb") as handle:
+                sample = handle.read(4096)
         except OSError:
             return "unknown"
         if b"\x00" in sample:

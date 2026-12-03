@@ -722,6 +722,17 @@ public sealed class DaemonClient
     public Task<FileListDto?> ListFilesAsync(string projectId, string path, CancellationToken cancellationToken = default) =>
         _http.GetFromJsonAsync<FileListDto>($"/projects/{projectId}/files?path={Uri.EscapeDataString(path)}", JsonOptions, cancellationToken);
 
+    public async Task<FileListDto?> CheckFileListAsync(string projectId, string path, string revision, CancellationToken cancellationToken)
+    {
+        using var response = await _http.GetAsync($"/projects/{projectId}/files?path={Uri.EscapeDataString(path)}&known_revision={Uri.EscapeDataString(revision)}", cancellationToken);
+        if (response.StatusCode == HttpStatusCode.NotFound)
+        {
+            return new FileListDto(path, "missing", revision == "missing" ? null : []);
+        }
+        response.EnsureSuccessStatusCode();
+        return await response.Content.ReadFromJsonAsync<FileListDto>(JsonOptions, cancellationToken);
+    }
+
     public Task<FileContentDto?> ReadFileAsync(string projectId, string path, CancellationToken cancellationToken = default) =>
         _http.GetFromJsonAsync<FileContentDto>($"/projects/{projectId}/files/content?path={Uri.EscapeDataString(path)}", JsonOptions, cancellationToken);
 

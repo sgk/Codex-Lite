@@ -334,7 +334,7 @@ public sealed record FileEntryDto(
     bool? IsText,
     string ViewerKind);
 
-public sealed record FileListDto(string Path, IReadOnlyList<FileEntryDto> Entries);
+public sealed record FileListDto(string Path, string Revision, IReadOnlyList<FileEntryDto>? Entries);
 
 public sealed record FileContentDto(
     string Path,

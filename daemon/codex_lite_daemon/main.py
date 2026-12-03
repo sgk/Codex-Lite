@@ -659,8 +659,8 @@ def create_app(config: Config | None = None) -> Starlette:
         return StreamingResponse(remote_gateway.stream_events(run_id, after_sequence), media_type="text/event-stream")
 
     @get("/projects/{project_id}/files")
-    async def list_files(project_id: str, path: str = "") -> dict:
-        return files.list_files(project_id, path)
+    async def list_files(project_id: str, path: str = "", known_revision: str = "") -> dict:
+        return await asyncio.to_thread(files.list_files, project_id, path, known_revision)
 
     @get("/projects/{project_id}/files/content")
     async def read_file(project_id: str, path: str) -> dict:

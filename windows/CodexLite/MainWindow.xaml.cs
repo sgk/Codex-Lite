@@ -250,6 +250,11 @@ public partial class MainWindow : Window
     private string _currentFilePath = "";
     private string _currentFilePreviewRevision = "";
     private string _currentDirectoryPath = "";
+    private string _fileTreeRootPath = "";
+    private string? _fileTreeRootRevision;
+    private string? _fileTreeProjectId;
+    private int _fileTreeGeneration;
+    private bool _isRefreshingFileTree;
     private string _wslDistroName = "";
     private string _wslHomePath = "";
     private DateTimeOffset _lastMessageAutoScrollAt = DateTimeOffset.MinValue;
@@ -347,6 +352,7 @@ public partial class MainWindow : Window
         _reasoningProgressTimer.Tick += ReasoningProgressTimer_Tick;
         _messageRefreshTimer.Tick += MessageRefreshTimer_Tick;
         _filePreviewRefreshTimer.Tick += FilePreviewRefreshTimer_Tick;
+        _filePreviewRefreshTimer.Tick += FileTreeRefreshTimer_Tick;
         _daemonHealthTimer.Tick += DaemonHealthTimer_Tick;
         _sendReadinessTimer.Tick += SendReadinessTimer_Tick;
         _composerDraftSaveTimer.Tick += (_, _) =>
@@ -5352,31 +5358,109 @@ public partial class MainWindow : Window
 
     private async Task RefreshFilesAsync(string path)
     {
+        var generation = ++_fileTreeGeneration;
+        var project = _selectedProject;
+        _fileTreeProjectId = project?.Id;
+        _fileTreeRootPath = path;
+        _fileTreeRootRevision = null;
         _files.Clear();
-        _currentDirectoryPath = path;
-        _currentFilePath = "";
-        FilePathText.Text = path.Length == 0 ? "/" : path;
-        ClearFilePreview();
-        UpdateCommandButtonState();
-        if (_selectedProject is not ProjectDto project)
+        ResetFileSelection(path);
+        if (project is null)
         {
             return;
         }
         BeginActivity(path.Length == 0 ? "ファイルを読み込み中..." : $"ファイルを読み込み中... | {path}");
         try
         {
-            foreach (var entry in (await _client.ListFilesAsync(project.Id, path))?.Entries ?? [])
+            var listing = await _client.ListFilesAsync(project.Id, path);
+            if (IsCurrentFileTree(project.Id, generation) && listing?.Entries is { } entries)
             {
-                _files.Add(new FileTreeItem(entry));
+                FileTreeItem.Reconcile(_files, entries);
+                _fileTreeRootRevision = listing.Revision;
             }
         }
         catch (Exception ex)
         {
-            StatusText.Text = $"file list error | {ShortError(ex)}";
+            if (IsCurrentFileTree(project.Id, generation))
+                StatusText.Text = $"file list error | {ShortError(ex)}";
         }
         finally
         {
+            if (IsCurrentFileTree(project.Id, generation)) _fileTreeRootRevision ??= "unknown";
             EndActivity();
+        }
+    }
+
+    private bool IsCurrentFileTree(string projectId, int generation) =>
+        generation == _fileTreeGeneration && _fileTreeProjectId == projectId && _selectedProject?.Id == projectId;
+
+    private void ResetFileSelection(string directory)
+    {
+        _currentDirectoryPath = directory;
+        _currentFilePath = "";
+        FilePathText.Text = directory.Length == 0 ? "/" : directory;
+        ClearFilePreview();
+        UpdateCommandButtonState();
+    }
+
+    private void ApplyFileTreeListing(ObservableCollection<FileTreeItem> items, FileListDto listing)
+    {
+        if (listing.Entries is not { } entries) return;
+        var removed = FileTreeItem.Reconcile(items, entries);
+        if (removed.Any(item => ContainsFilePath(item.Path, _currentDirectoryPath) || ContainsFilePath(item.Path, _currentFilePath)))
+            ResetFileSelection(listing.Path);
+    }
+
+    private static bool ContainsFilePath(string parent, string path) =>
+        path == parent || path.StartsWith(parent + "/", StringComparison.Ordinal);
+
+    private async void FileTreeRefreshTimer_Tick(object? sender, EventArgs e)
+    {
+        if (_isClosing || _isRestartingDaemon || _isRefreshingFileTree || !_isDaemonHttpReady ||
+            !ReferenceEquals(MainTabs.SelectedItem, FilesTab) ||
+            _fileTreeProjectId is not { } projectId || _fileTreeRootRevision is not { } revision ||
+            !IsCurrentFileTree(projectId, _fileTreeGeneration))
+        {
+            return;
+        }
+
+        _isRefreshingFileTree = true;
+        var generation = _fileTreeGeneration;
+        try
+        {
+            using var timeout = new CancellationTokenSource(FilePreviewRefreshTimeout);
+            await RefreshDirectoryAsync(_files, _fileTreeRootPath, revision, null, timeout.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            WritePerformanceLog("file-tree-refresh-timeout", $"projectId={LogText(projectId)}");
+        }
+        catch (Exception ex)
+        {
+            WritePerformanceLog("file-tree-refresh-error", $"projectId={LogText(projectId)} message={LogText(ex.Message)}");
+        }
+        finally
+        {
+            _isRefreshingFileTree = false;
+        }
+
+        async Task RefreshDirectoryAsync(ObservableCollection<FileTreeItem> items, string path, string previousRevision,
+            FileTreeItem? directory, CancellationToken cancellationToken)
+        {
+            bool IsCurrent() => !_isClosing && !_isRestartingDaemon && IsCurrentFileTree(projectId, generation) &&
+                ReferenceEquals(MainTabs.SelectedItem, FilesTab);
+            if (!IsCurrent()) return;
+            var listing = await _client.CheckFileListAsync(projectId, path, previousRevision, cancellationToken);
+            if (listing is null || !IsCurrent()) return;
+            ApplyFileTreeListing(items, listing);
+            if (directory is null) _fileTreeRootRevision = listing.Revision;
+            else if (listing.Revision != previousRevision) directory.SetDirectoryRevision(listing.Revision);
+
+            // Check loaded directories whose rows are visible, including an empty
+            // directory that no longer has an expander. Do not visit hidden descendants.
+            if (directory is not null && !directory.IsExpanded) return;
+            foreach (var child in items.Where(item => item.IsDirectory && item.IsLoaded && !item.IsLoading).ToArray())
+                await RefreshDirectoryAsync(child.Children, child.Path, child.DirectoryRevision, child, cancellationToken);
         }
     }
 
@@ -9771,89 +9855,76 @@ public partial class MainWindow : Window
     {
         if (e.OriginalSource is not TreeViewItem { DataContext: FileTreeItem item } ||
             item.IsPlaceholder ||
-            !item.IsDirectory ||
-            item.IsLoaded ||
-            item.IsLoading ||
             _selectedProject is not ProjectDto project)
         {
             return;
         }
 
-        item.BeginLoading();
-        BeginActivity($"ファイルを読み込み中... | {item.Path}");
-        try
-        {
-            var entries = (await _client.ListFilesAsync(project.Id, item.Path))?.Entries ?? [];
-            item.SetChildren(entries);
-        }
-        catch (Exception ex)
-        {
-            item.SetChildren([]);
-            StatusText.Text = $"file list error | {ShortError(ex)}";
-        }
-        finally
-        {
-            EndActivity();
-        }
+        await EnsureFileTreeItemLoadedAsync(project, item);
     }
 
     private async void FilesTree_SelectedItemChanged(object sender, RoutedPropertyChangedEventArgs<object> e)
     {
-        if (_selectedProject is not ProjectDto project || e.NewValue is not FileTreeItem item || item.IsPlaceholder)
+        if (_selectedProject is not ProjectDto project || _fileTreeProjectId != project.Id ||
+            e.NewValue is not FileTreeItem item || item.IsPlaceholder)
         {
             return;
         }
 
         if (item.IsDirectory)
         {
-            _currentDirectoryPath = item.Path;
-            FilePathText.Text = item.Path.Length == 0 ? "/" : item.Path;
-            _currentFilePath = "";
-            ClearFilePreview();
-            UpdateCommandButtonState();
+            ResetFileSelection(item.Path);
             return;
         }
 
+        var generation = _fileTreeGeneration;
+        var slash = item.Path.LastIndexOf('/');
+        _currentDirectoryPath = slash < 0 ? "" : item.Path[..slash];
         _currentFilePath = item.Path;
         FilePathText.Text = item.Path;
         UpdateCommandButtonState();
         ClearFilePreview();
-        if (item.ViewerKind == "markdown")
+        try
         {
-            SetFileWrapControl(enabled: false, isChecked: true);
-            var content = await _client.ReadFileAsync(project.Id, item.Path);
-            if (_selectedProject?.Id != project.Id || _currentFilePath != item.Path)
+            if (item.ViewerKind == "markdown")
             {
-                return;
+                SetFileWrapControl(enabled: false, isChecked: true);
+                var content = await _client.ReadFileAsync(project.Id, item.Path);
+                if (!IsCurrentSelection()) return;
+                _currentFilePreviewRevision = content?.Revision ?? "";
+                FileMarkdownPreview.Markdown = content?.Content ?? "";
+                FileMarkdownPreview.Visibility = Visibility.Visible;
             }
-            _currentFilePreviewRevision = content?.Revision ?? "";
-            FileMarkdownPreview.Markdown = content?.Content ?? "";
-            FileMarkdownPreview.Visibility = Visibility.Visible;
-        }
-        else if (item.ViewerKind == "text")
-        {
-            SetFileWrapControl(enabled: true, isChecked: _wrapFileText);
-            var content = await _client.ReadFileAsync(project.Id, item.Path);
-            FileContentBox.Text = content?.Content ?? "";
-            FileContentBox.Visibility = Visibility.Visible;
-        }
-        else if (IsImageViewerKind(item.ViewerKind))
-        {
-            SetFileWrapControl(enabled: false, isChecked: false);
-            var imageContent = await _client.ReadImageAsync(project.Id, item.Path);
-            if (_selectedProject?.Id != project.Id || _currentFilePath != item.Path)
+            else if (item.ViewerKind == "text")
             {
-                return;
+                SetFileWrapControl(enabled: true, isChecked: _wrapFileText);
+                var content = await _client.ReadFileAsync(project.Id, item.Path);
+                if (!IsCurrentSelection()) return;
+                FileContentBox.Text = content?.Content ?? "";
+                FileContentBox.Visibility = Visibility.Visible;
             }
-            FileImagePreview.Source = LoadImageSource(imageContent);
-            FileImagePanel.Visibility = Visibility.Visible;
+            else if (IsImageViewerKind(item.ViewerKind))
+            {
+                SetFileWrapControl(enabled: false, isChecked: false);
+                var imageContent = await _client.ReadImageAsync(project.Id, item.Path);
+                if (!IsCurrentSelection()) return;
+                FileImagePreview.Source = LoadImageSource(imageContent);
+                FileImagePanel.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                SetFileWrapControl(enabled: false, isChecked: false);
+                FileContentBox.Text = PreviewUnavailableText(item.ViewerKind);
+                FileContentBox.Visibility = Visibility.Visible;
+            }
         }
-        else
+        catch (Exception ex)
         {
-            SetFileWrapControl(enabled: false, isChecked: false);
-            FileContentBox.Text = PreviewUnavailableText(item.ViewerKind);
-            FileContentBox.Visibility = Visibility.Visible;
+            if (IsCurrentSelection()) StatusText.Text = $"file preview error | {ShortError(ex)}";
         }
+
+        bool IsCurrentSelection() => IsCurrentFileTree(project.Id, generation) && _currentFilePath == item.Path &&
+            ReferenceEquals(FilesTree.SelectedItem, item);
     }
 
     private void FilesTree_PreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
@@ -10466,7 +10537,7 @@ public partial class MainWindow : Window
             }
 
             await EnsureFileTreeItemLoadedAsync(project, currentItem);
-            treeItem.IsExpanded = true;
+            treeItem.SetCurrentValue(TreeViewItem.IsExpandedProperty, true);
             await UpdateFileTreeLayoutAsync(treeItem);
             container = treeItem;
             items = currentItem.Children;
@@ -10480,7 +10551,8 @@ public partial class MainWindow : Window
 
     private async Task EnsureFileTreeItemLoadedAsync(ProjectDto project, FileTreeItem item)
     {
-        if (item.IsLoaded || item.IsLoading || !item.IsDirectory)
+        var generation = _fileTreeGeneration;
+        if (!IsCurrentFileTree(project.Id, generation) || item.IsLoaded || item.IsLoading || !item.IsDirectory)
         {
             return;
         }
@@ -10489,16 +10561,21 @@ public partial class MainWindow : Window
         BeginActivity($"ファイルを読み込み中... | {item.Path}");
         try
         {
-            var entries = (await _client.ListFilesAsync(project.Id, item.Path))?.Entries ?? [];
-            item.SetChildren(entries);
+            var listing = await _client.ListFilesAsync(project.Id, item.Path);
+            if (listing?.Entries is not null && IsCurrentFileTree(project.Id, generation))
+            {
+                ApplyFileTreeListing(item.Children, listing);
+                item.SetDirectoryRevision(listing.Revision);
+            }
         }
         catch (Exception ex)
         {
-            item.SetChildren([]);
-            StatusText.Text = $"file list error | {ShortError(ex)}";
+            if (IsCurrentFileTree(project.Id, generation))
+                StatusText.Text = $"file list error | {ShortError(ex)}";
         }
         finally
         {
+            item.EndLoading();
             EndActivity();
         }
     }
@@ -10519,18 +10596,19 @@ public partial class MainWindow : Window
 
         _isRefreshingFilePreview = true;
         var projectId = project.Id;
+        var generation = _fileTreeGeneration;
         var path = item.Path;
         try
         {
             using var timeout = new CancellationTokenSource(FilePreviewRefreshTimeout);
             var metadata = await _client.ReadFileMetadataAsync(projectId, path, timeout.Token);
-            if (!IsCurrentMarkdownPreview(projectId, path) || metadata is null || metadata.Revision == _currentFilePreviewRevision)
+            if (!IsCurrentMarkdownPreview(projectId, generation, item) || metadata is null || metadata.Revision == _currentFilePreviewRevision)
             {
                 return;
             }
 
             var content = await _client.ReadFileAsync(projectId, path, timeout.Token);
-            if (!IsCurrentMarkdownPreview(projectId, path) || content is null)
+            if (!IsCurrentMarkdownPreview(projectId, generation, item) || content is null)
             {
                 return;
             }
@@ -10554,12 +10632,11 @@ public partial class MainWindow : Window
         }
     }
 
-    private bool IsCurrentMarkdownPreview(string projectId, string path) =>
-        _selectedProject?.Id == projectId &&
-        _currentFilePath == path &&
+    private bool IsCurrentMarkdownPreview(string projectId, int generation, FileTreeItem item) =>
+        IsCurrentFileTree(projectId, generation) &&
+        _currentFilePath == item.Path &&
         ReferenceEquals(MainTabs.SelectedItem, FilesTab) &&
-        FilesTree.SelectedItem is FileTreeItem { ViewerKind: "markdown" } selected &&
-        selected.Path == path;
+        ReferenceEquals(FilesTree.SelectedItem, item);
 
     private static string PreviewUnavailableText(string viewerKind) =>
         viewerKind switch
