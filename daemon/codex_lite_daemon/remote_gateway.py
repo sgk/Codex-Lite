@@ -3,10 +3,13 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, AsyncIterator
 
 from .errors import AppError
+from .deepseek import model_provider_for_model
+from .openai_api import OPENAI_API_PROVIDER
 from .util.time import utc_now
 
 
@@ -251,6 +254,7 @@ class RemoteGateway:
         return result
 
     async def _execute_once(self, operation: str, payload: dict[str, Any]) -> dict[str, Any]:
+        requested_model = _required_text(payload["model"], "model", 0, 120) if "model" in payload else None
         if operation == "send_message":
             project_id = _required_text(payload.get("projectId"), "projectId")
             chat_id = _required_text(payload.get("chatId"), "chatId")
@@ -258,13 +262,18 @@ class RemoteGateway:
             attachments = _remote_attachments(payload)
             if attachments and not self.use_app_server:
                 raise AppError("remote_attachment_not_supported", "Remote attachments require app-server mode.", 409)
-            return await self.app_runs.submit_message(project_id, chat_id, content, attachments) if self.use_app_server else self.runs.start_message_run(project_id, chat_id, content)
+            if self.use_app_server:
+                self._require_explicit_api_model(requested_model, self.app_threads.settings_for_chat(project_id, chat_id).model)
+                return await self.app_runs.submit_message(project_id, chat_id, content, attachments, requested_model=requested_model)
+            return self.runs.start_message_run(project_id, chat_id, content)
 
         if operation == "create_chat":
             project_id = _required_text(payload.get("projectId"), "projectId")
             title = _optional_text(payload.get("title"), 200) or "New Chat"
             if self.use_app_server:
-                chat = await self.app_threads.create_chat(project_id, title, self.app_settings)
+                self._require_explicit_api_model(requested_model, self.app_settings.model)
+                settings = self.app_settings if requested_model is None or requested_model == self.app_settings.model else replace(self.app_settings, model=requested_model, reasoning_effort="")
+                chat = await self.app_threads.create_chat(project_id, title, settings)
             else:
                 chat = self.chats.create_chat(
                     project_id,
@@ -283,14 +292,14 @@ class RemoteGateway:
             attachments = _remote_attachments(payload)
             if attachments and not self.use_app_server:
                 raise AppError("remote_attachment_not_supported", "Remote attachments require app-server mode.", 409)
-            run = await self.app_runs.submit_message(project_id, str(chat["id"]), content, attachments) if self.use_app_server else self.runs.start_message_run(project_id, str(chat["id"]), content)
+            run = await self.app_runs.submit_message(project_id, str(chat["id"]), content, attachments, requested_model=requested_model) if self.use_app_server else self.runs.start_message_run(project_id, str(chat["id"]), content)
             return {**run, "chat": _remote_chat(chat)}
 
         run_id = _required_text(payload.get("runId"), "runId")
         if operation == "steer_run":
             if not self.use_app_server:
                 raise AppError("remote_steer_not_supported", "Remote steering requires app-server mode.", 409)
-            return await self.app_runs.submit_followup(run_id, _required_text(payload.get("content"), "content", 1, 100_000), _remote_attachments(payload))
+            return await self.app_runs.submit_followup(run_id, _required_text(payload.get("content"), "content", 1, 100_000), _remote_attachments(payload), requested_model=requested_model, require_explicit_api=True)
         if operation == "cancel_run":
             return await self.app_runs.cancel_run(run_id) if self.use_app_server else await self.runs.cancel_run(run_id)
         if operation == "resolve_approval":
@@ -301,6 +310,11 @@ class RemoteGateway:
                 raise AppError("remote_invalid_decision", "Remote approval decision is invalid.", 400)
             return await self.app_runs.resolve_approval(run_id, _required_text(payload.get("requestId"), "requestId"), decision)
         raise AppError("remote_operation_not_allowed", "Remote operation is not allowed.", 400)
+
+    @staticmethod
+    def _require_explicit_api_model(requested_model: str | None, stored_model: str) -> None:
+        if requested_model is None and model_provider_for_model(stored_model) == OPENAI_API_PROVIDER:
+            raise AppError("remote_api_model_required", "Webでプロバイダとモデルを確認してから送信してください。", 409)
 
     def stream_events(self, run_id: str, after_sequence: int | None = None) -> AsyncIterator[bytes]:
         clean_run_id = _required_text(run_id, "runId")

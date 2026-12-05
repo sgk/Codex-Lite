@@ -1065,14 +1065,24 @@
                             <ColumnDefinition Width="*"/>
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0" Orientation="Horizontal">
+                        <WrapPanel Grid.Column="0">
+                          <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
                             <TextBlock Text="承認" FontSize="11" VerticalAlignment="Center" Foreground="#666" Margin="0,0,4,0"/>
                             <ComboBox x:Name="NewChatPermissionModeBox" Width="104" Height="24" FontSize="11" Margin="0,0,8,0" ItemContainerStyle="{StaticResource ChatRuntimeChoiceItem}" ToolTip="Codexの権限モード" SelectionChanged="ChatRuntimeSetting_Changed"/>
+                          </StackPanel>
+                          <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
+                            <TextBlock Text="プロバイダ" FontSize="11" VerticalAlignment="Center" Foreground="#666" Margin="0,0,4,0"/>
+                            <ComboBox x:Name="NewChatProviderBox" Width="115" Height="24" FontSize="11" Margin="0,0,8,0" SelectionChanged="ChatRuntimeSetting_Changed" AutomationProperties.Name="プロバイダ"/>
+                          </StackPanel>
+                          <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
                             <TextBlock Text="モデル" FontSize="11" VerticalAlignment="Center" Foreground="#666" Margin="0,0,4,0"/>
                             <ComboBox x:Name="NewChatModelBox" Width="126" Height="24" FontSize="11" Margin="0,0,8,0" ItemContainerStyle="{StaticResource ChatRuntimeChoiceItem}" ToolTip="使用するモデル" DropDownOpened="ModelBox_DropDownOpened" SelectionChanged="ChatRuntimeSetting_Changed"/>
+                          </StackPanel>
+                          <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
                             <TextBlock Text="思考" FontSize="11" VerticalAlignment="Center" Foreground="#666" Margin="0,0,4,0"/>
                             <ComboBox x:Name="NewChatReasoningEffortBox" Width="82" Height="24" FontSize="11" ItemContainerStyle="{StaticResource ChatRuntimeChoiceItem}" ToolTip="思考の深さ" SelectionChanged="ChatRuntimeSetting_Changed"/>
-                        </StackPanel>
+                          </StackPanel>
+                        </WrapPanel>
                         <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right">
                             <Button x:Name="NewChatAttachButton" Content="添付" Click="AttachFiles_Click" Height="24" MinWidth="56" Margin="0,0,6,0"/>
                             <Button x:Name="NewChatPasteImageButton" Content="画像貼付" Click="PasteImage_Click" Height="24" MinWidth="76" Margin="0,0,6,0"/>
@@ -1498,14 +1508,24 @@
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
-                            <StackPanel Grid.Column="0" Orientation="Horizontal">
+                            <WrapPanel Grid.Column="0">
+                              <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
                                 <TextBlock Text="承認" FontSize="11" VerticalAlignment="Center" Foreground="#666" Margin="0,0,4,0"/>
                                 <ComboBox x:Name="ChatPermissionModeBox" Width="104" Height="24" FontSize="11" Margin="0,0,8,0" ItemContainerStyle="{StaticResource ChatRuntimeChoiceItem}" ToolTip="Codexの権限モード" SelectionChanged="ChatRuntimeSetting_Changed"/>
+                              </StackPanel>
+                              <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
+                                <TextBlock Text="プロバイダ" FontSize="11" VerticalAlignment="Center" Foreground="#666" Margin="0,0,4,0"/>
+                                <ComboBox x:Name="ChatProviderBox" Width="115" Height="24" FontSize="11" Margin="0,0,8,0" SelectionChanged="ChatRuntimeSetting_Changed" AutomationProperties.Name="プロバイダ"/>
+                              </StackPanel>
+                              <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
                                 <TextBlock Text="モデル" FontSize="11" VerticalAlignment="Center" Foreground="#666" Margin="0,0,4,0"/>
                                 <ComboBox x:Name="ChatModelBox" Width="126" Height="24" FontSize="11" Margin="0,0,8,0" ItemContainerStyle="{StaticResource ChatRuntimeChoiceItem}" ToolTip="使用するモデル" DropDownOpened="ModelBox_DropDownOpened" SelectionChanged="ChatRuntimeSetting_Changed"/>
+                              </StackPanel>
+                              <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
                                 <TextBlock Text="思考" FontSize="11" VerticalAlignment="Center" Foreground="#666" Margin="0,0,4,0"/>
                                 <ComboBox x:Name="ChatReasoningEffortBox" Width="82" Height="24" FontSize="11" ItemContainerStyle="{StaticResource ChatRuntimeChoiceItem}" ToolTip="思考の深さ" SelectionChanged="ChatRuntimeSetting_Changed"/>
-                            </StackPanel>
+                              </StackPanel>
+                            </WrapPanel>
                             <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right">
                                 <Button x:Name="AttachButton" Content="添付" Click="AttachFiles_Click" Height="24" MinWidth="56" Margin="0,0,6,0"/>
                                 <Button x:Name="PasteImageButton" Content="画像貼付" Click="PasteImage_Click" Height="24" MinWidth="76" Margin="0,0,6,0"/>

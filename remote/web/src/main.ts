@@ -64,7 +64,7 @@ const elements = {
   content: byId<HTMLTextAreaElement>("content"), send: byId<HTMLButtonElement>("send"),
   webSettings: byId<HTMLButtonElement>("web-settings"), settingsDialog: byId<HTMLDialogElement>("settings-dialog"),
   settingsClose: byId<HTMLButtonElement>("settings-close"), sendKey: byId<HTMLSelectElement>("composer-send-key"), settingsError: byId<HTMLElement>("settings-error"),
-  approvalLevel: byId<HTMLSelectElement>("approval-level"), model: byId<HTMLSelectElement>("model"), reasoning: byId<HTMLSelectElement>("reasoning"), attachFile: byId<HTMLButtonElement>("attach-file"), fileInput: byId<HTMLInputElement>("file-input"), attachments: byId<HTMLElement>("attachments"), composer: byId<HTMLElement>("composer"),
+  approvalLevel: byId<HTMLSelectElement>("approval-level"), provider: byId<HTMLSelectElement>("provider"), model: byId<HTMLSelectElement>("model"), reasoning: byId<HTMLSelectElement>("reasoning"), attachFile: byId<HTMLButtonElement>("attach-file"), fileInput: byId<HTMLInputElement>("file-input"), attachments: byId<HTMLElement>("attachments"), composer: byId<HTMLElement>("composer"),
   conversationBody: byId<HTMLElement>("conversation-body"), history: byId<HTMLElement>("history"), sendQueue: byId<HTMLElement>("send-queue"), error: byId<HTMLElement>("error"), runProgress: byId<HTMLElement>("run-progress"), runProgressText: byId<HTMLElement>("run-progress-text"), cancelRun: byId<HTMLButtonElement>("cancel-run"), approvalActions: byId<HTMLElement>("approval-actions"), approvalSummary: byId<HTMLElement>("approval-summary"),
   usagePanel: byId<HTMLElement>("usage-panel"), usageRefresh: byId<HTMLButtonElement>("usage-refresh"), usageProvider: byId<HTMLElement>("usage-provider"), usageFiveText: byId<HTMLElement>("usage-five-text"), usageWeekText: byId<HTMLElement>("usage-week-text"), usageCredits: byId<HTMLElement>("usage-credits"), usageFiveBar: byId<HTMLElement>("usage-five-bar"), usageWeekBar: byId<HTMLElement>("usage-week-bar"), usageFiveStart: byId<HTMLElement>("usage-five-start"), usageFiveEnd: byId<HTMLElement>("usage-five-end"), usageWeekStart: byId<HTMLElement>("usage-week-start"), usageWeekEnd: byId<HTMLElement>("usage-week-end"),
   usageFiveTokens: byId<HTMLElement>("usage-five-tokens"), usageWeekTokens: byId<HTMLElement>("usage-week-tokens"), usageFiveProjects: byId<HTMLOListElement>("usage-five-projects"), usageWeekProjects: byId<HTMLOListElement>("usage-week-projects"),
@@ -121,7 +121,10 @@ let optimisticInstructions: OptimisticInstruction[] = [];
 let pendingAttachments: Array<RemoteAttachment & { previewUrl?: string }> = [];
 let composerFileDragDepth = 0;
 let runtimeKey = "";
+let runtimeReadyKey = "";
 let runtimeApplying = false;
+let runtimeSaving = false;
+let runtimeModels: string[] = [];
 let reasoningByModel: Record<string, string[]> = {};
 let sidebarSwipe: { touchId: number; startX: number; startY: number; sidebarOpen: boolean } | undefined;
 interface WorkspaceSelection { deviceId: string; projectId: string; chatId: string }
@@ -226,6 +229,15 @@ elements.usageRefresh.addEventListener("click", () => void refreshRuntime(true))
 elements.model.addEventListener("change", () => void runtimeSettingChanged());
 elements.reasoning.addEventListener("change", () => void runtimeSettingChanged());
 elements.approvalLevel.addEventListener("change", () => void runtimeSettingChanged());
+elements.provider.addEventListener("change", () => {
+  if (runtimeApplying || runtimeSaving) return;
+  const model = modelName(elements.model.value);
+  const provider = elements.provider.value;
+  const match = runtimeModels.find((candidate) => !isUnselectedModel(candidate) && model.length > 0 && providerForModel(candidate) === provider && modelName(candidate) === model);
+  setProviderModels(match ?? unselectedModel(provider));
+  updateReasoningOptions("");
+  void runtimeSettingChanged();
+});
 elements.attachFile.addEventListener("click", () => elements.fileInput.click());
 elements.fileInput.addEventListener("change", () => void addSelectedFiles());
 elements.composer.addEventListener("dragenter", (event) => {
@@ -925,6 +937,7 @@ function renderConversationHeader(): void {
   elements.send.disabled = !project;
   elements.content.disabled = !project;
   elements.model.disabled = !project;
+  elements.provider.disabled = !project || runtimeReadyKey !== runtimeSelectionKey() || runtimeSaving;
   elements.reasoning.disabled = !project;
   elements.approvalLevel.disabled = !project;
   elements.attachFile.disabled = !project;
@@ -1088,6 +1101,10 @@ async function sendInstruction(): Promise<void> {
   if (!content) return showError("指示を入力してください。");
   if (!elements.newChat.checked && !elements.chat.value) return showError("チャットを選択してください。");
   const activeRunId = elements.newChat.checked ? "" : selectedActiveRunId();
+  if (runtimeSaving || runtimeReadyKey !== runtimeSelectionKey()) return showError("プロバイダ設定を取得中です。");
+  if (!activeRunId && (isUnselectedModel(elements.model.value) || elements.provider.selectedOptions[0]?.disabled !== false)) {
+    return showError("利用できるプロバイダとモデルを選択してください。");
+  }
   const operation: RemoteOperation = composerOperation(elements.newChat.checked, activeRunId);
   const deviceId = elements.device.value;
   const projectId = elements.project.value;
@@ -1097,6 +1114,7 @@ async function sendInstruction(): Promise<void> {
     projectId,
     ...(operation === "create_chat" ? { title: titleFromFirstInstruction(content) } : { chatId }),
     ...(operation === "steer_run" ? { runId: activeRunId } : {}),
+    model: elements.model.value,
     content,
     ...(wireAttachments.length ? { attachments: wireAttachments } : {}),
   };
@@ -1620,12 +1638,13 @@ function syncSelectedDeviceControls(): void {
 
 async function refreshRuntime(force = false): Promise<void> {
   if (!elements.device.value || !elements.project.value) return;
-  const key = `${elements.device.value}/${elements.project.value}/${elements.chat.value}`;
+  const key = runtimeSelectionKey();
   if (!force && runtimeKey === key) return;
   runtimeKey = key;
   elements.runtimeLoading.hidden = false;
   elements.usageRefresh.disabled = true;
   elements.model.disabled = true;
+  elements.provider.disabled = true;
   elements.reasoning.disabled = true;
   elements.approvalLevel.disabled = true;
   try {
@@ -1635,10 +1654,12 @@ async function refreshRuntime(force = false): Promise<void> {
     });
     if (runtimeKey !== key) return;
     applyRuntime(result);
+    runtimeReadyKey = key;
     clearError();
   } catch (error) {
     if (runtimeKey === key) {
       runtimeKey = "";
+      runtimeReadyKey = "";
       showError(error);
     }
   } finally {
@@ -1646,10 +1667,26 @@ async function refreshRuntime(force = false): Promise<void> {
     elements.usageRefresh.disabled = false;
     if (runtimeKey === key && elements.project.value) {
       elements.model.disabled = false;
+      elements.provider.disabled = false;
       elements.reasoning.disabled = false;
       elements.approvalLevel.disabled = false;
     }
   }
+}
+
+function runtimeSelectionKey(): string { return `${elements.device.value}/${elements.project.value}/${elements.chat.value}`; }
+function providerForModel(model: string): string { return model.startsWith("openai-api:") ? "openai-api" : model.toLowerCase().startsWith("deepseek-") ? "deepseek" : "openai"; }
+function unselectedModel(provider: string): string { return provider === "openai-api" ? "openai-api:" : provider === "deepseek" ? "deepseek-" : "openai:select"; }
+function isUnselectedModel(model: string): boolean { return model === unselectedModel(providerForModel(model)); }
+function modelName(model: string): string { return model.startsWith("openai-api:") ? model.slice("openai-api:".length) : model; }
+
+function setProviderModels(selected: string): void {
+  const provider = elements.provider.value;
+  const options = [...new Set([selected, ...runtimeModels])]
+    .filter((model) => providerForModel(model) === provider && !isUnselectedModel(model))
+    .map((value) => ({ value, label: modelName(value) || "既定" }));
+  options.unshift({ value: unselectedModel(provider), label: "モデルを選択" });
+  replaceSelectOptions(elements.model, options, selected);
 }
 
 function applyRuntime(result: Record<string, unknown>): void {
@@ -1663,8 +1700,18 @@ function applyRuntime(result: Record<string, unknown>): void {
     : {};
   runtimeApplying = true;
   elements.approvalLevel.value = permissionModeForSettings(text(settings.permissionProfile), text(settings.approvalsReviewer));
-  const modelOptions = [...new Set([currentModel, ...availableModels].filter(Boolean))];
-  replaceSelectOptions(elements.model, [{ value: "", label: "既定" }, ...modelOptions.map((value) => ({ value, label: value }))], currentModel);
+  runtimeModels = ["", ...availableModels];
+  const apiConfigured = models.openAiApiConfigured === true || settings.openAiApiConfigured === true;
+  const deepSeekConfigured = models.deepSeekConfigured === true || settings.deepSeekConfigured === true || availableModels.some((model) => providerForModel(model) === "deepseek");
+  replaceSelectOptions(elements.provider, [
+    { value: "openai", label: "OpenAIサブスク" },
+    { value: "openai-api", label: apiConfigured ? "OpenAI API" : "OpenAI API（未設定）" },
+    { value: "deepseek", label: deepSeekConfigured ? "DeepSeek API" : "DeepSeek API（未設定）" },
+  ], providerForModel(currentModel));
+  for (const option of Array.from(elements.provider.options)) {
+    option.disabled = (option.value === "openai-api" && !apiConfigured) || (option.value === "deepseek" && !deepSeekConfigured);
+  }
+  setProviderModels(currentModel);
   updateReasoningOptions(text(settings.reasoningEffort));
   runtimeApplying = false;
   applyUsage(isObject(result.usage) ? result.usage : undefined, text(result.usageError));
@@ -1678,13 +1725,15 @@ function updateReasoningOptions(selected = ""): void {
 }
 
 async function runtimeSettingChanged(): Promise<void> {
-  if (runtimeApplying || !elements.project.value) return;
+  if (runtimeApplying || runtimeSaving || !elements.project.value) return;
   if (document.activeElement === elements.model) {
     runtimeApplying = true;
     updateReasoningOptions("");
     runtimeApplying = false;
   }
   elements.model.disabled = true;
+  elements.provider.disabled = true;
+  runtimeSaving = true;
   elements.reasoning.disabled = true;
   elements.approvalLevel.disabled = true;
   try {
@@ -1700,7 +1749,9 @@ async function runtimeSettingChanged(): Promise<void> {
     await refreshRuntime(true);
   } catch (error) { showError(error); }
   finally {
+    runtimeSaving = false;
     elements.model.disabled = !elements.project.value;
+    elements.provider.disabled = !elements.project.value;
     elements.reasoning.disabled = !elements.project.value;
     elements.approvalLevel.disabled = !elements.project.value;
   }
@@ -1710,7 +1761,8 @@ function applyUsage(usage: Record<string, unknown> | undefined, error: string): 
   const provider = usage ? text(usage.provider) || "openai" : "";
   const isDeepSeek = provider === "deepseek";
   elements.usagePanel.classList.toggle("deepseek", isDeepSeek);
-  elements.usageProvider.textContent = provider ? `提供元: ${provider === "deepseek" ? "DeepSeek" : "OpenAI / Codex"}` : "提供元: 取得不可";
+  elements.usagePanel.classList.toggle("openai-api", provider === "openai-api");
+  elements.usageProvider.textContent = provider ? `提供元: ${isDeepSeek ? "DeepSeek" : provider === "openai-api" ? "OpenAI API" : "OpenAI / Codex"}` : "提供元: 取得不可";
   const fetchedAt = Date.parse(text(usage?.fetchedAt));
   const observedAt = Number.isFinite(fetchedAt) ? fetchedAt : Date.now();
   applyUsageWindow(elements.usageFiveText, elements.usageFiveBar, elements.usageFiveStart, elements.usageFiveEnd, usage && isObject(usage.fiveHour) ? usage.fiveHour : undefined, error, observedAt);

@@ -23,6 +23,7 @@ from .history_store import HistoryStore
 from .errors import AppError
 from .dynamic_tools import LIST_AUTOMATIONS_TOOL, CodexLiteDynamicTools
 from .provider_context import PROVIDER_CONTEXT_PREFIX
+from .openai_api import OPENAI_API_PROVIDER, codex_model, read_openai_api_key
 from .run_service import EventHub
 from .services import ChatService, MessageService, ProjectService
 from .transcript_import import TranscriptImportService
@@ -95,7 +96,7 @@ class AppServerThreadService:
             if not sources:
                 continue
             primary = sources[0]
-            provider = model_provider_for_model(primary["model"] or self.settings.model)
+            provider = model_provider_for_model(primary["model"] if primary["model"] is not None else self.settings.model)
             source = next((row for row in sources if row["provider"] == provider), None)
             if source:
                 thread_id = source["thread_id"]
@@ -132,11 +133,12 @@ class AppServerThreadService:
     async def create_chat(self, project_id: str, title: str | None = None, settings: AppServerRuntimeSettings | None = None) -> dict:
         project = self.projects.get_project_row(project_id)
         runtime_settings = replace(settings or self.settings)
-        app_server = _app_server_for_provider(self.app_server, model_provider_for_model(runtime_settings.model))
+        provider = model_provider_for_model(runtime_settings.model)
+        _validate_api_model(runtime_settings.model)
+        app_server = _app_server_for_provider(self.app_server, provider)
         start_params: dict[str, Any] = {"cwd": project["path"]}
         if runtime_settings.model:
-            start_params["model"] = runtime_settings.model
-            provider = model_provider_for_model(runtime_settings.model)
+            start_params["model"] = codex_model(runtime_settings.model)
             if provider == DEEPSEEK_PROVIDER:
                 start_params["modelProvider"] = provider
         _add_dynamic_tools(start_params, self.dynamic_tools)
@@ -215,7 +217,7 @@ class AppServerThreadService:
             permission_profile=stored.get("permission_profile") or self.settings.permission_profile,
             approval_policy=stored.get("approval_policy") or self.settings.approval_policy,
             approvals_reviewer=stored.get("approvals_reviewer") or self.settings.approvals_reviewer,
-            model=stored.get("model") or self.settings.model,
+            model=stored["model"] if stored.get("model") is not None else self.settings.model,
             reasoning_effort=stored.get("reasoning_effort") or self.settings.reasoning_effort,
         )
         if any(value is None for value in stored.values()):
@@ -245,7 +247,7 @@ class AppServerThreadService:
         files = []
         counted = set()
         for provider, thread_id, saved_path in sources:
-            internal = provider == DEEPSEEK_PROVIDER
+            internal = provider != "openai"
             path = self.transcripts.find_transcript_path(
                 project_path, thread_id, saved_path, include_internal=internal, include_archived=archived,
             )
@@ -503,15 +505,18 @@ class AppServerThreadService:
         # synthetic context prompt or duplicate the alternate provider's
         # assistant answer from JSONL. Imported/read-only chats have no local
         # run rows, so they continue to use the transcript as before.
-        canonical_local = any(
-            str(message.get("role") or "").lower() == "user" and message.get("runId")
-            for message in all_local_messages
-        )
-        if canonical_local:
+        first_local = next((message for message in all_local_messages
+                            if message.get("role") == "user" and message.get("runId")), None)
+        if first_local is not None:
+            # An imported conversation may predate Lite's own message rows.
+            # Keep that native prefix when an API sibling joins the chat.
+            native_boundary = (_message_timestamp(first_local)
+                               if any(row["provider"] == OPENAI_API_PROVIDER for row in provider_threads) else None)
             transcript_messages = [
                 message
                 for message in transcript_messages
                 if str(message.get("role") or "").lower() not in {"user", "assistant"}
+                or (native_boundary is not None and _message_timestamp(message) < native_boundary)
             ]
             local_messages = all_local_messages
         else:
@@ -536,7 +541,7 @@ class AppServerThreadService:
 
     def _resolve_transcript_path(self, project_id: str, project_path: str, chat_id: str, session_id: str, transcript_path: Any, provider: str) -> Path | None:
         saved_path = str(transcript_path) if transcript_path else None
-        include_internal = provider == DEEPSEEK_PROVIDER
+        include_internal = provider != "openai"
         resolved_path = self.transcripts.find_transcript_path(project_path, session_id, saved_path, include_internal=include_internal)
         if resolved_path is None:
             return None
@@ -572,12 +577,21 @@ class AppServerThreadService:
         # configured (primarily compatibility for embedded/test callers).
         dedicated_deepseek = provider == DEEPSEEK_PROVIDER and getattr(getattr(app_server, "config", None), "deepseek_codex_home", None) is not None
         existing_provider_threads = self.chats.list_provider_threads(project_id, chat_id)
+        if provider == OPENAI_API_PROVIDER and not any(row["provider"] == "openai" for row in existing_provider_threads):
+            original = _primary_openai_thread_id(chat, self.transcripts.config.codex_home)
+            if original is not None:
+                self.chats.upsert_provider_thread(project_id, chat_id, "openai", original, chat["transcript_path"], history_initialized=True)
+            elif chat.get("codex_session_id"):
+                original = str(chat["codex_session_id"])
+                path = await asyncio.to_thread(self.transcripts.find_transcript_path, project_path, original)
+                if path is not None:
+                    self.chats.upsert_provider_thread(project_id, chat_id, "openai", original, str(path), history_initialized=True)
         legacy_thread_id = chat.get("codex_session_id") if not existing_provider_threads else None
         if provider == "openai" and legacy_thread_id and str(legacy_thread_id) != chat_id:
             # Preserve the historic Codex Lite candidate order for imported
             # rows: the Lite chat id was tried before the Codex metadata id.
             legacy_thread_id = chat_id
-        if legacy_thread_id and (provider == "openai" or not dedicated_deepseek):
+        if legacy_thread_id and (provider == "openai" or (provider == DEEPSEEK_PROVIDER and not dedicated_deepseek)):
             return self.chats.upsert_provider_thread(
                 project_id,
                 chat_id,
@@ -596,7 +610,7 @@ class AppServerThreadService:
     ) -> str:
         start_params: dict[str, Any] = {"cwd": project_path}
         if settings.model:
-            start_params["model"] = settings.model
+            start_params["model"] = codex_model(settings.model)
             if provider == DEEPSEEK_PROVIDER:
                 start_params["modelProvider"] = provider
         _add_dynamic_tools(start_params, self.dynamic_tools)
@@ -653,6 +667,41 @@ class AppServerThreadService:
             entries.append(f"{label}: {content}")
         return _bounded_provider_context(entries)
 
+    async def context_for_auth_switch(self, project_id: str, chat_id: str, provider: str, current_message_id: str) -> str:
+        def snapshot() -> list[dict]:
+            with self.history.lock(chat_id):
+                self._refresh_history(project_id, chat_id)
+                projected = self.history.all_messages(chat_id)
+                first_local = next((m for m in projected if m.get("role") == "user" and m.get("runId")), None)
+                if first_local is None:
+                    return projected
+                # Codex-native messages before the first Lite instruction are
+                # not in the canonical local part of a Lite conversation.
+                older = [m for m in self.history.transcripts(chat_id) if _message_timestamp(m) < _message_timestamp(first_local)]
+                return _merge_messages(older, projected)
+
+        previous = self.chats.db.fetchone("""SELECT MAX(COALESCE(finished_at, started_at)) AS cutoff FROM runs
+            WHERE chat_id = ? AND provider = ? AND thread_id IS NOT NULL""", (chat_id, provider)) or {}
+        target = self.chats.get_provider_thread(project_id, chat_id, provider) or {}
+        boundary = previous.get("cutoff") or (target.get("updated_at") if target.get("history_initialized") else None)
+        cutoff = _parse_message_timestamp(str(boundary)) if boundary else None
+        entries = []
+        for message in await asyncio.to_thread(snapshot):
+            role, kind = message.get("role"), message.get("kind")
+            if message.get("id") == current_message_id or (cutoff and _message_timestamp(message) <= cutoff):
+                continue
+            if (role, kind) not in {("user", "instruction"), ("assistant", "work"), ("assistant", "conclusion")}:
+                continue
+            text = str(message.get("content") or "")
+            if text.strip():
+                entries.append({"role": role, "text": text})
+        if not entries:
+            return ""
+        context = json.dumps(entries, ensure_ascii=False)
+        if len(context.encode("utf-8")) > 1024 * 1024:
+            raise AppError("provider_context_too_large", "切り替えに必要な履歴が1 MiBを超えるため送信しません。", 413)
+        return context
+
 
 class AppServerUsageService:
     def __init__(self, app_server: AppServerClient, deepseek_balance_reader=read_deepseek_balance, usage_tracking: UsageTrackingService | None = None) -> None:
@@ -661,6 +710,9 @@ class AppServerUsageService:
         self.usage_tracking = usage_tracking
 
     async def read_capacity(self, provider: str = "openai", *, sample_only: bool = False) -> dict:
+        if provider == OPENAI_API_PROVIDER:
+            return {"provider": provider, "fiveHour": None, "weekly": None, "deepseekBalance": None,
+                    "codexCredits": None, "fetchedAt": utc_now()}
         if provider == DEEPSEEK_PROVIDER:
             return {
                 "provider": DEEPSEEK_PROVIDER,
@@ -737,13 +789,27 @@ class AppServerActiveRun:
     overload_retry_cancel: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     handoff: Handoff | None = field(default=None, repr=False)
     handoff_preview: bool = False
+    settings: AppServerRuntimeSettings | None = field(default=None, repr=False)
 
 
 def _app_server_for_provider(app_server: Any, provider: str) -> Any:
     client_for_provider = getattr(app_server, "client_for_provider", None)
     if callable(client_for_provider):
         return client_for_provider(provider)
+    if provider == OPENAI_API_PROVIDER:
+        raise AppError("openai_api_unavailable", "OpenAI API専用の実行環境がありません。", 503)
     return app_server
+
+
+def _validate_api_model(model: str) -> None:
+    if model in {"openai:select", "openai-api:", "deepseek-"}:
+        raise AppError("provider_model_required", "選択したプロバイダのモデルを選んでください。", 422)
+    if model_provider_for_model(model) != OPENAI_API_PROVIDER:
+        return
+    if not codex_model(model) or codex_model(model).lower().startswith("deepseek-"):
+        raise AppError("openai_api_model_required", "OpenAI APIで使用するモデルを選択してください。", 422)
+    if not read_openai_api_key():
+        raise AppError("openai_api_key_missing", "WSLの ~/.config/codex-lite/openai.env にOpenAI APIキーを設定してください。", 409)
 
 
 def _runtime_settings_values(settings: AppServerRuntimeSettings) -> dict[str, str]:
@@ -914,12 +980,14 @@ class AppServerRunService:
 
     async def submit_message(
         self, project_id: str, chat_id: str, content: str, attachments: list[dict[str, Any]] | None = None,
-        request_id: str | None = None, *, handoff_preview: bool = False, handoff_confirmation: tuple[str, str] | None = None,
+        request_id: str | None = None, *, requested_model: str | None = None, handoff_preview: bool = False, handoff_confirmation: tuple[str, str] | None = None,
     ) -> dict:
         """Save acceptance immediately; execution is owned by the daemon."""
         project = self.projects.get_project_row(project_id)
         chat = self.chats.get_chat_row(project_id, chat_id)
         payload = [project_id, chat_id, content, attachments or []]
+        if requested_model is not None:
+            payload.append({"model": requested_model})
         if handoff_preview or handoff_confirmation is not None:
             payload.extend([handoff_preview, handoff_confirmation])
         payload_hash = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
@@ -940,13 +1008,16 @@ class AppServerRunService:
         if sum(r.status in {"queued", "running"} for r in self.runs.values()) >= self.max_concurrent_runs:
             raise AppError("run_already_active", "Another run is already active.", 409)
         settings = self.threads.settings_for_chat(project_id, chat_id)
+        if requested_model is not None and requested_model != settings.model:
+            settings = replace(settings, model=requested_model, reasoning_effort="")
+        _validate_api_model(settings.model)
         run_id = new_id("run")
         handoff = None
         with self.chats.db.transaction():
             if handoff_confirmation is not None:
                 handoff = confirmed_handoff(self.chats, chat_id, *handoff_confirmation)
                 content = handoff.instruction
-            self._insert_run_row(run_id, chat_id)
+            self._insert_run_row(run_id, chat_id, settings.model)
             if handoff_preview or handoff is not None:
                 self.chats.db.execute("INSERT INTO handoff_runs VALUES (?, ?)", (run_id, "confirm" if handoff else "preview"))
             message = self.messages.insert_message(chat_id, "user", _content_with_attachment_summary(content, attachments or []), run_id=run_id, kind="instruction", attachments=attachments)
@@ -1050,6 +1121,7 @@ class AppServerRunService:
     ) -> dict:
         run_id = accepted_run_id or new_id("run")
         run_settings = accepted_settings or self.threads.settings_for_chat(project_id, chat_id)
+        _validate_api_model(run_settings.model)
         provider = model_provider_for_model(run_settings.model)
         app_server = _app_server_for_provider(self.app_server, provider)
         # A combination is considered recently used when a chat message is
@@ -1057,15 +1129,18 @@ class AppServerRunService:
         # immediately beforehand.
         self.chats.record_model_reasoning_choice(run_settings.model, run_settings.reasoning_effort)
         prior_context = ""
-        if handoff is None:
+        provider_rows_before = self.chats.list_provider_threads(project_id, chat_id)
+        last_provider = _latest_provider([row for row in provider_rows_before if row.get("history_initialized")])
+        has_api_history = any(row["provider"] == OPENAI_API_PROVIDER for row in provider_rows_before)
+        if handoff is None and (has_api_history or provider == OPENAI_API_PROVIDER) and last_provider != provider:
+            prior_context = await self.threads.context_for_auth_switch(project_id, chat_id, provider, (accepted_message or {}).get("id", ""))
+        elif handoff is None and provider != OPENAI_API_PROVIDER:
             prior_context = await self.threads.context_for_provider(
                 project_id, chat_id, provider, exclude_content=content,
                 exclude_message_id=accepted_message.get("id") if accepted_message else None,
             )
-        provider_rows_before = self.chats.list_provider_threads(project_id, chat_id)
-        last_provider = _latest_provider(provider_rows_before)
         if accepted_run_id is None:
-            self._insert_run_row(run_id, chat_id)
+            self._insert_run_row(run_id, chat_id, run_settings.model)
         try:
             user_message = accepted_message if accepted_message is not None else self.messages.insert_message(chat_id, "user", _content_with_attachment_summary(content, attachments or []), run_id=run_id, kind="instruction", attachments=attachments)
         except Exception as exc:
@@ -1094,7 +1169,8 @@ class AppServerRunService:
                     input_items[0]["text"] = _provider_context_prompt(prior_context, str(input_items[0].get("text") or ""))
                 candidate_thread_ids = [str(provider_thread["thread_id"])]
                 legacy_id = chat.get("codex_session_id")
-                if handoff is None and provider == "openai" and legacy_id and str(legacy_id) not in candidate_thread_ids:
+                internal_ids = {str(row["thread_id"]) for row in provider_rows_before if row["provider"] != "openai"}
+                if handoff is None and provider == "openai" and legacy_id and str(legacy_id) not in {*candidate_thread_ids, *internal_ids}:
                     candidate_thread_ids.append(str(legacy_id))
                 notification_queue = app_server.subscribe_queue(candidate_thread_ids[0])
                 response = None
@@ -1154,6 +1230,7 @@ class AppServerRunService:
             notification_queue=notification_queue,
             handoff=handoff,
             handoff_preview=handoff_preview,
+            settings=run_settings,
         )
         self._start_run_row(run_id, thread_id, turn_id, provider)
         await self.events.publish(run_id, "status", {"status": "running"})
@@ -1234,7 +1311,7 @@ class AppServerRunService:
             # only the stdout reader while leaving Codex itself alive.
             resume_params: dict[str, Any] = {"threadId": thread_id, "excludeTurns": True}
             if settings.model:
-                resume_params["model"] = settings.model
+                resume_params["model"] = codex_model(settings.model)
                 provider = model_provider_for_model(settings.model)
                 if provider == DEEPSEEK_PROVIDER:
                     resume_params["modelProvider"] = provider
@@ -1449,12 +1526,12 @@ class AppServerRunService:
             )
         return result
 
-    def _insert_run_row(self, run_id: str, chat_id: str) -> None:
+    def _insert_run_row(self, run_id: str, chat_id: str, accepted_model: str | None = None) -> None:
         if self.db is None:
             return
         self.db.execute(
-            "INSERT INTO runs(id, chat_id, status, pid, exit_code, started_at, finished_at, log_path, error, provider, thread_id, turn_id, last_event_at, last_event_method, watcher_state, terminal_reason, revision) VALUES (?, ?, 'queued', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'starting', NULL, 0)",
-            (run_id, chat_id),
+            "INSERT INTO runs(id, chat_id, status, watcher_state, accepted_model) VALUES (?, ?, 'queued', 'starting', ?)",
+            (run_id, chat_id, accepted_model),
         )
 
     def _start_run_row(self, run_id: str, thread_id: str, turn_id: str, provider: str, adopted: bool = False) -> None:
@@ -1557,7 +1634,7 @@ class AppServerRunService:
             await asyncio.sleep(CANCEL_IDLE_POLL_SECONDS)
         raise asyncio.TimeoutError
 
-    async def submit_followup(self, run_id: str, content: str, attachments: list[dict[str, Any]] | None = None, request_id: str | None = None) -> dict:
+    async def submit_followup(self, run_id: str, content: str, attachments: list[dict[str, Any]] | None = None, request_id: str | None = None, *, requested_model: str | None = None, require_explicit_api: bool = False) -> dict:
         """Choose the acceptance path from authoritative state, not UI state.
 
         This is admission-time dispatch, not retrying a failed provider request.
@@ -1566,10 +1643,10 @@ class AppServerRunService:
         live = self.runs.get(run_id)
         if live is not None:
             async with live.steer_lock:
-                return await self._submit_followup_reserved(run_id, content, attachments, request_id)
-        return await self._submit_followup_reserved(run_id, content, attachments, request_id)
+                return await self._submit_followup_reserved(run_id, content, attachments, request_id, requested_model, require_explicit_api)
+        return await self._submit_followup_reserved(run_id, content, attachments, request_id, requested_model, require_explicit_api)
 
-    async def _submit_followup_reserved(self, run_id: str, content: str, attachments: list[dict[str, Any]] | None, request_id: str | None) -> dict:
+    async def _submit_followup_reserved(self, run_id: str, content: str, attachments: list[dict[str, Any]] | None, request_id: str | None, requested_model: str | None = None, require_explicit_api: bool = False) -> dict:
         previous = self.get_run(run_id)
         chat_id = str(previous["chatId"])
         chat = self.chats.get_chat_row_by_id(chat_id)
@@ -1579,9 +1656,12 @@ class AppServerRunService:
         if request_id is not None:
             receipt = self.chats.db.fetchone("SELECT * FROM submission_receipts WHERE request_id = ?", (request_id,))
             if receipt is not None:
+                send_payload = [project_id, chat_id, content, attachments or []]
+                if requested_model is not None:
+                    send_payload.append({"model": requested_model})
                 hashes = {
                     hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-                    for payload in (["steer", run_id, content, attachments or []], [project_id, chat_id, content, attachments or []])
+                    for payload in (["steer", run_id, content, attachments or []], send_payload)
                 }
                 if receipt["payload_hash"] not in hashes:
                     raise AppError("request_id_conflict", "Request ID was already used for different content.", 409)
@@ -1591,7 +1671,9 @@ class AppServerRunService:
             return result | {"runId": run_id}
         if previous["status"] not in {"succeeded", "failed", "cancelled"}:
             raise AppError("run_already_active_in_chat", "The previous run is still starting.", 409)
-        accepted = await self.submit_message(project_id, chat_id, content, attachments, request_id)
+        if require_explicit_api and requested_model is None and model_provider_for_model(self.threads.settings_for_chat(project_id, chat_id).model) == OPENAI_API_PROVIDER:
+            raise AppError("remote_api_model_required", "Webでプロバイダとモデルを確認してから送信してください。", 409)
+        accepted = await self.submit_message(project_id, chat_id, content, attachments, request_id, requested_model=requested_model)
         return self.get_run(accepted["runId"]) | accepted
 
     async def steer_run(self, run_id: str, content: str, attachments: list[dict[str, Any]] | None = None, request_id: str | None = None) -> dict:
@@ -1627,7 +1709,7 @@ class AppServerRunService:
         accepted_at = utc_now()
         app_server = _app_server_for_provider(self.app_server, run.provider)
         chat_row = self.chats.get_chat_row_by_id(run.chat_id)
-        run_settings = self.threads.settings_for_chat(str(chat_row["project_id"]), run.chat_id)
+        run_settings = run.settings or self.threads.settings_for_chat(str(chat_row["project_id"]), run.chat_id)
         self.chats.record_model_reasoning_choice(run_settings.model, run_settings.reasoning_effort)
         # Pause notification handling across the turn/steer completion race.
         # If the previous turn has just finished, steer falls back to a new
@@ -2226,7 +2308,7 @@ class AppServerRunService:
                         chat = self.chats.get_chat_row_by_id(run.chat_id)
                         project_id = str(chat["project_id"])
                         project = self.projects.get_project_row(project_id)
-                        settings = self.threads.settings_for_chat(project_id, run.chat_id)
+                        settings = run.settings or self.threads.settings_for_chat(project_id, run.chat_id)
                         async with self._provider_turn_start_locks.setdefault(run.provider, asyncio.Lock()):
                             app_server.bind_queue(notification_queue, run.thread_id)
                             await _apply_codex_lite_thread_settings(app_server, run.thread_id, settings)
@@ -2863,7 +2945,7 @@ async def _apply_codex_lite_thread_settings(app_server: AppServerClient, thread_
         "permissions": settings.permission_profile,
     }
     if settings.model:
-        params["model"] = settings.model
+        params["model"] = codex_model(settings.model)
     if settings.reasoning_effort:
         params["effort"] = settings.reasoning_effort
     await app_server.request("thread/settings/update", params)

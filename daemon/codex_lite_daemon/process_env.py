@@ -37,9 +37,10 @@ _SAFE_LOGIN_ENV_NAMES = {
 }
 
 
-def codex_process_env(config: Config, codex_home: Path | None = None, codex_sqlite_home: Path | None = None) -> dict[str, str]:
+def codex_process_env(config: Config, codex_home: Path | None = None, codex_sqlite_home: Path | None = None,
+                      *, include_deepseek: bool = True) -> dict[str, str]:
     env = _login_shell_env()
-    deepseek_api_key = read_deepseek_api_key()
+    deepseek_api_key = read_deepseek_api_key() if include_deepseek else None
     env.update(
         {
             "HOME": str(Path.home()),

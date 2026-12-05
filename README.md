@@ -27,7 +27,20 @@ Codex Desktop を WSL と組み合わせた際に、PC 全体が重くなるこ�
 - クラウド同期を使う場合は、WSL上で `node` を実行できること
 - ソースからビルドする場合は、Windows側の .NET SDKと、WSL側のNode.js・npm（対応バージョンは [Codex Lite Remote](remote/README.md#開発環境とテスト) を参照）
 
-Codex CLI はあらかじめユーザー自身で導入・認証してください。Codex Lite は認証情報を読み取ったり、ログインを代行したりしません。
+Codex CLI はあらかじめユーザー自身で導入してください。サブスク認証はユーザー自身で行い、Codex Liteはその認証情報を読み取ったり、ログインを代行したりしません。別途設定されたOpenAI APIキーのみ、専用app-serverの認証に使用します。
+
+## OpenAI APIキーの併用
+
+OpenAIサブスクを残したままAPIも使う場合は、WSLの `~/.config/codex-lite/openai.env` に `OPENAI_API_KEY=...` の1行を保存します。次の手順ではキーをシェルの履歴に書かず、エディターで入力します。
+
+```bash
+install -d -m 700 ~/.config/codex-lite
+(umask 077; touch ~/.config/codex-lite/openai.env)
+chmod 600 ~/.config/codex-lite/openai.env
+${EDITOR:-nano} ~/.config/codex-lite/openai.env
+```
+
+再起動後、送信欄で「プロバイダ → OpenAI API」を選び、使用するモデルを選択します。同じチャット内で「OpenAIサブスク」へ戻せます。API利用はOpenAI Platform側の利用となり、サブスク枠とは別です。`codex login --with-api-key` で通常のCodex認証を置き換える必要はありません。キーをチャット、クラウド同期設定、リポジトリには入れないでください。サブスク上限や認証失敗時に自動で切り替わることはありません。
 
 ## DeepSeek APIキーの設定
 

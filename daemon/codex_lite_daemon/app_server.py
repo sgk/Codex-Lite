@@ -10,6 +10,7 @@ from typing import Any
 from .config import Config
 from .deepseek import DEEPSEEK_PROVIDER, ensure_model_catalog
 from .errors import AppError
+from .openai_api import OPENAI_API_PROVIDER, api_home, read_openai_api_key
 from .process_env import codex_process_env
 from .runner.codex_runner import CodexRunner
 
@@ -51,6 +52,7 @@ class AppServerClient:
         self._requests_in_flight = 0
         self.lifecycle_error: str | None = None
         self._unsubscribed_threads: set[str] = set()
+        self._api_key: str | None = None
 
     @property
     def is_running(self) -> bool:
@@ -227,6 +229,10 @@ class AppServerClient:
             # Retire that half-alive transport before replacing it.
             if self._process is not None:
                 await self.close()
+            if self.provider == OPENAI_API_PROVIDER:
+                self._api_key = read_openai_api_key()
+                if not self._api_key:
+                    raise AppError("openai_api_key_missing", "WSLの ~/.config/codex-lite/openai.env にOpenAI APIキーを設定してください。", 409)
             codex = await self.codex_runner.resolve()
             self._prepare_codex_home()
             env = self._env()
@@ -260,8 +266,23 @@ class AppServerClient:
                 raise AppError("app_server_timeout", "Codex app-server initialize timed out.", 504) from exc
             if "userAgent" not in response:
                 raise AppError("app_server_initialize_failed", "Codex app-server did not initialize.", 503)
+            await self._write({"method": "initialized"})
+            if self.provider == OPENAI_API_PROVIDER:
+                try:
+                    login = await asyncio.wait_for(self._request_started("account/login/start", {
+                        "type": "apiKey", "apiKey": self._api_key,
+                    }), timeout=self.REQUEST_TIMEOUT_SECONDS)
+                    if login.get("type") != "apiKey":
+                        raise ValueError("unexpected login mode")
+                    account = await asyncio.wait_for(self._request_started("account/read", {"refreshToken": False}),
+                                                     timeout=self.REQUEST_TIMEOUT_SECONDS)
+                    identity = account.get("account")
+                    if not isinstance(identity, dict) or identity.get("type") != "apiKey":
+                        raise ValueError("unexpected account mode")
+                except (AppError, OSError, ValueError, TimeoutError):
+                    await self.close()
+                    raise AppError("openai_api_login_failed", "OpenAI APIキーで認証できませんでした。サブスクには切り替えません。", 503) from None
             self._active_model_provider = self._desired_model_provider
-            await self.notify("initialized")
 
     async def prepare(self) -> None:
         """Start and initialize app-server, then retain the normal idle lifecycle."""
@@ -281,9 +302,12 @@ class AppServerClient:
         """
         home = self.config.deepseek_codex_home if self.provider == DEEPSEEK_PROVIDER else self.config.codex_home
         sqlite_home = self.config.deepseek_codex_sqlite_home if self.provider == DEEPSEEK_PROVIDER else self.config.codex_sqlite_home
+        if self.provider == OPENAI_API_PROVIDER:
+            home = api_home(self.config.app_data_dir)
+            sqlite_home = home / "sqlite"
         if home is not None:
             home.mkdir(parents=True, exist_ok=True)
-            if self.provider == DEEPSEEK_PROVIDER:
+            if self.provider in {DEEPSEEK_PROVIDER, OPENAI_API_PROVIDER}:
                 _link_global_agents_files(self.config.codex_home, home)
         if sqlite_home is not None:
             sqlite_home.mkdir(parents=True, exist_ok=True)
@@ -338,6 +362,7 @@ class AppServerClient:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._reader_task = None
         self._stderr_task = None
+        self._api_key = None
 
     def _cancel_idle_shutdown(self) -> None:
         task = self._idle_shutdown_task
@@ -441,10 +466,14 @@ class AppServerClient:
             line = await process.stderr.readline()
             if not line:
                 break
-            self._stderr_tail.append(line.decode("utf-8", errors="replace").rstrip())
+            decoded = line.decode("utf-8", errors="replace").rstrip()
+            self._stderr_tail.append(decoded.replace(self._api_key, "<redacted>") if self._api_key else decoded)
             self._stderr_tail = self._stderr_tail[-80:]
 
     def _env(self) -> dict[str, str]:
+        if self.provider == OPENAI_API_PROVIDER:
+            home = api_home(self.config.app_data_dir)
+            return codex_process_env(self.config, home, home / "sqlite", include_deepseek=False)
         if self.provider == DEEPSEEK_PROVIDER:
             return codex_process_env(
                 self.config,
@@ -465,6 +494,9 @@ class AppServerClient:
                 ]
             )
         provider = model_provider or self.provider or self._desired_model_provider
+        if provider == OPENAI_API_PROVIDER:
+            args.extend(["-c", 'cli_auth_credentials_store="ephemeral"', "-c", 'forced_login_method="api"',
+                         "-c", 'model_provider="openai"', "-c", 'openai_base_url="https://api.openai.com/v1"'])
         if provider == DEEPSEEK_PROVIDER:
             catalog_path = ensure_model_catalog(self.config.app_data_dir)
             args.extend(
@@ -512,6 +544,7 @@ class AppServerClientPool:
     def __init__(self, config: Config, codex_runner: CodexRunner) -> None:
         self._clients = {
             "openai": AppServerClient(config, codex_runner, "openai"),
+            OPENAI_API_PROVIDER: AppServerClient(config, codex_runner, OPENAI_API_PROVIDER),
             DEEPSEEK_PROVIDER: AppServerClient(config, codex_runner, DEEPSEEK_PROVIDER),
         }
         # The OpenAI client is the default lifecycle target. DeepSeek joins
@@ -560,7 +593,11 @@ def _link_global_agents_files(primary_home: Path, provider_home: Path) -> None:
 
 
 def _normalize_provider(provider: str | None) -> str:
-    return provider if provider == DEEPSEEK_PROVIDER else "openai"
+    if provider is None:
+        return "openai"
+    if provider not in {"openai", DEEPSEEK_PROVIDER, OPENAI_API_PROVIDER}:
+        raise AppError("invalid_provider", "Unknown Codex provider.", 400)
+    return provider
 
 
 def _app_server_error(error: dict[str, Any]) -> AppError:

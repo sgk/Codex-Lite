@@ -132,6 +132,12 @@ public partial class MainWindow : Window
     private bool _remoteSyncFailed;
     private bool _remoteListenerFailed;
     private sealed record ModelChoice(string Model, string ReasoningEffort, bool IsRecent);
+    private const string OpenAiApiPrefix = "openai-api:";
+    private const string SelectOpenAiModel = "openai:select";
+    private const string SelectDeepSeekModel = "deepseek-";
+    private List<ModelChoice> _providerModelChoices = new();
+    private bool _openAiApiConfigured;
+    private bool _deepSeekConfigured;
     private sealed class ChatHistoryCacheEntry
     {
         public required string ProjectId { get; init; }
@@ -1139,7 +1145,7 @@ public partial class MainWindow : Window
 
     private bool HasSendPreparationContext()
     {
-        if (_selectedProject is null || _isPreparingSend)
+        if (_selectedProject is null || _isPreparingSend || _isApplyingRuntimeSetting || !CanUseProviderModel(SelectedComposerModel()))
         {
             return false;
         }
@@ -3347,8 +3353,8 @@ public partial class MainWindow : Window
         _fiveHourUsageWindow = null;
         _weeklyUsageWindow = null;
         SetUsageCapacityText(
-            provider == "openai" ? "取得中..." : "DeepSeekでは対象外",
-            provider == "openai" ? "取得中..." : "DeepSeekでは対象外");
+            provider == "openai" ? "取得中..." : "サブスク選択時に表示",
+            provider == "openai" ? "取得中..." : "サブスク選択時に表示");
         SetUsageBalanceText(
             provider == "openai" ? "取得中..." : "OpenAI選択時に表示",
             provider == "deepseek" ? "取得中..." : "DeepSeek選択時に表示",
@@ -3374,7 +3380,7 @@ public partial class MainWindow : Window
                 SetUsageCapacityText(FormatUsageWindow(_fiveHourUsageWindow), FormatUsageWindow(_weeklyUsageWindow));
                 SetUsageBalanceText(FormatCodexCredits(_codexCredits), "DeepSeek選択時に表示", "");
             }
-            else
+            else if (provider == "deepseek")
             {
                 SetUsageCapacityText("DeepSeekでは対象外", "DeepSeekでは対象外");
                 SetUsageBalanceText("OpenAI選択時に表示", FormatDeepSeekBalance(_deepSeekBalance), FormatDeepSeekBalanceDetail(_deepSeekBalance));
@@ -3576,13 +3582,13 @@ public partial class MainWindow : Window
     private void SetUsageProviderText(string provider)
     {
         var isDeepSeek = string.Equals(provider, "deepseek", StringComparison.OrdinalIgnoreCase);
-        UsageProviderText.Text = isDeepSeek ? "提供元: DeepSeek" : "提供元: OpenAI / Codex";
-        UsageBalanceBorder.Visibility = Visibility.Visible;
-        CodexCreditsPanel.Visibility = isDeepSeek ? Visibility.Collapsed : Visibility.Visible;
+        UsageProviderText.Text = isDeepSeek ? "提供元: DeepSeek" : provider == "openai-api" ? "提供元: OpenAI API" : "提供元: OpenAI / Codex";
+        UsageBalanceBorder.Visibility = provider == "openai-api" ? Visibility.Collapsed : Visibility.Visible;
+        CodexCreditsPanel.Visibility = provider == "openai" ? Visibility.Visible : Visibility.Collapsed;
         DeepSeekBalancePanel.Visibility = isDeepSeek ? Visibility.Visible : Visibility.Collapsed;
         Grid.SetColumn(isDeepSeek ? DeepSeekBalancePanel : CodexCreditsPanel, 0);
         Grid.SetColumnSpan(isDeepSeek ? DeepSeekBalancePanel : CodexCreditsPanel, 2);
-        OpenAiUsagePanel.Visibility = isDeepSeek ? Visibility.Collapsed : Visibility.Visible;
+        OpenAiUsagePanel.Visibility = provider == "openai" ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void SetUsageBalanceText(string codex, string deepSeek, string detail)
@@ -3594,9 +3600,7 @@ public partial class MainWindow : Window
 
     private string CurrentUsageProvider()
     {
-        return _runtimeSettings?.Model.StartsWith("deepseek-", StringComparison.OrdinalIgnoreCase) == true
-            ? "deepseek"
-            : "openai";
+        return ProviderForModel(_runtimeSettings?.Model ?? "");
     }
 
     private static string FormatCodexCredits(CodexCreditsDto? credits)
@@ -3857,9 +3861,10 @@ public partial class MainWindow : Window
         var canSendOrSteer = canContinueChat
             && hasChatComposerContent
             && !isCancellingSelectedRun
-            && !externalProcessing;
+            && !externalProcessing
+            && (isViewingActiveRunChat || (!_isApplyingRuntimeSetting && CanUseProviderModel(SelectedModel(ChatModelBox))));
         var canCreateAndSend = canStartNewChat
-            && hasNewChatComposerContent;
+            && hasNewChatComposerContent && !_isApplyingRuntimeSetting && CanUseProviderModel(SelectedModel(NewChatModelBox));
         OpenProjectExplorerButton.IsEnabled = hasProjectContext;
         OpenProjectCodeButton.IsEnabled = hasProjectContext;
         OpenFileInCodeButton.IsEnabled = hasProjectContext && _currentFilePath.Length > 0;
@@ -3873,6 +3878,8 @@ public partial class MainWindow : Window
         SendButton.IsEnabled = canSendOrSteer;
         SendButton.ToolTip = !canContinueChat
             ? "このチャットはCodex Liteから継続できません。"
+            : !isViewingActiveRunChat && !CanUseProviderModel(SelectedModel(ChatModelBox))
+            ? "利用できるプロバイダとモデルを選択してください。"
             : !_isDaemonHttpReady
             ? "送信キューへ追加し、デーモン起動後に送信します。"
             : !_isSendTransportReady && hasChatComposerContent
@@ -3890,6 +3897,8 @@ public partial class MainWindow : Window
         NewChatSendButton.IsEnabled = canCreateAndSend;
         NewChatSendButton.ToolTip = !canStartNewChat
             ? "プロジェクトを選択してください。"
+            : !CanUseProviderModel(SelectedModel(NewChatModelBox))
+            ? "利用できるプロバイダとモデルを選択してください。"
             : !_isDaemonHttpReady
             ? "送信キューへ追加し、デーモン起動後に送信します。"
             : !_isSendTransportReady && hasNewChatComposerContent
@@ -6244,6 +6253,7 @@ public partial class MainWindow : Window
     private void ApplyRuntimeSettingsSelection(AppSettingsDto settings)
     {
         _runtimeSettings = settings;
+        SetProviderAvailability(settings.OpenAiApiConfigured, settings.DeepSeekConfigured);
         UpdateModelChoices(settings.AvailableModels, settings.RecentModelReasoningChoices);
         ApplyRuntimeSettingsToControls(settings, NewChatPermissionModeBox, NewChatModelBox, NewChatReasoningEffortBox);
         SetNewChatRuntimeSettingsControlsEnabled(true);
@@ -6256,6 +6266,7 @@ public partial class MainWindow : Window
 
     private void ApplyChatRuntimeSettingsSelection(AppSettingsDto settings)
     {
+        SetProviderAvailability(settings.OpenAiApiConfigured, settings.DeepSeekConfigured);
         UpdateModelChoices(settings.AvailableModels, settings.RecentModelReasoningChoices);
         ApplyRuntimeSettingsToControls(settings, ChatPermissionModeBox, ChatModelBox, ChatReasoningEffortBox);
         RefreshSendTransportReadiness();
@@ -6267,7 +6278,9 @@ public partial class MainWindow : Window
         try
         {
             SelectPermissionMode(permissionModeBox, PermissionModeForSettings(settings));
-            SelectModel(modelBox, settings.Model);
+            var providerBox = ReferenceEquals(modelBox, NewChatModelBox) ? NewChatProviderBox : ChatProviderBox;
+            providerBox.SelectedValue = ProviderForModel(settings.Model);
+            ApplyProviderModels(providerBox, modelBox, settings.Model);
             UpdateReasoningEffortChoices(reasoningBox, settings.Model);
             SelectReasoningEffort(reasoningBox, settings.ReasoningEffort);
         }
@@ -6279,6 +6292,7 @@ public partial class MainWindow : Window
 
     private void InitializeChatRuntimeSettings()
     {
+        SetProviderAvailability(false, false);
         PopulatePermissionModeChoices(NewChatPermissionModeBox);
         PopulatePermissionModeChoices(ChatPermissionModeBox);
         UpdateModelChoices(Array.Empty<string>());
@@ -6292,6 +6306,7 @@ public partial class MainWindow : Window
     {
         NewChatPermissionModeBox.IsEnabled = enabled;
         NewChatModelBox.IsEnabled = enabled;
+        NewChatProviderBox.IsEnabled = enabled;
         NewChatReasoningEffortBox.IsEnabled = enabled;
     }
 
@@ -6299,6 +6314,7 @@ public partial class MainWindow : Window
     {
         ChatPermissionModeBox.IsEnabled = enabled;
         ChatModelBox.IsEnabled = enabled;
+        ChatProviderBox.IsEnabled = enabled;
         ChatReasoningEffortBox.IsEnabled = enabled;
     }
 
@@ -6389,15 +6405,14 @@ public partial class MainWindow : Window
             }
         }
 
+        _providerModelChoices = choices;
         _isLoadingRuntimeSettings = true;
         try
         {
             var newChatModel = SelectedModel(NewChatModelBox);
             var chatModel = SelectedModel(ChatModelBox);
-            PopulateModelChoices(NewChatModelBox, choices);
-            PopulateModelChoices(ChatModelBox, choices);
-            SelectModel(NewChatModelBox, newChatModel);
-            SelectModel(ChatModelBox, chatModel);
+            ApplyProviderModels(NewChatProviderBox, NewChatModelBox, newChatModel);
+            ApplyProviderModels(ChatProviderBox, ChatModelBox, chatModel);
             UpdateReasoningEffortChoices(NewChatReasoningEffortBox, SelectedModel(NewChatModelBox));
             UpdateReasoningEffortChoices(ChatReasoningEffortBox, SelectedModel(ChatModelBox));
         }
@@ -6405,6 +6420,67 @@ public partial class MainWindow : Window
         {
             _isLoadingRuntimeSettings = false;
         }
+    }
+
+    private static string ProviderForModel(string model) => model.StartsWith(OpenAiApiPrefix, StringComparison.Ordinal)
+        ? "openai-api" : model.StartsWith("deepseek-", StringComparison.OrdinalIgnoreCase) ? "deepseek" : "openai";
+
+    private static string ModelName(string model) => model.StartsWith(OpenAiApiPrefix, StringComparison.Ordinal)
+        ? model[OpenAiApiPrefix.Length..] : model;
+
+    private static string UnselectedModel(string provider) => provider switch
+    {
+        "openai-api" => OpenAiApiPrefix,
+        "deepseek" => SelectDeepSeekModel,
+        _ => SelectOpenAiModel,
+    };
+
+    private static bool IsUnselectedModel(string model) => model is OpenAiApiPrefix or SelectDeepSeekModel or SelectOpenAiModel;
+
+    private bool CanUseProviderModel(string model) => !IsUnselectedModel(model) && (ProviderForModel(model) switch
+    {
+        "openai-api" => _openAiApiConfigured,
+        "deepseek" => _deepSeekConfigured,
+        _ => true,
+    });
+
+    private void SetProviderAvailability(bool openAi, bool deepSeek)
+    {
+        _openAiApiConfigured = openAi;
+        _deepSeekConfigured = deepSeek;
+        var loading = _isLoadingRuntimeSettings;
+        _isLoadingRuntimeSettings = true;
+        try
+        {
+            foreach (var box in new[] { NewChatProviderBox, ChatProviderBox })
+            {
+                var selected = box.SelectedValue as string ?? "openai";
+                box.SelectedValuePath = nameof(ComboBoxItem.Tag);
+                box.Items.Clear();
+                box.Items.Add(new ComboBoxItem { Tag = "openai", Content = "OpenAIサブスク" });
+                box.Items.Add(new ComboBoxItem { Tag = "openai-api", Content = openAi ? "OpenAI API" : "OpenAI API（未設定）", IsEnabled = openAi });
+                box.Items.Add(new ComboBoxItem { Tag = "deepseek", Content = deepSeek ? "DeepSeek API" : "DeepSeek API（未設定）", IsEnabled = deepSeek });
+                box.SelectedValue = selected;
+            }
+        }
+        finally { _isLoadingRuntimeSettings = loading; }
+    }
+
+    private void ApplyProviderModels(ComboBox providerBox, ComboBox modelBox, string selected)
+    {
+        var provider = providerBox.SelectedValue as string ?? "openai";
+        var choices = _providerModelChoices.Where(choice => ProviderForModel(choice.Model) == provider && !IsUnselectedModel(choice.Model)).ToList();
+        var placeholder = UnselectedModel(provider);
+        choices.Insert(choices.Count(choice => choice.IsRecent), new ModelChoice(placeholder, "", false));
+        if (ProviderForModel(selected) != provider)
+        {
+            var name = ModelName(selected);
+            selected = choices.FirstOrDefault(choice => !choice.IsRecent && name.Length > 0 && ModelName(choice.Model) == name)?.Model ?? placeholder;
+        }
+        if (!choices.Any(choice => choice.Model == selected))
+            choices.Add(new ModelChoice(selected, "", false));
+        PopulateModelChoices(modelBox, choices);
+        SelectModel(modelBox, selected);
     }
 
     private static void PopulateModelChoices(ComboBox comboBox, IEnumerable<ModelChoice> choices)
@@ -6415,9 +6491,9 @@ public partial class MainWindow : Window
         for (var index = 0; index < choiceList.Count; index++)
         {
             var choice = choiceList[index];
-            var content = choice.IsRecent
-                ? $"{choice.Model} / {ReasoningEffortLabel(choice.ReasoningEffort)}"
-                : choice.Model.Length == 0 ? "既定" : choice.Model;
+            var content = IsUnselectedModel(choice.Model) ? "モデルを選択" : choice.IsRecent
+                ? $"{ModelName(choice.Model)} / {ReasoningEffortLabel(choice.ReasoningEffort)}"
+                : choice.Model.Length == 0 ? "既定" : ModelName(choice.Model);
             comboBox.Items.Add(new ComboBoxItem { Content = content, Tag = choice });
             if (recentCount > 0 && index == recentCount - 1)
             {
@@ -6432,6 +6508,7 @@ public partial class MainWindow : Window
 
     private void ApplyModelList(ModelListDto modelList)
     {
+        SetProviderAvailability(modelList.OpenAiApiConfigured, modelList.DeepSeekConfigured);
         if (modelList.Dynamic || _discoveredModels.Count == 0)
         {
             _discoveredModels.Clear();
@@ -6453,6 +6530,7 @@ public partial class MainWindow : Window
             }
         }
         UpdateModelChoices(modelList.AvailableModels);
+        UpdateCommandButtonState();
     }
 
     private async void ModelBox_DropDownOpened(object sender, EventArgs e)
@@ -6563,12 +6641,20 @@ public partial class MainWindow : Window
         }
 
         var isNewChat = ReferenceEquals(source, NewChatModelBox)
+            || ReferenceEquals(source, NewChatProviderBox)
             || ReferenceEquals(source, NewChatPermissionModeBox)
             || ReferenceEquals(source, NewChatReasoningEffortBox);
         var modelBox = isNewChat ? NewChatModelBox : ChatModelBox;
         var modeBox = isNewChat ? NewChatPermissionModeBox : ChatPermissionModeBox;
         var reasoningBox = isNewChat ? NewChatReasoningEffortBox : ChatReasoningEffortBox;
-        if (ReferenceEquals(source, modelBox))
+        var providerBox = isNewChat ? NewChatProviderBox : ChatProviderBox;
+        if (ReferenceEquals(source, providerBox))
+        {
+            _isLoadingRuntimeSettings = true;
+            try { ApplyProviderModels(providerBox, modelBox, SelectedModel(modelBox)); }
+            finally { _isLoadingRuntimeSettings = false; }
+        }
+        if (ReferenceEquals(source, modelBox) || ReferenceEquals(source, providerBox))
         {
             _isLoadingRuntimeSettings = true;
             try
@@ -6597,6 +6683,7 @@ public partial class MainWindow : Window
         var selectedChat = _selectedChat;
         ProjectTreeItem? projectToRefresh = null;
         _isApplyingRuntimeSetting = true;
+        UpdateCommandButtonState();
         try
         {
             var settings = isNewChat
@@ -6642,6 +6729,7 @@ public partial class MainWindow : Window
         finally
         {
             _isApplyingRuntimeSetting = false;
+            RefreshSendTransportReadiness();
         }
         if (projectToRefresh is not null)
         {
@@ -8384,7 +8472,7 @@ public partial class MainWindow : Window
         ChatDto? chat;
         using (EnterUiPhase("SendCurrentMessage/EnsureChat"))
         {
-            chat = await EnsureChatForSendAsync(project, content);
+            chat = await EnsureChatForSendAsync(project, content, submission.Model);
         }
         if (chat is null)
         {
@@ -8433,7 +8521,7 @@ public partial class MainWindow : Window
             {
                 if (submission.NeedsReceiptConfirmation) submission.SetState("confirming");
                 result = await submission.Receipt.ResolveAsync(
-                    () => _client.SendMessageAsync(project.Id, chat.Id, content, attachments, runToken, submission.RequestId, ActiveRunForChat(chat.Id)?.RunId),
+                    () => _client.SendMessageAsync(project.Id, chat.Id, content, attachments, runToken, submission.RequestId, ActiveRunForChat(chat.Id)?.RunId, submission.Model),
                     () => _client.GetSubmissionReceiptAsync(project.Id, chat.Id, submission.RequestId, runToken),
                     ex =>
                     {
@@ -8568,7 +8656,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private async Task<ChatDto?> EnsureChatForSendAsync(ProjectDto project, string firstMessage)
+    private async Task<ChatDto?> EnsureChatForSendAsync(ProjectDto project, string firstMessage, string model)
     {
         if (_selectedChat is ChatDto selectedChat)
         {
@@ -8586,7 +8674,7 @@ public partial class MainWindow : Window
                     title,
                     modeSettings.PermissionProfile,
                     modeSettings.ApprovalPolicy,
-                    SelectedModel(NewChatModelBox),
+                    model,
                     SelectedReasoningEffort(NewChatReasoningEffortBox),
                     modeSettings.ApprovalsReviewer));
             if (created is null)

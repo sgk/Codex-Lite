@@ -14,6 +14,7 @@ from urllib.parse import quote
 from .codex_state import CodexStateService, CodexThreadMetadata
 from .config import Config
 from .deepseek import DEEPSEEK_PROVIDER
+from .openai_api import OPENAI_API_PROVIDER, api_home
 from .errors import AppError
 from .provider_context import visible_user_request
 from .services import ChatService, ProjectService
@@ -177,7 +178,7 @@ class TranscriptImportService:
         # The Codex state DB is intentionally primary-home-only.  Internal
         # provider histories are looked up by JSONL path and never indexed as
         # separate user-visible chats.
-        if include_internal and self.config.deepseek_codex_home is not None:
+        if include_internal:
             sessions_by_id: dict[str, TranscriptSession] = {}
             for transcript in self._transcript_files(include_internal=True):
                 session = self._read_transcript_session(transcript)
@@ -238,12 +239,13 @@ class TranscriptImportService:
 
     def _all_codex_homes(self) -> list[Path]:
         homes = self._codex_homes()
-        deepseek_home = self.config.deepseek_codex_home
-        if deepseek_home is not None:
+        for provider_home in (self.config.deepseek_codex_home, api_home(self.config.app_data_dir)):
+            if provider_home is None:
+                continue
             try:
-                resolved = deepseek_home.resolve()
+                resolved = provider_home.resolve()
             except OSError:
-                resolved = deepseek_home
+                resolved = provider_home
             if resolved not in homes:
                 homes.append(resolved)
         return homes
@@ -411,8 +413,15 @@ class TranscriptImportService:
             if session.path == project and session.archived_state_known and session.archived and not session.hidden
         ]
 
+    def _provider_home(self, provider: str) -> Path | None:
+        if provider == OPENAI_API_PROVIDER:
+            return api_home(self.config.app_data_dir)
+        if provider == DEEPSEEK_PROVIDER:
+            return self.config.deepseek_codex_home
+        return self.config.codex_home
+
     def missing_active_transcripts(self, provider: str, sources: dict[str, tuple[str, str | None]]) -> set[str]:
-        home = self.config.deepseek_codex_home if provider == DEEPSEEK_PROVIDER else self.config.codex_home
+        home = self._provider_home(provider)
         if home is None:
             return set()
         pending: dict[str, str] = {}
@@ -452,8 +461,8 @@ class TranscriptImportService:
             return set()
 
     def locate_restorable_history(self, project_path: str, provider: str, thread_id: str, saved_path: str | None) -> tuple[Path, Path]:
-        internal = provider == DEEPSEEK_PROVIDER
-        home = self.config.deepseek_codex_home if internal else self.config.codex_home
+        internal = provider != "openai"
+        home = self._provider_home(provider)
         if home is not None:
             scope = home.resolve()
             active_root = scope / "sessions"
@@ -463,6 +472,8 @@ class TranscriptImportService:
         raise AppError("archive_restore_missing", "戻せる履歴ファイルが見つかりません。", 409)
 
     def confirms_history_deleted(self, provider: str, thread_id: str, saved_paths: tuple[str | None, ...]) -> bool:
+        if provider == OPENAI_API_PROVIDER:
+            return False  # Do not read the separate profile's private DB to infer deletion.
         home = self.config.codex_home
         state = self.codex_state
         if provider == DEEPSEEK_PROVIDER:
@@ -661,12 +672,21 @@ def _transcript_message(chat_id: str, item: dict[str, Any], index: int | str, pe
     created_at = timestamp if isinstance(timestamp, str) else ""
     item_type = item.get("type")
     payload = item.get("payload")
-    if item_type == "event_msg" and isinstance(payload, dict) and payload.get("type") == "user_message":
-        content = payload.get("message")
+    if item_type == "event_msg" and isinstance(payload, dict):
+        user_item = payload.get("item") if payload.get("type") == "item_completed" else None
+        if isinstance(user_item, dict) and user_item.get("type") == "UserMessage":
+            content = _content_text(user_item.get("content"))
+            message_id = user_item.get("id")
+        elif payload.get("type") == "user_message":
+            content = payload.get("message")
+            message_id = payload.get("client_id")
+        else:
+            content = None
+            message_id = None
         if isinstance(content, str) and content.strip():
             clean_content, attachments = _extract_user_message_attachments(visible_user_request(content))
             return {
-                "id": str(payload.get("client_id") or f"{chat_id}-user-{index}"),
+                "id": str(message_id or f"{chat_id}-user-{index}"),
                 "chatId": chat_id,
                 "role": "user",
                 "content": clean_content,

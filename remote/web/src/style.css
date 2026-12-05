@@ -91,7 +91,7 @@ input:focus, textarea:focus { border-color: #84adff; box-shadow: 0 0 0 3px #dbea
 .usage-panel { width: min(560px, 100%); margin: 42px auto 18px; }
 .runtime-loading { display: flex; width: max-content; margin: 0 auto 14px; align-items: center; gap: 7px; color: #667085; font-size: 12px; }
 .runtime-loading .spinner { margin-right: 0; }
-.usage-panel.deepseek .usage-capacity { display: none; }
+.usage-panel.deepseek .usage-capacity, .usage-panel.openai-api .usage-capacity { display: none; }
 .usage-heading { position: relative; display: flex; align-items: center; justify-content: center; margin-bottom: 16px; text-align: center; }
 .usage-heading h3 { color: #333; font-size: 18px; font-weight: 600; }
 .usage-heading p { margin-top: 3px; font-size: 11px; }
@@ -202,13 +202,13 @@ input:focus, textarea:focus { border-color: #84adff; box-shadow: 0 0 0 3px #dbea
   .usage-panel { margin-top: 20px; }
   .composer { display: flex; max-height: min(55%, 330px); min-height: calc(128px + env(safe-area-inset-bottom)); flex: 0 0 auto; flex-direction: column; overflow-y: auto; padding-top: 10px; padding-bottom: calc(10px + env(safe-area-inset-bottom)); }
   .composer-fields { flex: 0 0 auto; min-height: 0; }
-  .composer-actions { position: sticky; bottom: 0; flex: 0 0 auto; gap: 6px; padding-top: 7px; background: #fcfcfd; }
-  .runtime-controls { flex: 1 1 auto; gap: 4px; overflow: hidden; }
+  .composer-actions { position: sticky; bottom: 0; flex: 0 0 auto; flex-wrap: wrap; gap: 6px; padding-top: 7px; background: #fcfcfd; }
+  .runtime-controls { flex: 1 1 100%; gap: 4px; overflow: hidden; }
   .runtime-controls label { min-width: 0; flex: 1 1 0; }
   .runtime-controls label > span { display: none; }
   .runtime-controls select { width: 100%; min-width: 0; max-width: none; padding: 6px 4px; font-size: 11px; }
-  .runtime-controls label:nth-child(2) { flex-grow: 1.45; }
-  .send-actions { gap: 4px; }
+  .runtime-controls label:nth-child(3) { flex-grow: 1.45; }
+  .send-actions { gap: 4px; margin-left: auto; }
   .send-actions button { padding: 8px 10px; }
   .composer textarea { min-height: 64px; resize: none; }
 }

@@ -643,8 +643,8 @@ public sealed class DaemonClient
         return _http.GetFromJsonAsync<MessagePageDto>(path, JsonOptions, cancellationToken);
     }
 
-    public Task<MessagePostResult?> SendMessageAsync(string projectId, string chatId, string content, IReadOnlyList<MessageAttachmentDto>? attachments = null, CancellationToken cancellationToken = default, string? requestId = null, string? followupRunId = null) =>
-        PostAsync<MessagePostResult>($"/projects/{projectId}/chats/{chatId}/messages", new { content, requestId, followupRunId, attachments = NormalizeAttachmentPaths(attachments) }, cancellationToken);
+    public Task<MessagePostResult?> SendMessageAsync(string projectId, string chatId, string content, IReadOnlyList<MessageAttachmentDto>? attachments = null, CancellationToken cancellationToken = default, string? requestId = null, string? followupRunId = null, string? model = null) =>
+        PostAsync<MessagePostResult>($"/projects/{projectId}/chats/{chatId}/messages", new { content, requestId, followupRunId, model, attachments = NormalizeAttachmentPaths(attachments) }, cancellationToken);
 
     public Task<MessagePostResult?> GetSubmissionReceiptAsync(string projectId, string chatId, string requestId, CancellationToken cancellationToken = default) =>
         _http.GetFromJsonAsync<MessagePostResult>($"/projects/{projectId}/chats/{chatId}/submissions/{Uri.EscapeDataString(requestId)}", JsonOptions, cancellationToken);

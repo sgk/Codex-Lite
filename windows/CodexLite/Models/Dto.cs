@@ -368,11 +368,15 @@ public sealed record AppSettingsDto(
     IReadOnlyList<string> AvailableApprovalPolicies,
     IReadOnlyList<string> AvailableModels,
     IReadOnlyList<string> AvailableReasoningEfforts,
-    IReadOnlyList<RecentModelReasoningChoiceDto> RecentModelReasoningChoices);
+    IReadOnlyList<RecentModelReasoningChoiceDto> RecentModelReasoningChoices,
+    bool OpenAiApiConfigured = false,
+    bool DeepSeekConfigured = false);
 
 public sealed record RecentModelReasoningChoiceDto(string Model, string ReasoningEffort);
 
 public sealed record ModelListDto(
     IReadOnlyList<string> AvailableModels,
     IReadOnlyDictionary<string, IReadOnlyList<string>> ReasoningEffortsByModel,
-    bool Dynamic);
+    bool Dynamic,
+    bool OpenAiApiConfigured = false,
+    bool DeepSeekConfigured = false);

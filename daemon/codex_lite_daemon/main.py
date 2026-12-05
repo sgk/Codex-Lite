@@ -26,7 +26,8 @@ from .config import Config, load_config
 from .daemon_instance import DaemonInstance
 from .daemon_log import RedirectedDaemonLog, daemon_logging_config
 from .codex_state import CodexStateService
-from .deepseek import deepseek_model_ids, deepseek_reasoning_efforts, model_provider_for_model
+from .deepseek import DEEPSEEK_PROVIDER, deepseek_model_ids, deepseek_reasoning_efforts, model_provider_for_model
+from .openai_api import OPENAI_API_MODEL_PREFIX, OPENAI_API_PROVIDER, read_openai_api_key
 from .db import Database
 from .dynamic_tools import CodexLiteDynamicTools
 from .errors import AppError
@@ -211,20 +212,29 @@ def create_app(config: Config | None = None) -> Starlette:
     async def list_models() -> dict:
         if not use_app_server:
             return _model_list_out(_static_model_options(app_settings.model), {}, app_settings.model, dynamic=False)
-        try:
-            provider = model_provider_for_model(app_settings.model)
-            response = await app_servers.client_for_provider(provider).request("model/list", {})
-            models, efforts_by_model = _model_catalog_from_response(response)
-            if models:
-                return _model_list_out(models, efforts_by_model, app_settings.model, dynamic=True)
-        except AppError:
-            pass
-        return _model_list_out(_static_model_options(app_settings.model), {}, app_settings.model, dynamic=False)
+        async def catalog(provider: str) -> tuple[list[str], dict[str, list[str]]]:
+            try:
+                response = await app_servers.client_for_provider(provider).request("model/list", {})
+                return _model_catalog_from_response(response)
+            except AppError:
+                return [], {}
+
+        provider = model_provider_for_model(app_settings.model)
+        primary = DEEPSEEK_PROVIDER if provider == DEEPSEEK_PROVIDER else "openai"
+        models, efforts_by_model = await catalog(primary)
+        if read_openai_api_key():
+            api_models, api_efforts = await catalog(OPENAI_API_PROVIDER)
+            models.extend(OPENAI_API_MODEL_PREFIX + model for model in api_models if not model.startswith("deepseek-"))
+            efforts_by_model.update({OPENAI_API_MODEL_PREFIX + model: efforts for model, efforts in api_efforts.items()})
+        return _model_list_out(models, efforts_by_model, app_settings.model, dynamic=bool(models))
 
     @post("/send/prepare")
     async def prepare_send(body: dict | None = None) -> dict:
         model = _optional_str(body, "model") if body else None
-        provider = model_provider_for_model(model or app_settings.model)
+        selected = (model or "") if body and "model" in body else app_settings.model
+        provider = model_provider_for_model(selected)
+        if selected in {"openai:select", "openai-api:", "deepseek-"}:
+            raise AppError("provider_model_required", "選択したプロバイダのモデルを選んでください。", 422)
         if use_app_server:
             await app_servers.client_for_provider(provider).prepare()
         return {"ready": True, "provider": provider}
@@ -485,15 +495,16 @@ def create_app(config: Config | None = None) -> Starlette:
     async def create_message(project_id: str, chat_id: str, body: dict) -> dict:
         content = _required_str(body, "content", min_length=1)
         if use_app_server:
+            requested_model = _normalized_model(_optional_str(body, "model") or "") if body.get("model") is not None else None
             followup_run_id = _optional_str(body, "followupRunId")
             if followup_run_id:
                 previous = app_runs.get_run(followup_run_id)
                 chats.get_chat_row(project_id, chat_id)
                 if previous["chatId"] != chat_id:
                     raise AppError("run_chat_mismatch", "Run does not belong to this chat.", 409)
-                result = await app_runs.submit_followup(followup_run_id, content, _attachments(body), _optional_str(body, "requestId"))
+                result = await app_runs.submit_followup(followup_run_id, content, _attachments(body), _optional_str(body, "requestId"), requested_model=requested_model)
             else:
-                result = await app_runs.submit_message(project_id, chat_id, content, _attachments(body), _optional_str(body, "requestId"))
+                result = await app_runs.submit_message(project_id, chat_id, content, _attachments(body), _optional_str(body, "requestId"), requested_model=requested_model)
         else:
             result = runs.start_message_run(project_id, chat_id, content)
         return result
@@ -589,8 +600,17 @@ def create_app(config: Config | None = None) -> Starlette:
                 # startup/completion, so a failed queued start remains resumable.
                 continue
             try:
+                accepted_model = None
+                if use_app_server:
+                    source = db.fetchone("SELECT provider, accepted_model FROM runs WHERE id = ?", (source_run_id,)) or {}
+                    accepted_model = source.get("accepted_model")
+                    if accepted_model is None:
+                        current_provider = model_provider_for_model(app_threads.settings_for_chat(project_id, chat_id).model)
+                        original_provider = source.get("provider")
+                        if current_provider != (original_provider or "openai"):
+                            raise AppError("resume_provider_unknown", "元の実行設定を確認できないため自動再開しません。", 409)
                 result = (
-                    await app_runs.submit_message(project_id, chat_id, "つづけて")
+                    await app_runs.submit_message(project_id, chat_id, "つづけて", requested_model=accepted_model)
                     if use_app_server
                     else runs.start_message_run(project_id, chat_id, "つづけて")
                 )
@@ -996,6 +1016,8 @@ def _model_list_out(models: list[str], efforts_by_model: dict[str, list[str]], s
         "availableModels": _with_selected_model(merged_models, selected),
         "reasoningEffortsByModel": merged_efforts,
         "dynamic": dynamic,
+        "openAiApiConfigured": bool(read_openai_api_key()),
+        "deepSeekConfigured": bool(configured_deepseek_models),
     }
 
 
@@ -1010,6 +1032,8 @@ def _settings_out(settings: AppServerRuntimeSettings, models: list[str], recent_
         "availableApprovalPolicies": ["on-failure", "on-request", "never"],
         "availableApprovalReviewers": ["user", "auto_review"],
         "availableModels": models,
+        "openAiApiConfigured": bool(read_openai_api_key()),
+        "deepSeekConfigured": bool(deepseek_model_ids()),
         "availableReasoningEfforts": _static_reasoning_efforts(settings.model),
         "recentModelReasoningChoices": [
             {
@@ -1039,7 +1063,7 @@ def _runtime_settings_for_chat(defaults: AppServerRuntimeSettings, row: dict) ->
     return AppServerRuntimeSettings(
         permission_profile=_normalized_permission_profile(stored("permission_profile", defaults.permission_profile)),
         approval_policy=_normalized_approval_policy(stored("approval_policy", defaults.approval_policy)),
-        model=_normalized_model(stored("model", defaults.model)),
+        model=_normalized_model(row["model"] if isinstance(row.get("model"), str) else defaults.model),
         reasoning_effort=_normalized_reasoning_effort(stored("reasoning_effort", defaults.reasoning_effort)),
         approvals_reviewer=_normalized_approvals_reviewer(stored("approvals_reviewer", defaults.approvals_reviewer)),
     )

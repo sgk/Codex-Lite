@@ -9,6 +9,8 @@ from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from .openai_api import OPENAI_API_MODEL_PREFIX, OPENAI_API_PROVIDER
+
 
 DEEPSEEK_PROVIDER = "deepseek"
 DEEPSEEK_MODEL = "deepseek-v4-flash"
@@ -96,7 +98,10 @@ _MODEL_CATALOG["models"].append(
 
 
 def model_provider_for_model(model: str) -> str:
-    return DEEPSEEK_PROVIDER if model.strip().lower().startswith("deepseek-") else "openai"
+    value = model.strip()
+    if value.startswith(OPENAI_API_MODEL_PREFIX):
+        return OPENAI_API_PROVIDER
+    return DEEPSEEK_PROVIDER if value.lower().startswith("deepseek-") else "openai"
 
 
 def deepseek_model_ids() -> list[str]:
