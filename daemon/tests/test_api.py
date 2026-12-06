@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import shutil
 import sqlite3
 import tempfile
@@ -1450,7 +1451,7 @@ async def test_remote_gateway_exposes_sanitized_catalog_and_idempotent_send(linu
                                 "title": "Outside",
                                 "status": "idle",
                                 "updatedAt": chat["updatedAt"],
-                                "historyRevision": f"{chat['updatedAt']}|0||0||0",
+                                "historyRevision": f"artifact-links-v1|{chat['updatedAt']}|0||0||0",
                                 "history": [],
                                 "hasAutomation": False,
                                 "hasEnabledAutomation": False,
@@ -1673,6 +1674,45 @@ async def test_remote_catalog_resolves_subagent_to_same_project_chat(linux_tmp_p
         assert "parentChatId" not in chats[parent]
         assert "parentChatId" not in chats[external]
         assert "parentThreadId" not in chats[child]
+
+
+async def test_remote_artifact_requires_a_link_in_the_chat_and_does_not_follow_symlinks(linux_tmp_path, monkeypatch):
+    project_dir = linux_tmp_path / "project"
+    project_dir.mkdir()
+    report = project_dir / "report draft.md"
+    report.write_text("# Report", encoding="utf-8")
+    outside = linux_tmp_path / "outside.md"
+    outside.write_text("outside", encoding="utf-8")
+    (project_dir / "alias.md").symlink_to(outside)
+    messages = [{
+        "id": "msg_report", "role": "assistant", "kind": "conclusion",
+        "content": f"[Report](<{report}:1>) [Alias](alias.md) [Outside](<{outside}>) [Hidden](.git/notes.md)",
+    }]
+    app = create_app(make_test_config(linux_tmp_path))
+    async def list_messages(project_id, chat_id):
+        return messages
+    monkeypatch.setattr(app.state.remote_gateway.app_threads, "list_messages", list_messages)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        project = (await client.post("/projects", json={"path": str(project_dir)})).json()
+        chat = (await client.post(f"/projects/{project['id']}/chats", json={"title": "Example"})).json()
+        history = await client.get(f"/remote/v1/projects/{project['id']}/chats/{chat['id']}/history")
+        content = history.json()["history"][0]["content"]
+        references = re.findall(r"codex-artifact:([0-9a-f]{64})", content)
+        assert len(references) == 2
+        assert str(report) not in content
+        payload = {"projectId": project["id"], "chatId": chat["id"], "messageId": "msg_report"}
+        async def fetch_artifact(artifact_id):
+            return await client.post("/remote/v1/tasks/artifact-task/execute", json={
+                "operation": "get_artifact", "payload": {**payload, "artifactId": artifact_id},
+            })
+        valid = await fetch_artifact(references[0])
+        assert valid.status_code == 200
+        assert valid.json() == {"name": "report draft.md", "dataBase64": "IyBSZXBvcnQ="}
+        assert (await fetch_artifact(references[1])).status_code == 404
+        assert (await fetch_artifact("a" * 64)).status_code == 404
+        report.write_bytes(b"x" * (600 * 1024 + 1))
+        assert (await fetch_artifact(references[0])).status_code == 413
+        assert app.state.db.fetchone("SELECT * FROM remote_tasks WHERE task_id = 'artifact-task'") is None
 
 
 def test_remote_history_is_complete_and_redacted() -> None:

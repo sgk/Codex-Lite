@@ -4,16 +4,20 @@ import asyncio
 import json
 import re
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, AsyncIterator
+from urllib.parse import unquote, urlsplit
 
 from .errors import AppError
+from .file_service import FileService, is_remote_document_path
 from .deepseek import model_provider_for_model
 from .openai_api import OPENAI_API_PROVIDER
 from .util.time import utc_now
 
 
-REMOTE_OPERATIONS = {"send_message", "create_chat", "steer_run", "cancel_run", "resolve_approval"}
+REMOTE_OPERATIONS = {"send_message", "create_chat", "steer_run", "cancel_run", "resolve_approval", "get_artifact"}
+_DOCUMENT_LINK_RE = re.compile(r"(?<!!)\[([^\]\r\n]+)\]\((<[^>\r\n]+>|[^()\r\n]+)\)")
 _POSIX_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])/(?:home|mnt|tmp|var|opt|workspace)(?:/[^\s`\"'<>]*)*")
 _WINDOWS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s`\"'<>]*")
 _AUTHORIZATION_RE = re.compile(
@@ -39,6 +43,7 @@ class RemoteGateway:
     def __init__(self, db, projects, chats, app_threads, runs, app_runs, app_settings, transcript_import, use_app_server: bool) -> None:
         self.db = db
         self.projects = projects
+        self.files = FileService(db, projects)
         self.chats = chats
         self.app_threads = app_threads
         self.runs = runs
@@ -195,6 +200,7 @@ class RemoteGateway:
             (chat_id,),
         )
         return "|".join([
+            "artifact-links-v1",
             str(updated_at or ""),
             str((event_row or {}).get("event_count") or 0),
             str((event_row or {}).get("latest_event_at") or ""),
@@ -216,6 +222,8 @@ class RemoteGateway:
         clean_task_id = _required_text(task_id, "taskId", 1, 200)
         if operation not in REMOTE_OPERATIONS:
             raise AppError("remote_operation_not_allowed", "Remote operation is not allowed.", 400)
+        if operation == "get_artifact":
+            return await self._read_artifact(payload)
         existing = self.db.fetchone("SELECT * FROM remote_tasks WHERE task_id = ?", (clean_task_id,))
         if existing is not None:
             if existing["status"] == "completed" and existing.get("result_json"):
@@ -252,6 +260,22 @@ class RemoteGateway:
         if operation == "create_chat":
             self.mark_catalog_changed()
         return result
+
+    async def _read_artifact(self, payload: dict[str, Any]) -> dict[str, Any]:
+        project_id = _required_text(payload.get("projectId"), "projectId")
+        chat_id = _required_text(payload.get("chatId"), "chatId")
+        message_id = _required_text(payload.get("messageId"), "messageId")
+        artifact_id = _required_text(payload.get("artifactId"), "artifactId", 64, 64)
+        if self.chats.get_chat_row(project_id, chat_id)["archived_at"] is not None:
+            raise AppError("remote_artifact_not_found", "チャット内に対象の成果物リンクが見つかりません。", 404)
+        project_path = str(self.projects.get_project_row(project_id)["path"])
+        for message in await self.app_threads.list_messages(project_id, chat_id):
+            if message.get("id") != message_id or message.get("role") != "assistant" or message.get("kind") not in {"work", "conclusion"}:
+                continue
+            _, references = _artifact_links(str(message.get("content") or ""), project_path)
+            if artifact_id in references:
+                return await asyncio.to_thread(self.files.read_remote_document, project_id, references[artifact_id])
+        raise AppError("remote_artifact_not_found", "チャット内に対象の成果物リンクが見つかりません。", 404)
 
     async def _execute_once(self, operation: str, payload: dict[str, Any]) -> dict[str, Any]:
         requested_model = _required_text(payload["model"], "model", 0, 120) if "model" in payload else None
@@ -405,9 +429,10 @@ def _remote_history(messages: list[dict[str, Any]], project_path: str) -> list[d
         kind = str(message.get("kind") or "")
         if role == "assistant" and kind not in {"work", "conclusion"}:
             continue
-        content = _without_inline_images(
-            _redact_remote_text(str(message.get("content") or ""), project_path)
-        ).strip()
+        raw_content = str(message.get("content") or "")
+        if role == "assistant":
+            raw_content, _ = _artifact_links(raw_content, project_path)
+        content = _without_inline_images(_redact_remote_text(raw_content, project_path)).strip()
         if not content:
             continue
         candidate = {
@@ -419,6 +444,36 @@ def _remote_history(messages: list[dict[str, Any]], project_path: str) -> list[d
         }
         candidates.append(candidate)
     return candidates
+
+
+def _artifact_links(content: str, project_path: str) -> tuple[str, dict[str, Path]]:
+    references: dict[str, Path] = {}
+    if not project_path:
+        return content, references
+    root = Path(project_path)
+
+    def replace_link(match: re.Match[str]) -> str:
+        destination = match[2].strip()
+        if destination.startswith("<") and destination.endswith(">"):
+            destination = destination[1:-1]
+        try:
+            url = urlsplit(destination)
+        except ValueError:
+            return match[0]
+        if url.scheme not in {"", "file"} or url.netloc or url.query:
+            return match[0]
+        path = Path(re.sub(r":\d+(?::\d+)?$", "", unquote(url.path)))
+        if path.is_absolute():
+            if not path.is_relative_to(root):
+                return match[0]
+            path = path.relative_to(root)
+        if not is_remote_document_path(path):
+            return match[0]
+        token = sha256(path.as_posix().encode()).hexdigest()
+        references[token] = path
+        return f"[{match[1]}](codex-artifact:{token})"
+
+    return _DOCUMENT_LINK_RE.sub(replace_link, content), references
 
 
 def _redact_remote_text(value: str, project_path: str) -> str:

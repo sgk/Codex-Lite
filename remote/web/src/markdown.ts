@@ -128,31 +128,32 @@ export function parseMarkdownInline(source: string): MarkdownInline[] {
   return nodes;
 }
 
-export function renderMarkdown(container: HTMLElement, source: string): void {
+export function renderMarkdown(container: HTMLElement, source: string, openArtifact?: (id: string) => void): void {
   container.classList.add("markdown");
+  const append = (parent: HTMLElement, nodes: MarkdownInline[]) => appendInline(parent, nodes, openArtifact);
   for (const block of parseMarkdown(source)) {
     if (block.type === "paragraph") {
-      const paragraph = document.createElement("p"); appendInline(paragraph, block.children); container.append(paragraph);
+      const paragraph = document.createElement("p"); append(paragraph, block.children); container.append(paragraph);
     } else if (block.type === "heading") {
       const heading = document.createElement(`h${block.level}`);
-      appendInline(heading, block.children); container.append(heading);
+      append(heading, block.children); container.append(heading);
     } else if (block.type === "blockquote") {
-      const quote = document.createElement("blockquote"); appendInline(quote, block.children); container.append(quote);
+      const quote = document.createElement("blockquote"); append(quote, block.children); container.append(quote);
     } else if (block.type === "code") {
       const pre = document.createElement("pre"); const code = document.createElement("code");
       if (block.language) code.dataset.language = block.language;
       code.textContent = block.value; pre.append(code); container.append(pre);
     } else if (block.type === "list") {
       const list = document.createElement(block.ordered ? "ol" : "ul");
-      for (const item of block.items) { const listItem = document.createElement("li"); appendInline(listItem, item); list.append(listItem); }
+      for (const item of block.items) { const listItem = document.createElement("li"); append(listItem, item); list.append(listItem); }
       container.append(list);
     } else {
       const wrapper = document.createElement("div"); wrapper.className = "markdown-table-wrap";
       const table = document.createElement("table"); const head = document.createElement("thead"); const headRow = document.createElement("tr");
-      for (const cell of block.header) { const th = document.createElement("th"); appendInline(th, cell); headRow.append(th); }
+      for (const cell of block.header) { const th = document.createElement("th"); append(th, cell); headRow.append(th); }
       head.append(headRow); table.append(head);
       const body = document.createElement("tbody");
-      for (const row of block.rows) { const tr = document.createElement("tr"); for (const cell of row) { const td = document.createElement("td"); appendInline(td, cell); tr.append(td); } body.append(tr); }
+      for (const row of block.rows) { const tr = document.createElement("tr"); for (const cell of row) { const td = document.createElement("td"); append(td, cell); tr.append(td); } body.append(tr); }
       table.append(body); wrapper.append(table); container.append(wrapper);
     }
   }
@@ -165,7 +166,7 @@ function parseListItem(line: string): { ordered: boolean; content: string } | un
   return ordered ? { ordered: true, content: ordered[1] } : undefined;
 }
 
-function appendInline(parent: HTMLElement, nodes: MarkdownInline[]): void {
+function appendInline(parent: HTMLElement, nodes: MarkdownInline[], openArtifact?: (id: string) => void): void {
   for (const node of nodes) {
     if (node.type === "text") { parent.append(document.createTextNode(node.value)); continue; }
     if (node.type === "code") { const code = document.createElement("code"); code.textContent = node.value; parent.append(code); continue; }
@@ -173,12 +174,24 @@ function appendInline(parent: HTMLElement, nodes: MarkdownInline[]): void {
       const src = safeHttpUrl(node.src); if (!src) { parent.append(document.createTextNode(`![${node.alt}](${node.src})`)); continue; }
       const image = document.createElement("img"); image.src = src; image.alt = node.alt; image.loading = "lazy"; image.referrerPolicy = "no-referrer"; parent.append(image); continue;
     }
+    if (node.type === "link" && node.href.startsWith("codex-artifact:")) {
+      const id = node.href.slice("codex-artifact:".length);
+      if (openArtifact && /^[0-9a-f]{64}$/.test(id)) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "artifact-link";
+        appendInline(button, node.children);
+        button.addEventListener("click", () => openArtifact(id));
+        parent.append(button);
+      } else appendInline(parent, node.children);
+      continue;
+    }
     const element = document.createElement(node.type === "strong" ? "strong" : node.type === "em" ? "em" : node.type === "underline" ? "u" : node.type === "delete" ? "del" : "a");
     if (node.type === "link") {
-      const href = safeHttpUrl(node.href); if (!href) { appendInline(parent, node.children); continue; }
+      const href = safeHttpUrl(node.href); if (!href) { appendInline(parent, node.children, openArtifact); continue; }
       element.setAttribute("href", href); element.setAttribute("target", "_blank"); element.setAttribute("rel", "noopener noreferrer");
     }
-    appendInline(element, node.children); parent.append(element);
+    appendInline(element, node.children, openArtifact); parent.append(element);
   }
 }
 

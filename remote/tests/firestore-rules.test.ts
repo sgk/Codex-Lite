@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import test, { after, before, beforeEach } from "node:test";
 import { initializeTestEnvironment, assertFails, assertSucceeds, type RulesTestEnvironment } from "@firebase/rules-unit-testing";
-import { doc, getDoc, serverTimestamp, setDoc } from "firebase/firestore";
+import { deleteDoc, doc, getDoc, serverTimestamp, setDoc, Timestamp, updateDoc } from "firebase/firestore";
 
 let environment: RulesTestEnvironment;
 
@@ -37,6 +37,25 @@ test("only the signed-in owner can read a device", async () => {
   await assertSucceeds(getDoc(doc(allowedContext().firestore(), "users/alice/devices/home")));
   await assertFails(getDoc(doc(allowedContext("bob", "bob@allowed.example").firestore(), "users/alice/devices/home")));
   await assertFails(getDoc(doc(environment.unauthenticatedContext().firestore(), "users/alice/devices/home")));
+});
+
+test("artifact requests require an owner, a short deadline and a chat reference", async () => {
+  const owner = allowedContext().firestore();
+  const other = allowedContext("bob", "bob@allowed.example").firestore();
+  const target = "users/alice/devices/home/tasks";
+  const request = {
+    operation: "get_artifact", status: "queued", createdAt: serverTimestamp(), updatedAt: serverTimestamp(),
+    expiresAt: Timestamp.fromMillis(Date.now() + 60_000),
+    payload: { projectId: "p", chatId: "c", messageId: "m", artifactId: "a".repeat(64) },
+  };
+  const transfer = doc(owner, target, "valid");
+  await assertSucceeds(setDoc(transfer, request));
+  await assertSucceeds(updateDoc(transfer, { status: "completed", result: { name: "report.md", dataBase64: "UmVwb3J0" } }));
+  await assertFails(getDoc(doc(other, target, "valid")));
+  await assertSucceeds(deleteDoc(transfer));
+  await assertFails(setDoc(doc(other, target, "other-user"), request));
+  await assertFails(setDoc(doc(owner, target, "expired"), { ...request, expiresAt: Timestamp.fromMillis(Date.now() - 1000) }));
+  await assertFails(setDoc(doc(owner, target, "path"), { ...request, payload: { ...request.payload, path: "report.md" } }));
 });
 
 test("owner can create only an allowed queued task shape", async () => {

@@ -6,6 +6,7 @@ export const remoteOperations = [
   "resolve_approval",
   "get_runtime",
   "update_runtime",
+  "get_artifact",
 ] as const;
 
 export type RemoteOperation = (typeof remoteOperations)[number];
@@ -22,6 +23,8 @@ export interface EncryptedPayload {
 export interface RemoteTaskPayload {
   projectId?: string;
   chatId?: string;
+  messageId?: string;
+  artifactId?: string;
   content?: string;
   title?: string;
   runId?: string;

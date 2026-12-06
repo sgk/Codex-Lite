@@ -2,6 +2,11 @@
   "indexes": [],
   "fieldOverrides": [
     {
+      "collectionGroup": "tasks",
+      "fieldPath": "result.dataBase64",
+      "indexes": []
+    },
+    {
       "collectionGroup": "historyChunks",
       "fieldPath": "payload",
       "indexes": []

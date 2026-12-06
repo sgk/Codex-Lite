@@ -4,6 +4,7 @@ import { initializeApp } from "firebase/app";
 import { getAuth, GoogleAuthProvider, onAuthStateChanged, signInWithPopup, signOut, type User } from "firebase/auth";
 import {
   collection,
+  deleteDoc,
   doc,
   documentId,
   getFirestore,
@@ -12,6 +13,7 @@ import {
   query,
   serverTimestamp,
   setDoc,
+  Timestamp,
   where,
   type DocumentData,
   type QueryDocumentSnapshot,
@@ -395,7 +397,7 @@ function subscribeDeviceContents(): void {
   if (!user || !elements.device.value) return;
   reconcileDeviceSubscriptions();
   const deviceRef = doc(db, "users", user.uid, "devices", elements.device.value);
-  taskUnsubscribe = onSnapshot(collection(deviceRef, "tasks"), (snapshot) => {
+  taskUnsubscribe = onSnapshot(query(collection(deviceRef, "tasks"), where("operation", "!=", "get_artifact")), (snapshot) => {
     tasks = [...snapshot.docs].sort((a, b) => timestamp(b.data().createdAt) - timestamp(a.data().createdAt)).slice(0, 30);
     reconcilePendingCancel();
     reconcileOptimisticTaskStatus();
@@ -1015,7 +1017,9 @@ function appendConversationTimeline(
     if (entry.createdAt) meta.textContent += ` · ${formatDate(entry.createdAt)}`;
     const bubble = document.createElement("div");
     bubble.className = "message-bubble";
-    renderMarkdown(bubble, entry.content);
+    const messageId = text(entry.id);
+    renderMarkdown(bubble, entry.content, entry.role === "assistant" && messageId
+      ? (artifactId) => { void openArtifact(messageId, artifactId); } : undefined);
     message.append(meta, bubble);
     elements.history.append(message);
   }
@@ -1207,14 +1211,82 @@ function deleteOptimisticInstruction(item: OptimisticInstruction): void {
   renderConversationHeader();
 }
 
+const artifactDialog = byId<HTMLDialogElement>("artifact-dialog");
+const artifactTitle = byId<HTMLElement>("artifact-title");
+const artifactStatus = byId<HTMLElement>("artifact-status");
+const artifactPreview = byId<HTMLElement>("artifact-preview");
+const artifactOpen = byId<HTMLAnchorElement>("artifact-open");
+const artifactDownload = byId<HTMLAnchorElement>("artifact-download");
+let artifactUrl: string | undefined;
+let artifactRequest = 0;
+artifactDialog.addEventListener("close", () => {
+  artifactRequest++;
+  if (artifactUrl) URL.revokeObjectURL(artifactUrl);
+  artifactUrl = undefined;
+  artifactPreview.replaceChildren();
+  for (const link of [artifactOpen, artifactDownload]) {
+    link.hidden = true;
+    link.removeAttribute("href");
+  }
+});
+
+async function openArtifact(messageId: string, artifactId: string): Promise<void> {
+  if (artifactDialog.open) return;
+  const request = ++artifactRequest;
+  artifactTitle.textContent = "成果物";
+  artifactStatus.textContent = "PCからファイルを取得中…";
+  artifactDialog.showModal();
+  try {
+    const device = devices.find(({ id }) => id === elements.device.value);
+    if (!device || !deviceOnline(device)) throw new Error("PCに接続できないため、ファイルを開けません。");
+    const result = await createTaskAndWait("get_artifact", {
+      projectId: elements.project.value, chatId: elements.chat.value, messageId, artifactId,
+    }, 35_000);
+    if (request !== artifactRequest || !artifactDialog.open) return;
+    const name = text(result.name);
+    if (!name || typeof result.dataBase64 !== "string") throw new Error("ファイルを取得できませんでした。");
+    const bytes = Uint8Array.from(atob(result.dataBase64), (character) => character.charCodeAt(0));
+    const extension = name.split(".").at(-1)?.toLowerCase() ?? "";
+    const mime = ({
+      png: "image/png", jpeg: "image/jpeg", jpg: "image/jpeg", webp: "image/webp", gif: "image/gif", pdf: "application/pdf",
+    } as Record<string, string>)[extension];
+    artifactUrl = URL.createObjectURL(new Blob([bytes], { type: mime ?? "application/octet-stream" }));
+    artifactTitle.textContent = name;
+    artifactStatus.textContent = "";
+    artifactDownload.href = artifactUrl;
+    artifactDownload.download = name;
+    artifactDownload.hidden = false;
+    if (mime?.startsWith("image/")) {
+      const image = document.createElement("img");
+      image.src = artifactUrl;
+      image.alt = name;
+      artifactPreview.append(image);
+    } else if (extension === "md" || extension === "markdown") {
+      renderMarkdown(artifactPreview, new TextDecoder().decode(bytes));
+    } else if (["txt", "csv", "tsv"].includes(extension)) {
+      const preview = document.createElement("pre");
+      preview.textContent = new TextDecoder().decode(bytes);
+      artifactPreview.append(preview);
+    } else if (mime === "application/pdf") {
+      artifactOpen.href = artifactUrl;
+      artifactOpen.hidden = false;
+    }
+  } catch (error) {
+    if (request === artifactRequest && artifactDialog.open) {
+      artifactStatus.textContent = error instanceof Error ? error.message : "ファイルを取得できませんでした。";
+    }
+  }
+}
+
 async function createTaskAndWait(operation: RemoteOperation, payload: RemoteTaskPayload, timeoutMs = 25_000): Promise<Record<string, unknown>> {
   if (!user || !elements.device.value) throw new Error("接続先PCを選択してください。");
   const taskRef = doc(collection(db, "users", user.uid, "devices", elements.device.value, "tasks"));
-  return await new Promise<Record<string, unknown>>((resolve, reject) => {
+  const isArtifact = operation === "get_artifact";
+  const result = new Promise<Record<string, unknown>>((resolve, reject) => {
     let unsubscribe: Unsubscribe | undefined;
     const timer = window.setTimeout(() => {
       unsubscribe?.();
-      reject(new Error("Remote設定の取得がタイムアウトしました。"));
+      reject(new Error(isArtifact ? "PCからのファイル取得がタイムアウトしました。" : "Remote設定の取得がタイムアウトしました。"));
     }, timeoutMs);
     unsubscribe = onSnapshot(taskRef, (snapshot) => {
       if (!snapshot.exists()) return;
@@ -1231,11 +1303,15 @@ async function createTaskAndWait(operation: RemoteOperation, payload: RemoteTask
       reject(error);
     });
     const body: Record<string, unknown> = { operation, payload, status: "queued", createdAt: serverTimestamp(), updatedAt: serverTimestamp() };
+    if (isArtifact) body.expiresAt = Timestamp.fromMillis(Date.now() + 60_000);
     void setDoc(taskRef, body).catch((error) => {
       window.clearTimeout(timer);
       unsubscribe?.();
       reject(error);
     });
+  });
+  return await result.finally(() => {
+    if (isArtifact) void deleteDoc(taskRef).catch(() => showError("転送データを削除できませんでした。PC接続中の定期処理で削除します。"));
   });
 }
 

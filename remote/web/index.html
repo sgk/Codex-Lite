@@ -22,6 +22,16 @@
       <p id="settings-build-info" class="muted"></p>
       <button id="settings-close" type="button">閉じる</button>
     </dialog>
+    <dialog id="artifact-dialog" class="settings-dialog artifact-dialog" aria-labelledby="artifact-title">
+      <h2 id="artifact-title">成果物</h2>
+      <p id="artifact-status" role="status"></p>
+      <div id="artifact-preview"></div>
+      <div class="artifact-actions">
+        <a id="artifact-open" target="_blank" rel="noopener noreferrer" hidden>別タブで開く</a>
+        <a id="artifact-download" download hidden>ダウンロード</a>
+        <form method="dialog"><button class="secondary">閉じる</button></form>
+      </div>
+    </dialog>
     <main>
       <section id="startup-loading" class="startup-loading" role="status"><span class="spinner" aria-hidden="true"></span><span>読み込み中…</span></section>
       <section id="login" class="card" hidden>

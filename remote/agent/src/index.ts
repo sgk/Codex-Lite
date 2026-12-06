@@ -4,15 +4,18 @@ import path from "node:path";
 import { getAuth, GoogleAuthProvider, signInWithCredential } from "firebase/auth";
 import {
   collection,
+  deleteDoc,
   deleteField,
   getDocs,
   doc,
   getFirestore,
+  limit,
   onSnapshot,
   query,
   runTransaction,
   serverTimestamp,
   setDoc,
+  Timestamp,
   updateDoc,
   where,
   writeBatch,
@@ -121,6 +124,10 @@ async function reconcileInterruptedTasks(): Promise<void> {
   for (let offset = 0; offset < interrupted.docs.length; offset += 450) {
     const batch = writeBatch(db);
     for (const task of interrupted.docs.slice(offset, offset + 450)) {
+      if (task.data().operation === "get_artifact") {
+        batch.delete(task.ref);
+        continue;
+      }
       batch.update(task.ref, {
         status: "connection_lost",
         errorCode: "agent_restarted",
@@ -137,6 +144,13 @@ async function processTask(taskRef: DocumentReference<DocumentData>, initial: Qu
   const claimed = await runTransaction(db, async (transaction) => {
     const snapshot = await transaction.get(taskRef);
     if (!snapshot.exists() || snapshot.data().status !== "queued") return false;
+    if (initial.operation === "get_artifact") {
+      const expiresAt = snapshot.data().expiresAt?.toMillis?.();
+      if (typeof expiresAt !== "number" || expiresAt <= Date.now()) {
+        transaction.delete(taskRef);
+        return false;
+      }
+    }
     transaction.update(taskRef, {
       status: "claimed",
       claimedByDeviceId: deviceId,
@@ -154,6 +168,11 @@ async function processTask(taskRef: DocumentReference<DocumentData>, initial: Qu
     const prepared = await prepareTaskPayload(taskId, payload);
     cleanup = prepared.cleanup;
     await updateDoc(taskRef, { status: "running", startedAt: serverTimestamp(), updatedAt: serverTimestamp() });
+    if (initial.operation === "get_artifact") {
+      const result = await daemon.execute(taskId, initial.operation, prepared.payload);
+      await finishArtifactTask(taskRef, { status: "completed", result });
+      return;
+    }
     const result = initial.operation === "get_runtime"
       ? await daemon.runtime(textField(prepared.payload, "projectId"), textField(prepared.payload, "chatId") || undefined)
       : initial.operation === "update_runtime"
@@ -204,11 +223,25 @@ async function processTask(taskRef: DocumentReference<DocumentData>, initial: Qu
       updatedAt: serverTimestamp(),
     };
     errorFields.error = { message: detail.slice(0, 2000) };
-    await updateDoc(taskRef, errorFields);
+    if (initial.operation === "get_artifact") await finishArtifactTask(taskRef, errorFields);
+    else await updateDoc(taskRef, errorFields);
   } finally {
     try { await cleanup(); }
     catch (error) { reportBackgroundError(error); }
   }
+}
+
+async function finishArtifactTask(taskRef: DocumentReference<DocumentData>, fields: Record<string, unknown>): Promise<void> {
+  await runTransaction(db, async (transaction) => {
+    const task = await transaction.get(taskRef);
+    if (!task.exists() || task.data().status !== "running") return;
+    const expiry = task.data().expiresAt;
+    if (!(expiry instanceof Timestamp) || expiry.toMillis() <= Date.now()) {
+      transaction.delete(taskRef);
+      return;
+    }
+    transaction.update(taskRef, { ...fields, completedAt: serverTimestamp(), updatedAt: serverTimestamp() });
+  });
 }
 
 async function prepareTaskPayload(taskId: string, payload: RemoteTaskPayload): Promise<{
@@ -662,11 +695,17 @@ async function heartbeatNow(): Promise<void> {
   try {
     await setDoc(deviceRef, { status: "online", lastSeenAt: serverTimestamp(), updatedAt: serverTimestamp() }, { merge: true });
     reportTransportConfirmed("heartbeat");
+    await removeExpiredArtifactTasks();
   } catch (error) {
     reportBackgroundError(error);
   } finally {
     heartbeatRunning = false;
   }
+}
+
+async function removeExpiredArtifactTasks(): Promise<void> {
+  const expired = await getDocs(query(collection(deviceRef, "tasks"), where("expiresAt", "<=", Timestamp.now()), limit(100)));
+  await Promise.all(expired.docs.map((task) => deleteDoc(task.ref)));
 }
 
 async function shutdown(): Promise<void> {

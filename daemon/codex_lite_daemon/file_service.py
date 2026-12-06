@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import base64
 import mimetypes
+import os
 from pathlib import Path
 from stat import S_ISDIR, S_ISREG
 
@@ -13,6 +15,20 @@ MAX_READ_SIZE = 1024 * 1024
 MAX_IMAGE_READ_SIZE = 20 * 1024 * 1024
 IMAGE_KINDS = {"png", "jpeg", "image"}
 PREVIEW_TEXT_KINDS = {"text", "markdown"}
+MAX_REMOTE_DOCUMENT_SIZE = 600 * 1024
+REMOTE_DOCUMENT_SUFFIXES = {
+    ".md", ".markdown", ".txt", ".csv", ".tsv", ".pdf", ".png", ".jpg", ".jpeg", ".gif",
+    ".webp", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".odt", ".ods", ".odp", ".zip",
+}
+
+
+def is_remote_document_path(path: Path) -> bool:
+    return (
+        bool(path.parts)
+        and not path.is_absolute()
+        and all(not part.startswith(".") and "\\" not in part and "\x00" not in part for part in path.parts)
+        and path.suffix.lower() in REMOTE_DOCUMENT_SUFFIXES
+    )
 
 
 class FileService:
@@ -120,6 +136,34 @@ class FileService:
             raise AppError("file_too_large", "Image is too large to preview.", 413)
         mime, _ = mimetypes.guess_type(target.name)
         return target.read_bytes(), mime if mime and mime.startswith("image/") else "application/octet-stream"
+
+    def read_remote_document(self, project_id: str, relative_path: Path) -> dict:
+        if not is_remote_document_path(relative_path):
+            raise AppError("remote_document_invalid", "このファイルはWebから取得できません。")
+        project = self.projects.get_project_row(project_id)
+        directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        try:
+            directory = os.open(Path(project["path"]).resolve(), directory_flags)
+            try:
+                for part in relative_path.parts[:-1]:
+                    child = os.open(part, directory_flags, dir_fd=directory)
+                    os.close(directory)
+                    directory = child
+                fd = os.open(relative_path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+                with os.fdopen(fd, "rb") as file:
+                    info = os.fstat(file.fileno())
+                    if not S_ISREG(info.st_mode):
+                        raise AppError("remote_document_invalid", "通常のファイルだけを取得できます。")
+                    if info.st_size > MAX_REMOTE_DOCUMENT_SIZE:
+                        raise AppError("remote_document_too_large", "Webから取得できるファイルは600 KiBまでです。", 413)
+                    data = file.read(MAX_REMOTE_DOCUMENT_SIZE + 1)
+            finally:
+                os.close(directory)
+        except OSError:
+            raise AppError("remote_document_unavailable", "PC上のファイルを開けませんでした。", 404) from None
+        if len(data) > MAX_REMOTE_DOCUMENT_SIZE:
+            raise AppError("remote_document_too_large", "Webから取得できるファイルは600 KiBまでです。", 413)
+        return {"name": relative_path.name, "dataBase64": base64.b64encode(data).decode("ascii")}
 
     def _resolve(self, project_id: str, rel_path: str) -> tuple[Path, Path]:
         if "\x00" in rel_path:

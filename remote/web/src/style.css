@@ -9,6 +9,12 @@ header { height: 64px; display: flex; align-items: center; justify-content: spac
 #web-settings { display: grid; width: 44px; height: 44px; padding: 0; place-items: center; font-size: 24px; line-height: 1; }
 .settings-dialog { width: min(440px, calc(100vw - 32px)); border: 1px solid #cbd5e1; border-radius: 8px; padding: 20px; }
 .settings-dialog::backdrop { background: rgb(15 23 42 / 45%); }
+.artifact-dialog { width: min(780px, calc(100vw - 32px)); max-height: 85dvh; overflow: auto; }
+.artifact-dialog h2 { overflow-wrap: anywhere; }
+.artifact-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-top: 12px; }
+#artifact-preview img { max-width: 100%; }
+#artifact-preview pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+button.artifact-link { padding: 0; color: #175cd3; background: transparent; text-decoration: underline; }
 .settings-dialog label, .settings-dialog select { display: block; width: 100%; margin: 10px 0; }
 .settings-dialog #settings-error:not(:empty) { color: #b91c1c; }
 #settings-build-info { display: none; }

@@ -22,17 +22,30 @@ service cloud.firestore {
 
     function validTaskCreate() {
       return request.resource.data.keys().hasOnly([
-          'operation', 'status', 'payload', 'createdAt', 'updatedAt'
+          'operation', 'status', 'payload', 'createdAt', 'updatedAt', 'expiresAt'
         ])
         && request.resource.data.operation in [
           'send_message', 'create_chat', 'steer_run', 'cancel_run', 'resolve_approval',
-          'get_runtime', 'update_runtime'
+          'get_runtime', 'update_runtime', 'get_artifact'
         ]
         && request.resource.data.status == 'queued'
         && request.resource.data.createdAt == request.time
         && request.resource.data.updatedAt == request.time
         && request.resource.data.keys().hasAll(['payload'])
-        && validPlainPayload();
+        && (request.resource.data.operation == 'get_artifact'
+          ? validArtifactRequest()
+          : !request.resource.data.keys().hasAny(['expiresAt']) && validPlainPayload());
+    }
+
+    function validArtifactRequest() {
+      let payload = request.resource.data.payload;
+      let expiry = request.resource.data.expiresAt;
+      return expiry is timestamp && expiry > request.time && expiry <= request.time + duration.value(90, 's')
+        && payload is map && payload.keys().hasOnly(['projectId', 'chatId', 'messageId', 'artifactId'])
+        && payload.projectId is string && payload.projectId.size() <= 200
+        && payload.chatId is string && payload.chatId.size() <= 200
+        && payload.messageId is string && payload.messageId.size() <= 200
+        && payload.artifactId is string && payload.artifactId.matches('^[0-9a-f]{64}$');
     }
 
     function validPlainPayload() {
@@ -76,7 +89,9 @@ service cloud.firestore {
           allow create: if signedInAs(uid) && validTaskCreate();
           allow update: if signedInAs(uid)
             && request.resource.data.operation == resource.data.operation
-            && request.resource.data.createdAt == resource.data.createdAt;
+            && request.resource.data.createdAt == resource.data.createdAt
+            && (resource.data.operation != 'get_artifact'
+              || (request.resource.data.expiresAt == resource.data.expiresAt && request.time < resource.data.expiresAt));
           allow delete: if signedInAs(uid);
 
         }
