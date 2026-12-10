@@ -20,7 +20,7 @@ import {
   type Unsubscribe,
 } from "firebase/firestore";
 import type { FirebasePublicConfig, RemoteAttachment, RemoteOperation, RemoteTaskPayload } from "../../shared/src/types.js";
-import { activityCountLabel, approvalSummary, chatSelectionFromHash, chatSelectionHash, chatTreeIndicator, composerDraftContextKey, composerOperation, createdChatSelectionAction, deepSeekBalanceLabel, historyChunksAreComplete, historyUpdatePosition, isSupportedImageMimeType, loadComposerSendKey, normalizeComposerSendKey, parseHistoryChunk, permissionModeForSettings, permissionSettingsForMode, projectTreeIndicator, remainingChargeLabel, saveComposerSendKey, sidebarSwipeAction, shouldSubmitComposer, sortConversationTimeline, titleFromFirstInstruction, type ChatSelection, type ComposerSendKey } from "./conversation-behavior.js";
+import { activityCountLabel, chatSelectionFromHash, chatSelectionHash, chatTreeIndicator, composerDraftContextKey, composerOperation, createdChatSelectionAction, deepSeekBalanceLabel, historyChunksAreComplete, historyUpdatePosition, isSupportedImageMimeType, loadComposerSendKey, normalizeComposerSendKey, parseHistoryChunk, permissionModeForSettings, permissionSettingsForMode, projectTreeIndicator, remainingChargeLabel, saveComposerSendKey, sidebarSwipeAction, shouldSubmitComposer, sortConversationTimeline, titleFromFirstInstruction, webRunApproval, type ChatSelection, type ComposerSendKey } from "./conversation-behavior.js";
 import { messageReadState } from "../../shared/src/unread.js";
 import { renderMarkdown } from "./markdown.js";
 import { groupChatTree, retryComposerTarget } from "./conversation-behavior.js";
@@ -102,7 +102,9 @@ let visibleHistoryCount = HISTORY_PAGE_SIZE;
 let oldestRenderedHistoryId: unknown;
 let historyLoadVersion = 0;
 let historyScrollVersion = 0;
-let activeApproval: { runId: string; requestId: string; summary: string } | undefined;
+let activeApproval: ReturnType<typeof webRunApproval>;
+const pendingApprovalDecisions = new Set<string>();
+const acknowledgedApprovalDecisions = new Set<string>();
 let pendingCreatedChat: { taskId: string; deviceId: string; projectId: string; optimisticId: string } | undefined;
 let pendingCancelRunId = "";
 let pendingCancelTaskId = "";
@@ -1287,7 +1289,8 @@ async function createTaskAndWait(operation: RemoteOperation, payload: RemoteTask
     let unsubscribe: Unsubscribe | undefined;
     const timer = window.setTimeout(() => {
       unsubscribe?.();
-      reject(new Error(isArtifact ? "PCからのファイル取得がタイムアウトしました。" : "Remote設定の取得がタイムアウトしました。"));
+      reject(new Error(isArtifact ? "PCからのファイル取得がタイムアウトしました。" : operation === "resolve_approval"
+        ? "承認結果を確認できませんでした。表示が更新されるまで、再送せずお待ちください。" : "Remote設定の取得がタイムアウトしました。"));
     }, timeoutMs);
     unsubscribe = onSnapshot(taskRef, (snapshot) => {
       if (!snapshot.exists()) return;
@@ -1476,10 +1479,11 @@ function reconcileOptimisticTaskStatus(): void {
 
 function renderRunProgress(): void {
   const task = visibleActiveTask();
-  if (!task) {
+  const liveRun = selectedDesktopRun();
+  const taskRun = task ? taskRunId(task.data()) : "";
+  if (!task || (taskRun && liveRun && taskRun !== text(liveRun.id))) {
     activeApproval = undefined;
-    const desktopRun = selectedDesktopRun();
-    if (desktopRun) renderDesktopRunProgress(desktopRun);
+    if (liveRun) renderDesktopRunProgress(liveRun);
     else {
       elements.runProgress.hidden = true;
       elements.approvalActions.hidden = true;
@@ -1512,7 +1516,7 @@ function renderDesktopRunProgress(run: Record<string, unknown>): void {
     : `デスクトップで会話を実行中 — ${statusLabel(text(run.status) || "running")}${activity ? ` / ${activity}` : ""}`;
   elements.runProgressText.prepend(spinner());
   elements.cancelRun.hidden = pendingCancelRunId === text(run.id) || !text(run.id) || !["running", "waiting_for_approval"].includes(text(run.status) || "running");
-  elements.approvalActions.hidden = true;
+  renderRunApproval(text(run.id), text(run.status), run.approval, cancelling, number(run.approvalCount));
 }
 
 function renderActiveTask(task: QueryDocumentSnapshot<DocumentData>): void {
@@ -1521,30 +1525,39 @@ function renderActiveTask(task: QueryDocumentSnapshot<DocumentData>): void {
   const runId = taskRunId(data);
   const isCancelTask = text(data.operation) === "cancel_run";
   const cloudRun = selectedDesktopRun();
+  const current = text(cloudRun?.id) === runId ? cloudRun : undefined;
   const activity = activityCountLabel(number(cloudRun?.activityCount ?? data.activityCount));
   const activityDetail = activity ? ` / ${activity}` : "";
   const cancelling = isCancelTask || pendingCancelRunId === runId;
   elements.runProgress.hidden = false;
   elements.runProgressText.textContent = cancelling
     ? `実行を停止中 — ${statusLabel(status)}`
-    : `${operationLabel(text(data.operation))} — ${statusLabel(status)}${activityDetail}`;
+    : `${operationLabel(text(data.operation))} — ${statusLabel(text(current?.status) || status)}${activityDetail}`;
   elements.runProgressText.prepend(spinner());
   elements.cancelRun.hidden = isCancelTask || pendingCancelRunId === runId || !runId || !["queued", "claimed", "running", "waiting_for_approval"].includes(status);
 
-  const approval = isObject(data.approval) ? data.approval : undefined;
-  const requestId = approval ? text(approval.requestId) : "";
-  activeApproval = requestId && runId ? {
-    runId,
-    requestId,
-    summary: approvalSummary(text(approval?.reason), text(approval?.command)),
-  } : undefined;
-  elements.approvalActions.hidden = !activeApproval || status !== "waiting_for_approval";
-  elements.approvalSummary.textContent = activeApproval?.summary || "この操作の承認が必要です。";
+  renderRunApproval(runId, current ? text(current.status) : status, current ? current.approval : data.approval, cancelling, number(current?.approvalCount));
+}
+
+function approvalDecisionKey(approval: NonNullable<typeof activeApproval>): string {
+  return JSON.stringify([elements.device.value, approval.runId, approval.requestId]);
+}
+
+function renderRunApproval(runId: string, status: string, value: unknown, cancelling: boolean, count = 0): void {
+  activeApproval = cancelling ? undefined : webRunApproval(runId, status, value);
+  const key = activeApproval ? approvalDecisionKey(activeApproval) : "";
+  const decided = acknowledgedApprovalDecisions.has(key);
+  const pending = pendingApprovalDecisions.has(key);
+  elements.approvalActions.hidden = !activeApproval || decided;
+  elements.approve.hidden = !activeApproval?.canApprove;
+  elements.decline.hidden = !activeApproval?.canDecline;
+  elements.approve.disabled = elements.decline.disabled = pending;
+  elements.approvalSummary.textContent = activeApproval
+    ? `${count > 1 ? `承認待ち${count}件 · ` : ""}${activeApproval.summary}` : "";
 }
 
 async function cancelActiveRun(): Promise<void> {
-  const task = visibleActiveTask();
-  const runId = task ? taskRunId(task.data()) : text(selectedDesktopRun()?.id);
+  const runId = selectedActiveRunId();
   if (!runId || pendingCancelRunId === runId) return;
   pendingCancelRunId = runId;
   pendingCancelTaskId = "";
@@ -1582,11 +1595,24 @@ function reconcilePendingCancel(): void {
 }
 
 async function resolveApproval(decision: "accept" | "decline"): Promise<void> {
-  if (!activeApproval) return showError("承認待ちの操作がありません。");
+  const approval = activeApproval;
+  if (!approval || (decision === "accept" ? !approval.canApprove : !approval.canDecline)) return;
+  const key = approvalDecisionKey(approval);
+  if (pendingApprovalDecisions.has(key) || acknowledgedApprovalDecisions.has(key)) return;
+  const selectedAtSubmission = runtimeSelectionKey();
+  pendingApprovalDecisions.add(key);
+  renderRunProgress();
   try {
-    await createTask("resolve_approval", { runId: activeApproval.runId, requestId: activeApproval.requestId, decision });
-    clearError();
-  } catch (error) { showError(error); }
+    await createTaskAndWait("resolve_approval", { runId: approval.runId, requestId: approval.requestId, decision });
+    acknowledgedApprovalDecisions.add(key);
+    if (acknowledgedApprovalDecisions.size > 128) acknowledgedApprovalDecisions.delete(acknowledgedApprovalDecisions.values().next().value!);
+    if (selectedAtSubmission === runtimeSelectionKey()) clearError();
+  } catch (error) {
+    if (selectedAtSubmission === runtimeSelectionKey() && activeApproval && approvalDecisionKey(activeApproval) === key) showError(error);
+  } finally {
+    pendingApprovalDecisions.delete(key);
+    renderRunProgress();
+  }
 }
 
 function visibleActiveTask(): QueryDocumentSnapshot<DocumentData> | undefined {

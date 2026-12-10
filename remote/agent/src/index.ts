@@ -28,7 +28,7 @@ import { catalogRetryDecision, cloudCatalogSnapshot, diffCatalog, prioritizeCata
 import { loadAgentConfig } from "./config.js";
 import { firebaseGoogleAccessToken } from "./credentials.js";
 import { LocalDaemon } from "./daemon.js";
-import { isCountableProgressEvent, shouldRelayAcceptedRun } from "./progress-sync.js";
+import { isCountableProgressEvent, RunApprovalProjection, shouldRelayAcceptedRun } from "./progress-sync.js";
 import { historyChunks } from "./history-chunks.js";
 import { latestMessageVersion } from "../../shared/src/unread.js";
 import { ConnectionHealth } from "./connection-health.js";
@@ -61,7 +61,9 @@ let catalogSyncFailures = 0;
 let heartbeatRunning = false;
 const connectionHealth = new ConnectionHealth();
 const relayedRunIds = new Set<string>();
-const desktopRunWatchers = new Map<string, Promise<void>>();
+type RunRelay = { taskRef?: DocumentReference<DocumentData>; completion: Promise<void> };
+const runRelays = new Map<string, RunRelay>();
+const liveRelayByChat = new Map<string, RunRelay>();
 const ACTIVE_RUN_PROGRESS_INTERVAL_MS = 30_000;
 await daemon.connect();
 const deviceId = config.deviceId;
@@ -209,7 +211,7 @@ async function processTask(taskRef: DocumentReference<DocumentData>, initial: Qu
       const projectId = textField(prepared.payload, "projectId");
       const chatId = textField(prepared.payload, "chatId") || (isObject(result.chat) ? textField(result.chat, "id") : "");
       if (!projectId || !chatId) throw new Error("実行中の会話をクラウドへ関連付けられませんでした。");
-      try { await relayRun(taskRef, projectId, chatId, runId); }
+      try { await trackRun(taskRef, projectId, chatId, runId); }
       finally { relayedRunIds.delete(runId); }
     } else {
       await updateDoc(taskRef, { status: "completed", completedAt: serverTimestamp(), updatedAt: serverTimestamp() });
@@ -287,81 +289,101 @@ async function taskPayload(_taskId: string, task: QueuedTask): Promise<RemoteTas
   return task.payload;
 }
 
-async function relayRun(taskRef: DocumentReference<DocumentData> | undefined, projectId: string, chatId: string, runId: string, afterSequence = 0): Promise<void> {
+function trackRun(taskRef: DocumentReference<DocumentData> | undefined, projectId: string, chatId: string, runId: string, afterSequence = 0): Promise<void> {
+  const existing = runRelays.get(runId);
+  if (existing) {
+    if (taskRef) existing.taskRef = taskRef;
+    return existing.completion;
+  }
+  const relay: RunRelay = { taskRef, completion: Promise.resolve() };
+  runRelays.set(runId, relay);
+  relay.completion = relayRun(relay, projectId, chatId, runId, afterSequence).finally(() => {
+    runRelays.delete(runId);
+    if (liveRelayByChat.get(chatId) === relay) liveRelayByChat.delete(chatId);
+  });
+  return relay.completion;
+}
+
+async function relayRun(relay: RunRelay, projectId: string, chatId: string, runId: string, afterSequence: number): Promise<void> {
   const chatRef = doc(deviceRef, "chats", chatId);
-  const startedAt = new Date().toISOString();
+  const run = await daemon.runState(runId);
+  const initialStatus = textField(run, "status");
+  if (["succeeded", "failed", "cancelled"].includes(initialStatus)) {
+    if (relay.taskRef) await updateDoc(relay.taskRef, { status: initialStatus === "succeeded" ? "completed" : initialStatus, approval: deleteField(), completedAt: serverTimestamp(), updatedAt: serverTimestamp() });
+    return; // Never replace a newer chat's active state to replay an already finished task.
+  }
+  liveRelayByChat.set(chatId, relay);
+  const ownsChat = () => liveRelayByChat.get(chatId) === relay;
+  const approvals = new RunApprovalProjection(run);
+  const startedAt = textField(run, "startedAt") || new Date().toISOString();
   let terminalStatus = "connection_lost";
   let activityCount = 0;
   let workActivityCount = 0;
-  let projectedStatus = "running";
+  const projectedStatus = () => approvals.size ? "waiting_for_approval" : "running";
   let lastSequence = afterSequence;
   let lastProgressWriteAt = Date.now();
   let progressChanged = false;
+  const activeRun = (lastActivityAt: string) => ({
+    id: runId, status: projectedStatus(), startedAt, activityCount, workActivityCount, lastSequence, lastActivityAt,
+    ...(approvals.current ? { approval: approvals.current, approvalCount: approvals.size } : {}),
+  });
   await setDoc(chatRef, {
     projectId,
     chatId,
-    activeRun: { id: runId, status: "running", startedAt, activityCount: 0, workActivityCount: 0, lastSequence: afterSequence, lastActivityAt: startedAt },
+    activeRun: activeRun(startedAt),
     lastRunProgress: deleteField(),
-  }, { merge: true });
+  }, { mergeFields: ["projectId", "chatId", "activeRun", "lastRunProgress"] });
+  const writeApprovalState = async (lastActivityAt: string) => {
+    const batch = writeBatch(db);
+    const taskRef = relay.taskRef;
+    if (taskRef) batch.update(taskRef, { status: projectedStatus(), approval: approvals.current ?? deleteField(), updatedAt: serverTimestamp() });
+    const publishChat = ownsChat();
+    if (publishChat) batch.update(chatRef, { activeRun: activeRun(lastActivityAt) });
+    if (taskRef || publishChat) await batch.commit();
+    lastProgressWriteAt = Date.now();
+    progressChanged = false;
+  };
+  if (approvals.size && relay.taskRef) {
+    await updateDoc(relay.taskRef, { status: projectedStatus(), approval: approvals.current, updatedAt: serverTimestamp() });
+  }
   const flushRunProgress = async (lastActivityAt = new Date().toISOString()) => {
     const now = Date.now();
-    if (!progressChanged || now - lastProgressWriteAt < ACTIVE_RUN_PROGRESS_INTERVAL_MS) return;
-    await updateDoc(chatRef, {
-      activeRun: { id: runId, status: projectedStatus, startedAt, activityCount, workActivityCount, lastSequence, lastActivityAt },
-    });
+    if (!ownsChat() || !progressChanged || now - lastProgressWriteAt < ACTIVE_RUN_PROGRESS_INTERVAL_MS) return;
+    await updateDoc(chatRef, { activeRun: activeRun(lastActivityAt) });
     progressChanged = false;
     lastProgressWriteAt = now;
   };
   for await (const event of daemon.events(runId, afterSequence)) {
     lastSequence = Math.max(lastSequence, event.sequence);
+    if (approvals.apply(event)) {
+      await writeApprovalState(event.observedAt || new Date().toISOString());
+      continue;
+    }
     if (event.event === "progress") {
-      const method = isObject(event.data) ? textField(event.data, "method") : "";
       if (isCountableProgressEvent(event)) {
         activityCount += 1;
         workActivityCount += 1;
         progressChanged = true;
       }
       await flushRunProgress(event.observedAt || new Date().toISOString());
-      if (method === "approval/resolved" && projectedStatus === "waiting_for_approval") {
-        projectedStatus = "running";
-        if (taskRef) await updateDoc(taskRef, { status: "running", approval: deleteField(), updatedAt: serverTimestamp() });
-        await updateDoc(chatRef, {
-          activeRun: { id: runId, status: "running", startedAt, activityCount, workActivityCount, lastSequence, lastActivityAt: event.observedAt || new Date().toISOString() },
-        });
-        lastProgressWriteAt = Date.now();
-        progressChanged = false;
-      }
       continue;
     }
-    if (event.event === "approval") {
-      projectedStatus = "waiting_for_approval";
-      const approval = isObject(event.data) ? {
-        runId,
-        requestId: textField(event.data, "requestId"),
-        reason: textField(event.data, "reason"),
-        command: textField(event.data, "command"),
-      } : { runId, requestId: "", reason: "", command: "" };
-      if (taskRef) await updateDoc(taskRef, { status: "waiting_for_approval", approval, updatedAt: serverTimestamp() });
-      await updateDoc(chatRef, {
-        activeRun: { id: runId, status: "waiting_for_approval", startedAt, activityCount, workActivityCount, lastSequence, lastActivityAt: event.observedAt || new Date().toISOString() },
-      });
-      lastProgressWriteAt = Date.now();
-      progressChanged = false;
-    } else if (event.event === "done") {
+    if (event.event === "done") {
       const status = isObject(event.data) ? textField(event.data, "status") : "";
       terminalStatus = status === "cancelled" ? "cancelled" : status === "failed" ? "failed" : "completed";
     } else if (event.event === "error") {
       terminalStatus = "failed";
     }
   }
+  const taskRef = relay.taskRef;
   await Promise.all([
     ...(taskRef ? [updateDoc(taskRef, { status: terminalStatus, approval: deleteField(), completedAt: serverTimestamp(), updatedAt: serverTimestamp() })] : []),
-    updateDoc(chatRef, {
+    ...(ownsChat() ? [updateDoc(chatRef, {
       activeRun: deleteField(),
       lastRunStatus: terminalStatus,
       lastRun: { id: runId, status: terminalStatus, startedAt, completedAt: new Date().toISOString(), activityCount, workActivityCount, lastSequence },
       lastRunProgress: deleteField(),
-    }),
+    })] : []),
   ]);
 }
 
@@ -369,11 +391,8 @@ function reconcileDesktopRunWatchers(projects: CatalogProject[]): void {
   for (const project of projects) {
     for (const chat of project.chats) {
       const runId = chat.activeRunId || "";
-      if (!runId || relayedRunIds.has(runId) || desktopRunWatchers.has(runId)) continue;
-      const watcher = relayRun(undefined, project.id, chat.id, runId, chat.activeRunEventSequence ?? 0)
-        .catch(reportBackgroundError)
-        .finally(() => desktopRunWatchers.delete(runId));
-      desktopRunWatchers.set(runId, watcher);
+      if (!runId || relayedRunIds.has(runId) || runRelays.has(runId)) continue;
+      void trackRun(undefined, project.id, chat.id, runId, chat.activeRunEventSequence ?? 0).catch(reportBackgroundError);
     }
   }
 }

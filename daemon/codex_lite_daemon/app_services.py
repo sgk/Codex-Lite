@@ -780,6 +780,7 @@ class AppServerActiveRun:
     lease_released: bool = False
     replacing_idle_turn: bool = False
     steer_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    approval_control_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     instruction_revision: int = 0
     notification_queue: asyncio.Queue[AppServerNotification] | None = field(default=None, repr=False)
     pending_approvals: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -1602,6 +1603,10 @@ class AppServerRunService:
         run = self.runs.get(run_id)
         if run is None:
             raise AppError("cancel_failed", "Run is not active.", 409)
+        async with run.approval_control_lock:
+            return await self._cancel_run_reserved(run_id, run)
+
+    async def _cancel_run_reserved(self, run_id: str, run: AppServerActiveRun) -> dict:
         if run.status == "queued":
             self._cancel_requested_submissions.add(run_id)
             await self.events.publish(run_id, "status", {"status": "queued", "cancelRequested": True})
@@ -1866,7 +1871,13 @@ class AppServerRunService:
 
     async def resolve_approval(self, run_id: str, request_id: str, decision: str) -> dict:
         run = self.runs.get(run_id)
-        if run is None or run.status != "running":
+        if run is None:
+            raise AppError("approval_failed", "Run is not active.", 409)
+        async with run.approval_control_lock:
+            return await self._resolve_approval_reserved(run_id, run, request_id, decision)
+
+    async def _resolve_approval_reserved(self, run_id: str, run: AppServerActiveRun, request_id: str, decision: str) -> dict:
+        if run.status != "running":
             raise AppError("approval_failed", "Run is not active.", 409)
         approval = run.pending_approvals.get(request_id)
         if approval is None:

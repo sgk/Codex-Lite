@@ -99,6 +99,18 @@ export function approvalSummary(reason: string, command: string): string {
   return details.length ? details.join(" / ") : "この操作の承認が必要です。";
 }
 
+export function webRunApproval(runId: string, status: string, value: unknown) {
+  if (!runId || status !== "waiting_for_approval" || typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  const approval = value as Record<string, unknown>;
+  if (typeof approval.requestId !== "string" || !approval.requestId || (approval.runId !== undefined && approval.runId !== runId)) return undefined;
+  const allows = (decision: string) => !Array.isArray(approval.availableDecisions) || approval.availableDecisions.includes(decision);
+  return {
+    runId, requestId: approval.requestId,
+    summary: approvalSummary(typeof approval.reason === "string" ? approval.reason : "", typeof approval.command === "string" ? approval.command : ""),
+    canApprove: allows("accept"), canDecline: allows("decline"),
+  };
+}
+
 export function permissionModeForSettings(permissionProfile: string, approvalsReviewer: string): "ask-for-approval" | "approve-for-me" | "full-access" {
   if (permissionProfile === ":danger-full-access") return "full-access";
   return approvalsReviewer === "auto_review" ? "approve-for-me" : "ask-for-approval";

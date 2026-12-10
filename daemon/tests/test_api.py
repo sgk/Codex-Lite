@@ -3625,7 +3625,7 @@ async def test_run_terminal_paths_release_thread_and_queue(linux_tmp_path: Path,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("resolution", ["accept", "provider", "stop"])
+@pytest.mark.parametrize("resolution", ["accept", "decline", "provider", "stop"])
 async def test_app_server_command_approval_is_streamed_and_resolved(linux_tmp_path: Path, resolution: str) -> None:
     project_dir = linux_tmp_path / "project"
     project_dir.mkdir()
@@ -3677,15 +3677,55 @@ async def test_app_server_command_approval_is_streamed_and_resolved(linux_tmp_pa
     run_id = result["runId"]
     pending = runs.get_run(run_id)
     assert pending["pendingApprovals"][0]["availableDecisions"] == ["accept", "decline", "cancel"]
-    if resolution == "accept":
-        resolved = await runs.resolve_approval(run_id, "71", "accept")
+    gateway = RemoteGateway(db, projects, chats, threads, SimpleNamespace(), runs, make_runtime_settings(), transcripts, True)
+
+    async def web_decision(decision):
+        return await gateway.execute("web-decision", "resolve_approval", {"runId": run_id, "requestId": "71", "decision": decision})
+
+    if resolution in {"accept", "decline"}:
+        original_respond = app_server.respond_server_request
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def delayed_respond(request_id, decision):
+            entered.set()
+            await release.wait()
+            await original_respond(request_id, decision)
+
+        app_server.respond_server_request = delayed_respond
+        first = asyncio.create_task(runs.resolve_approval(run_id, "71", "accept") if resolution == "accept" else web_decision("decline"))
+        await asyncio.wait_for(entered.wait(), 2)
+        second = asyncio.create_task(web_decision("decline") if resolution == "accept" else runs.resolve_approval(run_id, "71", "accept"))
+        await asyncio.sleep(0)
+        release.set()
+        resolved = await asyncio.wait_for(first, 2)
+        with pytest.raises(AppError) as duplicate:
+            await asyncio.wait_for(second, 2)
+        assert duplicate.value.code == "approval_not_found"
         assert resolved["status"] == "running" and resolved["eventSequence"] > pending["eventSequence"]
-        assert app_server.server_responses == [(71, {"decision": "accept"})]
+        assert app_server.server_responses == [(71, {"decision": resolution})]
     elif resolution == "provider":
         await app_server.subscribers[-1].put(AppServerNotification("serverRequest/resolved", {"threadId": "thread_1", "requestId": 71}))
         assert app_server.server_responses == []
     else:
-        await runs.cancel_run(run_id)
+        original_request = app_server.request
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def delayed_request(method, params):
+            if method == "turn/interrupt":
+                entered.set()
+                await release.wait()
+            return await original_request(method, params)
+
+        app_server.request = delayed_request
+        stopping = asyncio.create_task(gateway.execute("web-stop", "cancel_run", {"runId": run_id}))
+        await asyncio.wait_for(entered.wait(), 2)
+        late_decision = asyncio.create_task(runs.resolve_approval(run_id, "71", "accept"))
+        await asyncio.sleep(0)
+        release.set()
+        await asyncio.wait_for(stopping, 2)
+        with pytest.raises(AppError) as too_late:
+            await asyncio.wait_for(late_decision, 2)
+        assert too_late.value.code == "approval_failed"
         assert app_server.server_responses == []
         assert ("turn/interrupt", {"threadId": "thread_1", "turnId": "turn_1"}) in app_server.requests
 

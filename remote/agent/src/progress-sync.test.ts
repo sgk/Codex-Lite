@@ -1,6 +1,21 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { isCountableProgressEvent, shouldRelayAcceptedRun } from "./progress-sync.js";
+import { isCountableProgressEvent, RunApprovalProjection, shouldRelayAcceptedRun } from "./progress-sync.js";
+
+test("既に待っている承認を復元し、解決されたIDだけを消す", () => {
+  const approval = (requestId: string) => ({ requestId, reason: "確認", command: "git status", availableDecisions: ["accept", "cancel"] });
+  const projection = new RunApprovalProjection({ status: "running", eventSequence: 7, pendingApprovals: [approval("one")] });
+  assert.deepEqual(projection.current, { requestId: "one", reason: "確認", command: "git status", availableDecisions: ["accept"] });
+  assert.equal(projection.apply({ sequence: 6, event: "approval", data: approval("old") }), false);
+  assert.equal(projection.apply({ sequence: 8, event: "approval", data: approval("two") }), true);
+  assert.equal(projection.size, 2);
+  assert.equal(projection.apply({ sequence: 9, event: "progress", data: { method: "approval/resolved", requestId: "one" } }), true);
+  assert.equal(projection.current?.requestId, "two");
+  assert.equal(projection.apply({ sequence: 10, event: "progress", data: { method: "serverRequest/resolved", requestId: "two" } }), true);
+  assert.equal(projection.current, undefined);
+  assert.equal(projection.apply({ sequence: 8, event: "approval", data: approval("two") }), false);
+  assert.equal(projection.size, 0);
+});
 
 test("終了境界の追加指示で新しいRunが始まればWebへ実行状態を中継する", () => {
   assert.equal(shouldRelayAcceptedRun("steer_run", "next", "finished"), true);

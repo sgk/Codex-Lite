@@ -193,6 +193,7 @@ input:focus, textarea:focus { border-color: #84adff; box-shadow: 0 0 0 3px #dbea
 .run-progress-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .run-progress-main button { flex: 0 0 auto; padding: 5px 10px; font-size: 11px; }
 .approval-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; margin-top: 8px; color: #667085; }
+.approval-actions span { max-width: 100%; overflow-wrap: anywhere; white-space: pre-wrap; }
 .approval-actions button { padding: 5px 10px; font-size: 11px; }
 #error { margin-top: 12px; color: #b42318; white-space: pre-wrap; }
 @media (max-width: 760px) {

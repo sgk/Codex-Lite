@@ -5,6 +5,46 @@ export function shouldRelayAcceptedRun(operation: string, runId: string, previou
     || (operation === "steer_run" && runId !== previousRunId)));
 }
 
+export class RunApprovalProjection {
+  private readonly pending = new Map<string, { requestId: string; reason: string; command: string; availableDecisions?: string[] }>();
+  private sequence: number;
+
+  constructor(snapshot: Record<string, unknown>) {
+    this.sequence = typeof snapshot.eventSequence === "number" ? snapshot.eventSequence : 0;
+    if (snapshot.status === "running" && Array.isArray(snapshot.pendingApprovals)) {
+      for (const entry of snapshot.pendingApprovals) this.add(entry);
+    }
+  }
+
+  get current() { return this.pending.values().next().value; }
+  get size(): number { return this.pending.size; }
+
+  apply(event: SseEvent): boolean {
+    if (event.sequence <= this.sequence || !isObject(event.data)) return false;
+    if (event.event === "approval") {
+      this.sequence = event.sequence;
+      return this.add(event.data);
+    }
+    if (event.event === "progress" && ["approval/resolved", "serverRequest/resolved"].includes(stringField(event.data, "method"))) {
+      this.sequence = event.sequence;
+      return this.pending.delete(stringField(event.data, "requestId"));
+    }
+    return false;
+  }
+
+  private add(value: unknown): boolean {
+    if (!isObject(value)) return false;
+    const requestId = stringField(value, "requestId");
+    if (!requestId || this.pending.has(requestId)) return false;
+    const choices = value.availableDecisions;
+    this.pending.set(requestId, {
+      requestId, reason: stringField(value, "reason"), command: stringField(value, "command"),
+      ...(Array.isArray(choices) && choices.length ? { availableDecisions: choices.filter((choice): choice is string => choice === "accept" || choice === "decline") } : {}),
+    });
+    return true;
+  }
+}
+
 export function isCountableProgressEvent(event: SseEvent): boolean {
   if (event.event !== "progress" || !isObject(event.data)) return false;
   const method = stringField(event.data, "method");

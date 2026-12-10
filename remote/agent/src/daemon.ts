@@ -45,6 +45,10 @@ export class LocalDaemon {
     return Number.isInteger(result.revision) ? result.revision : afterRevision;
   }
 
+  async runState(runId: string): Promise<Record<string, unknown>> {
+    return await this.json(`/runs/${encodeURIComponent(runId)}`, { signal: AbortSignal.timeout(8000) });
+  }
+
   async execute(taskId: string, operation: string, payload: unknown): Promise<Record<string, unknown>> {
     return await this.json(`/remote/v1/tasks/${encodeURIComponent(taskId)}/execute`, {
       method: "POST",
