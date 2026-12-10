@@ -104,6 +104,8 @@ npm --prefix remote run build:agent
 make debug-build
 ```
 
+このプロジェクトで「デプロイ」は、上記のデスクトップ版と同梱コンポーネントの更新・再起動に加えて、公開中のウェブ版から差分があるときの [Firebase Hosting更新](remote/README.md#firebaseの準備人間によるログインが必要) までを指します。未公開のウェブ変更がなければHostingは更新しません。
+
 ビルド成果物と実行用ファイルは次の別々のディレクトリを使います。
 
 ```text
