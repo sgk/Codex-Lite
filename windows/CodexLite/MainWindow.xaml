@@ -1088,12 +1088,12 @@
                         </Grid.ColumnDefinitions>
                         <WrapPanel Grid.Column="0">
                           <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
-                            <TextBlock Text="承認" FontSize="11" VerticalAlignment="Center" Foreground="#666" Margin="0,0,4,0"/>
-                            <ComboBox x:Name="NewChatPermissionModeBox" Width="104" Height="24" FontSize="11" Margin="0,0,8,0" ItemContainerStyle="{StaticResource ChatRuntimeChoiceItem}" ToolTip="Codexの権限モード" SelectionChanged="ChatRuntimeSetting_Changed"/>
-                          </StackPanel>
-                          <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
                             <TextBlock Text="プロバイダ" FontSize="11" VerticalAlignment="Center" Foreground="#666" Margin="0,0,4,0"/>
                             <ComboBox x:Name="NewChatProviderBox" Width="115" Height="24" FontSize="11" Margin="0,0,8,0" SelectionChanged="ChatRuntimeSetting_Changed" AutomationProperties.Name="プロバイダ"/>
+                          </StackPanel>
+                          <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
+                            <TextBlock Text="承認" FontSize="11" VerticalAlignment="Center" Foreground="#666" Margin="0,0,4,0"/>
+                            <ComboBox x:Name="NewChatPermissionModeBox" Width="104" Height="24" FontSize="11" Margin="0,0,8,0" ItemContainerStyle="{StaticResource ChatRuntimeChoiceItem}" ToolTip="Codexの権限モード" SelectionChanged="ChatRuntimeSetting_Changed"/>
                           </StackPanel>
                           <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
                             <TextBlock Text="モデル" FontSize="11" VerticalAlignment="Center" Foreground="#666" Margin="0,0,4,0"/>
@@ -1546,12 +1546,12 @@
                             </Grid.ColumnDefinitions>
                             <WrapPanel Grid.Column="0">
                               <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
-                                <TextBlock Text="承認" FontSize="11" VerticalAlignment="Center" Foreground="#666" Margin="0,0,4,0"/>
-                                <ComboBox x:Name="ChatPermissionModeBox" Width="104" Height="24" FontSize="11" Margin="0,0,8,0" ItemContainerStyle="{StaticResource ChatRuntimeChoiceItem}" ToolTip="Codexの権限モード" SelectionChanged="ChatRuntimeSetting_Changed"/>
-                              </StackPanel>
-                              <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
                                 <TextBlock Text="プロバイダ" FontSize="11" VerticalAlignment="Center" Foreground="#666" Margin="0,0,4,0"/>
                                 <ComboBox x:Name="ChatProviderBox" Width="115" Height="24" FontSize="11" Margin="0,0,8,0" SelectionChanged="ChatRuntimeSetting_Changed" AutomationProperties.Name="プロバイダ"/>
+                              </StackPanel>
+                              <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
+                                <TextBlock Text="承認" FontSize="11" VerticalAlignment="Center" Foreground="#666" Margin="0,0,4,0"/>
+                                <ComboBox x:Name="ChatPermissionModeBox" Width="104" Height="24" FontSize="11" Margin="0,0,8,0" ItemContainerStyle="{StaticResource ChatRuntimeChoiceItem}" ToolTip="Codexの権限モード" SelectionChanged="ChatRuntimeSetting_Changed"/>
                               </StackPanel>
                               <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
                                 <TextBlock Text="モデル" FontSize="11" VerticalAlignment="Center" Foreground="#666" Margin="0,0,4,0"/>
