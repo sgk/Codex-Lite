@@ -22,6 +22,8 @@ _TOKEN_FIELDS = (
     "totalTokens",
 )
 _RESET_JITTER = timedelta(seconds=5)
+OPENCODE_USAGE_DAYS = 14
+OPENCODE_USAGE_RETENTION_DAYS = 30
 
 
 class UsageTrackingService:
@@ -29,6 +31,62 @@ class UsageTrackingService:
 
     def __init__(self, db: Database) -> None:
         self.db = db
+
+    def record_opencode_usage(self, chat_id: str, thread_id: str, samples: list[dict[str, Any]]) -> None:
+        project = self.db.fetchone("SELECT project_id FROM chats WHERE id = ?", (chat_id,))
+        if project is None:
+            return
+        rows = []
+        for sample in samples:
+            tokens = sample.get("tokens")
+            message_id = sample.get("id")
+            completed = sample.get("completedAtMs")
+            if not isinstance(tokens, dict) or not isinstance(message_id, str) or not message_id.startswith("msg_"):
+                continue
+            if not isinstance(completed, (int, float)) or not 0 < completed < 253402300799000:
+                continue
+            recorded = _format_time(datetime.fromtimestamp(completed / 1000, tz=timezone.utc))
+            cache = tokens.get("cache")
+            if not isinstance(cache, dict):
+                continue
+            parts = [tokens.get(key) for key in ("input", "output", "reasoning")] + [cache.get(key) for key in ("read", "write")]
+            if any(not isinstance(value, (int, float)) or isinstance(value, bool) or not 0 <= value <= 10**12 or int(value) != value for value in parts):
+                continue
+            cost = sample.get("cost")
+            if not isinstance(cost, (int, float)) or isinstance(cost, bool) or not 0 <= cost <= 10**9:
+                cost = None
+            rows.append((project["project_id"], thread_id, message_id, recorded, sum(map(int, parts)), cost))
+        if rows:
+            self.db.executemany("""INSERT OR IGNORE INTO opencode_usage_samples
+                (project_id, thread_id, message_id, recorded_at, total_tokens, estimated_usd) VALUES (?, ?, ?, ?, ?, ?)""", rows)
+
+    def opencode_project_usage(self, project_id: str, now: datetime | None = None) -> dict[str, Any]:
+        today = (now or datetime.now(timezone.utc)).astimezone().date()
+        first_day = today - timedelta(days=OPENCODE_USAGE_DAYS - 1)
+        rows = self.db.fetchall("""SELECT date(recorded_at, 'localtime') AS day, SUM(total_tokens) AS tokens,
+                SUM(estimated_usd) AS cost, COUNT(estimated_usd) AS priced, COUNT(*) AS samples
+            FROM opencode_usage_samples
+            WHERE project_id = ? AND recorded_at >= ? AND date(recorded_at, 'localtime') BETWEEN ? AND ?
+            GROUP BY day ORDER BY day""", (project_id, (first_day - timedelta(days=1)).isoformat(), first_day.isoformat(), today.isoformat()))
+        by_day = {row["day"]: row for row in rows}
+        days = []
+        for index in range(OPENCODE_USAGE_DAYS):
+            day = (first_day + timedelta(days=index)).isoformat()
+            row = by_day.get(day)
+            days.append({"date": day, "tokens": row["tokens"] if row else None,
+                         "estimatedUsd": row["cost"] if row else None,
+                         "costComplete": row is not None and row["priced"] == row["samples"]})
+        recent = self.db.fetchone("""SELECT r.status, r.accepted_model, COALESCE(r.finished_at, r.started_at) AS observed_at
+            FROM chats c JOIN runs r ON c.id = r.chat_id
+            WHERE c.project_id = ? AND (r.provider = 'opencode' OR r.accepted_model LIKE 'opencode:%')
+                AND COALESCE(r.finished_at, r.started_at) IS NOT NULL
+            ORDER BY observed_at DESC, r.rowid DESC LIMIT 1""", (project_id,))
+        return {"days": days, "lastRun": ({"status": recent["status"], "model": recent["accepted_model"],
+            "observedAt": recent["observed_at"]} if recent else None)}
+
+    def prune_opencode_usage(self, now: datetime | None = None) -> None:
+        cutoff = (now or datetime.now(timezone.utc)) - timedelta(days=OPENCODE_USAGE_RETENTION_DAYS)
+        self.db.execute("DELETE FROM opencode_usage_samples WHERE recorded_at < ?", (_format_time(cutoff),))
 
     def record_thread_usage(
         self,

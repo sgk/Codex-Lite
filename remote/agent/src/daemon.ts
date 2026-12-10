@@ -57,15 +57,18 @@ export class LocalDaemon {
     const settingsPath = chatId
       ? `/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(chatId)}/settings`
       : "/settings";
-    const [settings, models] = await Promise.all([
+    const [settings, models, openCodeUsage] = await Promise.all([
       this.json<Record<string, unknown>>(settingsPath),
       this.json<Record<string, unknown>>("/models"),
+      chatId ? Promise.resolve(null) : this.json<Record<string, unknown>>(
+        `/projects/${encodeURIComponent(projectId)}/usage/opencode`, { signal: AbortSignal.timeout(10_000) },
+      ).catch(() => null), // Older daemons and local integration failures don't hide the other usage cards.
     ]);
     try {
       const usage = await this.json<Record<string, unknown>>("/usage/capacity", { signal: AbortSignal.timeout(15_000) });
-      return { settings, models, usage };
+      return { settings, models, usage, openCodeUsage };
     } catch (error) {
-      return { settings, models, usage: null, usageError: error instanceof Error ? error.message : String(error) };
+      return { settings, models, openCodeUsage, usage: null, usageError: error instanceof Error ? error.message : String(error) };
     }
   }
 

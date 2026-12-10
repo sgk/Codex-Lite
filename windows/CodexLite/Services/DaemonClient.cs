@@ -500,6 +500,9 @@ public sealed class DaemonClient
     public Task<UsageCapacityDto?> GetUsageCapacityAsync(CancellationToken cancellationToken = default) =>
         _http.GetFromJsonAsync<UsageCapacityDto>("/usage/capacity", JsonOptions, cancellationToken);
 
+    public Task<OpenCodeUsageDto?> GetOpenCodeUsageAsync(string projectId, CancellationToken cancellationToken = default) =>
+        _http.GetFromJsonAsync<OpenCodeUsageDto>($"/projects/{Uri.EscapeDataString(projectId)}/usage/opencode", JsonOptions, cancellationToken);
+
     public Task<List<ProjectDto>?> ImportProjectCandidatesAsync(IEnumerable<string> paths, CancellationToken cancellationToken = default) =>
         PostAsync<List<ProjectDto>>("/project-candidates/import", new { paths }, cancellationToken);
 

@@ -3349,6 +3349,7 @@ public partial class MainWindow : Window
         _usageCapacityCts = cts;
         var projectId = _selectedProject.Id;
         var modelRefreshTask = RefreshModelListAsync(cts.Token);
+        var openCodeRefreshTask = RefreshOpenCodeUsageAsync(projectId, cts.Token);
         var provider = CurrentUsageProvider();
         WritePerformanceLog("usage-refresh-start", $"projectId={LogText(projectId)} provider={LogText(provider)}");
         SetUsageProviderText(provider);
@@ -3365,7 +3366,7 @@ public partial class MainWindow : Window
         {
             var usage = await _client.GetUsageCapacityAsync(cts.Token);
             if (cts.IsCancellationRequested
-                || _selectedProject is null
+                || _selectedProject?.Id != projectId
                 || _selectedChat is not null
                 || CurrentUsageProvider() != provider)
             {
@@ -3439,6 +3440,7 @@ public partial class MainWindow : Window
         finally
         {
             await modelRefreshTask;
+            await openCodeRefreshTask;
             if (ReferenceEquals(_usageCapacityCts, cts))
             {
                 _usageCapacityCts = null;
@@ -3452,6 +3454,82 @@ public partial class MainWindow : Window
                 _ = RefreshUsageCapacityAsync();
             }
         }
+    }
+
+    private async Task RefreshOpenCodeUsageAsync(string projectId, CancellationToken cancellationToken)
+    {
+        SetOpenCodeUsage(null, "取得中…");
+        try
+        {
+            var usage = await _client.GetOpenCodeUsageAsync(projectId, cancellationToken);
+            if (!cancellationToken.IsCancellationRequested && _selectedProject?.Id == projectId && _selectedChat is null)
+                SetOpenCodeUsage(usage, "取得不可");
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or System.Net.Http.HttpRequestException or JsonException or IOException)
+        {
+            if (_selectedProject?.Id == projectId && _selectedChat is null && !_usageRefreshPending && !_isClosing)
+                SetOpenCodeUsage(null, "取得不可");
+        }
+    }
+
+    private void SetOpenCodeUsage(OpenCodeUsageDto? usage, string emptyStatus)
+    {
+        OpenCodeUsageStatus.Text = usage switch
+        {
+            null => emptyStatus,
+            { Installed: false } => "OpenCode：未導入",
+            { ApiKeyConfigured: true } => "OpenAI APIキー認証：設定済み",
+            { ApiKeyConfigured: false } => "OpenAI APIキー認証：未設定",
+            _ => "OpenAI APIキー認証：確認不可",
+        };
+        if (!string.IsNullOrEmpty(usage?.SelectedModel))
+            OpenCodeUsageStatus.Text += $"  ｜  選択中：{usage.SelectedModel}";
+        OpenCodeUsageLastRun.Text = usage?.LastRun is { } run
+            ? $"最終実行：{OpenCodeRunStatus(run.Status)}  {run.Model?.Replace("opencode:", "")}  {ParseUsageTime(run.ObservedAt)?.ToLocalTime():MM/dd HH:mm}"
+            : "";
+        OpenCodeUsageLastRun.Visibility = usage?.LastRun is null ? Visibility.Collapsed : Visibility.Visible;
+
+        var days = usage?.Days ?? [];
+        var observed = days.Where(day => day.Tokens.HasValue).ToArray();
+        OpenCodeUsageSummary.Text = observed.Length == 0 ? "直近14日：記録なし" :
+            $"直近14日：{observed.Sum(day => day.Tokens ?? 0):N0} tokens  ｜  推定費用 {FormatOpenCodeCost(observed.Any(day => day.EstimatedUsd.HasValue) ? observed.Sum(day => day.EstimatedUsd ?? 0) : null)}" +
+            (observed.Any(day => !day.CostComplete) ? "（費用未取得分あり）" : "");
+        OpenCodeUsageCharts.Visibility = observed.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+        OpenCodeTokenBars.Children.Clear();
+        OpenCodeCostBars.Children.Clear();
+        if (observed.Length == 0) return;
+        OpenCodeUsageDates.Text = $"{days[0].Date} ～ {days[^1].Date}（WSLの日付・記録した応答のみ）";
+        DrawOpenCodeUsageBars(OpenCodeTokenBars, days, day => day.Tokens, day => day.Tokens is long count ? $"{count:N0} tokens" : "記録なし", Color.FromRgb(53, 109, 173));
+        DrawOpenCodeUsageBars(OpenCodeCostBars, days, day => day.EstimatedUsd, day => FormatOpenCodeCost(day.EstimatedUsd) + (day.Tokens.HasValue && !day.CostComplete ? "（費用未取得分あり）" : ""), Color.FromRgb(22, 127, 102));
+    }
+
+    private static void DrawOpenCodeUsageBars(System.Windows.Controls.Panel panel, IReadOnlyList<OpenCodeUsageDayDto> days, Func<OpenCodeUsageDayDto, double?> value, Func<OpenCodeUsageDayDto, string> label, Color color)
+    {
+        var peak = days.Max(day => value(day) ?? 0);
+        var fill = new SolidColorBrush(color);
+        foreach (var day in days)
+        {
+            var amount = value(day);
+            var slot = new Grid { Background = System.Windows.Media.Brushes.Transparent, ToolTip = $"{day.Date}：{label(day)}" };
+            if (amount.HasValue)
+                slot.Children.Add(new Border { Margin = new Thickness(1, 0, 1, 0), Background = fill, VerticalAlignment = VerticalAlignment.Bottom,
+                    Height = peak > 0 ? Math.Max(1, 36 * amount.Value / peak) : 1 });
+            panel.Children.Add(slot);
+        }
+    }
+
+    private static string FormatOpenCodeCost(double? value) => value is double cost
+        ? (cost is > 0 and < 0.0001 ? "< $0.0001" : $"${cost:0.00##}") : "未取得";
+
+    private static string OpenCodeRunStatus(string status) => status switch
+    {
+        "succeeded" => "成功", "failed" => "失敗", "running" => "実行中", "cancelled" => "停止", _ => "不明",
+    };
+
+    private void OpenApiCredits_Click(object sender, RoutedEventArgs e)
+    {
+        try { StartShell("https://platform.openai.com/settings/organization/billing/credit-grants", ""); }
+        catch (Win32Exception ex) { StatusText.Text = $"ブラウザーを開けませんでした: {ShortError(ex)}"; }
     }
 
     private async void RefreshUsage_Click(object sender, RoutedEventArgs e)
@@ -3494,6 +3572,7 @@ public partial class MainWindow : Window
         SetUsageCapacityText("未取得", "未取得");
         SetUsageBalanceText("未取得", "未取得", "");
         ApplyUsageBreakdown(null);
+        SetOpenCodeUsage(null, "未取得");
     }
 
     private void ApplyUsageBreakdown(UsageBreakdownDto? breakdown)

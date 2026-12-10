@@ -64,6 +64,27 @@ def usage(last_total: int, thread_total: int, *, input_tokens: int = 0, output_t
     }
 
 
+def test_opencode_usage_is_project_scoped_idempotent_and_distinguishes_unknown_cost(tmp_path) -> None:
+    db, tracker = create_tracker(tmp_path)
+    now = datetime(2026, 9, 21, 12, tzinfo=timezone.utc)
+    tokens = {"input": 500, "output": 50, "reasoning": 17, "cache": {"read": 30, "write": 3}}
+    sample = {"id": "msg_visible", "completedAtMs": now.timestamp() * 1000, "tokens": tokens, "cost": 0.0123}
+    tracker.record_opencode_usage("chat-a", "ses_a", [sample, sample, sample | {"id": "msg_cost_unknown", "cost": None}])
+    tracker.record_opencode_usage("chat-b", "ses_b", [sample | {"cost": 1.0}])
+    tracker.record_opencode_usage("chat-a", "ses_a", [sample | {"id": "msg_old", "completedAtMs": (now - timedelta(days=35)).timestamp() * 1000}])
+    tracker.record_opencode_usage("chat-a", "ses_a", [sample | {"id": "msg_invalid", "tokens": tokens | {"output": float("inf")}}])
+    db.execute("UPDATE runs SET accepted_model='opencode:test', status='failed', finished_at=? WHERE id='run-a'", (iso(now),))
+    series = tracker.opencode_project_usage("project-a", now)
+    assert len(series["days"]) == 14
+    assert series["days"][-2]["tokens"] is None
+    assert series["days"][-1] == {"date": now.astimezone().date().isoformat(), "tokens": 1200, "estimatedUsd": 0.0123, "costComplete": False}
+    assert series["lastRun"] == {"status": "failed", "model": "opencode:test", "observedAt": iso(now)}
+    assert tracker.opencode_project_usage("project-b", now)["days"][-1]["estimatedUsd"] == 1.0
+    tracker.prune_opencode_usage(now)
+    assert db.fetchone("SELECT COUNT(*) AS n FROM opencode_usage_samples")["n"] == 3
+    db.close()
+
+
 def test_usage_samples_are_deduplicated_and_grouped_by_current_windows(tmp_path) -> None:
     db, tracker = create_tracker(tmp_path)
     now = datetime(2026, 9, 21, 12, tzinfo=timezone.utc)

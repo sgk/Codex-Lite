@@ -70,6 +70,7 @@ const elements = {
   conversationBody: byId<HTMLElement>("conversation-body"), history: byId<HTMLElement>("history"), sendQueue: byId<HTMLElement>("send-queue"), error: byId<HTMLElement>("error"), runProgress: byId<HTMLElement>("run-progress"), runProgressText: byId<HTMLElement>("run-progress-text"), cancelRun: byId<HTMLButtonElement>("cancel-run"), approvalActions: byId<HTMLElement>("approval-actions"), approvalSummary: byId<HTMLElement>("approval-summary"),
   usagePanel: byId<HTMLElement>("usage-panel"), usageRefresh: byId<HTMLButtonElement>("usage-refresh"), usageProvider: byId<HTMLElement>("usage-provider"), usageFiveText: byId<HTMLElement>("usage-five-text"), usageWeekText: byId<HTMLElement>("usage-week-text"), usageCredits: byId<HTMLElement>("usage-credits"), usageFiveBar: byId<HTMLElement>("usage-five-bar"), usageWeekBar: byId<HTMLElement>("usage-week-bar"), usageFiveStart: byId<HTMLElement>("usage-five-start"), usageFiveEnd: byId<HTMLElement>("usage-five-end"), usageWeekStart: byId<HTMLElement>("usage-week-start"), usageWeekEnd: byId<HTMLElement>("usage-week-end"),
   usageFiveTokens: byId<HTMLElement>("usage-five-tokens"), usageWeekTokens: byId<HTMLElement>("usage-week-tokens"), usageFiveProjects: byId<HTMLOListElement>("usage-five-projects"), usageWeekProjects: byId<HTMLOListElement>("usage-week-projects"),
+  openCodeUsageStatus: byId<HTMLElement>("opencode-usage-status"), openCodeUsageLastRun: byId<HTMLElement>("opencode-usage-last-run"), openCodeUsageSummary: byId<HTMLElement>("opencode-usage-summary"), openCodeUsageCharts: byId<HTMLElement>("opencode-usage-charts"), openCodeUsageTokens: byId<HTMLElement>("opencode-usage-tokens"), openCodeUsageCost: byId<HTMLElement>("opencode-usage-cost"), openCodeUsageDates: byId<HTMLElement>("opencode-usage-dates"),
   sidebar: document.querySelector<HTMLElement>(".sidebar")!, treeMenu: byId<HTMLButtonElement>("tree-menu"), sidebarBackdrop: byId<HTMLButtonElement>("sidebar-backdrop"),
   projectTree: byId<HTMLElement>("project-tree"), treeEmpty: byId<HTMLElement>("tree-empty"), breadcrumb: byId<HTMLElement>("breadcrumb"), conversationTitle: byId<HTMLElement>("conversation-title"), conversationStatus: byId<HTMLElement>("conversation-status"),
   approve: byId<HTMLButtonElement>("approve"), decline: byId<HTMLButtonElement>("decline"),
@@ -1717,6 +1718,7 @@ async function refreshRuntime(force = false): Promise<void> {
   const key = runtimeSelectionKey();
   if (!force && runtimeKey === key) return;
   runtimeKey = key;
+  applyOpenCodeUsage(undefined, "取得中…");
   elements.runtimeLoading.hidden = false;
   elements.usageRefresh.disabled = true;
   elements.model.disabled = true;
@@ -1736,6 +1738,7 @@ async function refreshRuntime(force = false): Promise<void> {
     if (runtimeKey === key) {
       runtimeKey = "";
       runtimeReadyKey = "";
+      applyOpenCodeUsage(undefined, "取得不可");
       showError(error);
     }
   } finally {
@@ -1794,6 +1797,7 @@ function applyRuntime(result: Record<string, unknown>): void {
   updateReasoningOptions(text(settings.reasoningEffort));
   runtimeApplying = false;
   applyUsage(isObject(result.usage) ? result.usage : undefined, text(result.usageError));
+  applyOpenCodeUsage(isObject(result.openCodeUsage) ? result.openCodeUsage : undefined, "取得不可");
 }
 
 function updateReasoningOptions(selected = ""): void {
@@ -1854,6 +1858,53 @@ function applyUsage(usage: Record<string, unknown> | undefined, error: string): 
   elements.usageCredits.textContent = isDeepSeek
     ? deepSeekBalanceLabel(deepSeekBalance)
     : credits ? remainingChargeLabel(credits) : error ? "取得不可" : "未取得";
+}
+
+function applyOpenCodeUsage(usage: Record<string, unknown> | undefined, emptyStatus: string): void {
+  const auth = !usage ? emptyStatus : usage.installed === false ? "OpenCode：未導入"
+    : usage.apiKeyConfigured === true ? "OpenAI APIキー認証：設定済み"
+    : usage.apiKeyConfigured === false ? "OpenAI APIキー認証：未設定" : "OpenAI APIキー認証：確認不可";
+  elements.openCodeUsageStatus.textContent = auth + (text(usage?.selectedModel) ? `  ｜  選択中：${text(usage?.selectedModel)}` : "");
+  const last = isObject(usage?.lastRun) ? usage.lastRun : undefined;
+  const states: Record<string, string> = { succeeded: "成功", failed: "失敗", running: "実行中", cancelled: "停止" };
+  const observedAt = Date.parse(text(last?.observedAt));
+  const observedLabel = Number.isFinite(observedAt) ? new Intl.DateTimeFormat("ja-JP", { dateStyle: "short", timeStyle: "short" }).format(observedAt) : "";
+  elements.openCodeUsageLastRun.hidden = !last;
+  elements.openCodeUsageLastRun.textContent = last ? `最終実行：${states[text(last.status)] ?? "不明"}  ${modelName(text(last.model))}  ${observedLabel}` : "";
+  const days = Array.isArray(usage?.days) ? usage.days.filter(isObject).slice(-14) : [];
+  const observed = days.filter((day) => openCodeMetric(day.tokens) !== undefined);
+  const priced = observed.map((day) => openCodeMetric(day.estimatedUsd)).filter((value): value is number => value !== undefined);
+  elements.openCodeUsageSummary.textContent = observed.length === 0 ? "直近14日：記録なし"
+    : `直近14日：${observed.reduce((sum, day) => sum + (openCodeMetric(day.tokens) ?? 0), 0).toLocaleString("ja-JP")} tokens  ｜  推定費用 ${formatOpenCodeCost(priced.length ? priced.reduce((a, b) => a + b, 0) : undefined)}`
+      + (observed.some((day) => day.costComplete !== true) ? "（費用未取得分あり）" : "");
+  elements.openCodeUsageCharts.hidden = observed.length === 0;
+  elements.openCodeUsageDates.textContent = days.length ? `${text(days[0].date)} ～ ${text(days[days.length - 1].date)}（WSLの日付・記録した応答のみ）` : "";
+  renderOpenCodeBars(elements.openCodeUsageTokens, days, "tokens", (value) => value === undefined ? "記録なし" : `${value.toLocaleString("ja-JP")} tokens`);
+  renderOpenCodeBars(elements.openCodeUsageCost, days, "estimatedUsd", formatOpenCodeCost);
+}
+
+function openCodeMetric(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function formatOpenCodeCost(value: number | undefined): string {
+  return value === undefined ? "未取得" : value > 0 && value < 0.0001 ? "< $0.0001"
+    : value.toLocaleString("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 4 });
+}
+
+function renderOpenCodeBars(container: HTMLElement, days: Record<string, unknown>[], key: string, label: (value: number | undefined) => string): void {
+  const peak = Math.max(0, ...days.map((day) => openCodeMetric(day[key]) ?? 0));
+  container.replaceChildren(...days.map((day) => {
+    const slot = document.createElement("div");
+    const value = openCodeMetric(day[key]);
+    slot.title = `${text(day.date)}：${label(value)}` + (key === "estimatedUsd" && openCodeMetric(day.tokens) !== undefined && day.costComplete !== true ? "（費用未取得分あり）" : "");
+    if (value !== undefined) {
+      const bar = document.createElement("i");
+      bar.style.height = peak > 0 ? `max(1px, ${100 * value / peak}%)` : "1px";
+      slot.append(bar);
+    }
+    return slot;
+  }));
 }
 
 function applyUsageBreakdownWindow(total: HTMLElement, projects: HTMLOListElement, window: Record<string, unknown> | undefined): void {

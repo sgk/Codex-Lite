@@ -94,6 +94,9 @@ class OpenCodeClient:
                         raise ValueError("invalid server handshake")
                     self._http = httpx.AsyncClient(base_url=url[1], auth=("opencode", password[1]), trust_env=False, timeout=15)
                     await self._call("GET", "/api/info")
+            except asyncio.CancelledError:
+                await self._close()
+                raise
             except (OSError, ValueError, TimeoutError, AppError) as exc:
                 await self._close()
                 raise AppError("opencode_start_failed", f"OpenCode v2のローカルサーバーを開始できませんでした（{type(exc).__name__}）。", 503) from None
@@ -247,6 +250,14 @@ class OpenCodeClient:
         p = params or {}
         sid = str(p.get("threadId") or "")
         path = "/api/session/" + quote(sid, safe="")
+        if method == "opencode/usage-status":
+            try:
+                await self._require_key(p["cwd"])
+            except AppError as exc:
+                if exc.code == "opencode_api_key_required":
+                    return {"apiKeyConfigured": False}
+                raise
+            return {"apiKeyConfigured": True}
         if method == "model/list":
             await self._require_key()
             models = (await self._call("GET", "/api/model")).get("data", [])
@@ -402,6 +413,7 @@ class OpenCodeClient:
         pending: set[str] = set()
         displayed: set[str] = set()
         in_progress: set[str] = set()
+        reported_usage: set[str] = set()
         try:
             while True:
                 latest = turn.latest
@@ -427,8 +439,13 @@ class OpenCodeClient:
                 found, replies, user_ids = await self._visible_replies(path, tid)
                 if latest != turn.latest:
                     continue
+                usage = []
                 for reply in replies:
                     item_id = reply["id"]
+                    completed = (reply.get("time") or {}).get("completed")
+                    if completed and item_id not in reported_usage and isinstance(reply.get("tokens"), dict):
+                        reported_usage.add(item_id)
+                        usage.append({"id": item_id, "completedAtMs": completed, "tokens": reply["tokens"], "cost": reply.get("cost")})
                     content = reply.get("content", [])
                     text = "\n".join(p["text"] for p in content if p.get("type") == "text" and isinstance(p.get("text"), str))
                     tool_calls = reply.get("finish") == "tool-calls"
@@ -442,6 +459,8 @@ class OpenCodeClient:
                         await self._emit(sid, tid, "item/completed", {
                             "item": {"type": "agentMessage", "id": item_id, "text": text, "phase": phase},
                         })
+                if usage:
+                    await self._emit(sid, tid, "opencode/usage", {"samples": usage})
                 if not active:
                     async with turn.lock:
                         if latest != turn.latest:

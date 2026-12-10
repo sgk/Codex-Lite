@@ -5,9 +5,11 @@ import hashlib
 import asyncio
 import base64
 import json
+import logging
 import mimetypes
 import re
 import shlex
+import sqlite3
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field, replace
@@ -2121,6 +2123,14 @@ class AppServerRunService:
                             "summary": "承認要求が解決されました",
                         },
                     )
+                    continue
+                if notification.method == "opencode/usage" and run.provider == OPENCODE_PROVIDER:
+                    samples = notification.params.get("samples")
+                    if self.usage_tracking is not None and notification.params.get("threadId") == run.thread_id and isinstance(samples, list):
+                        try:
+                            self.usage_tracking.record_opencode_usage(run.chat_id, run.thread_id, samples)
+                        except sqlite3.Error:
+                            logging.getLogger(__name__).exception("Could not record OpenCode project usage")
                     continue
                 if not _notification_matches(notification, run):
                     continue

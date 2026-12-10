@@ -172,6 +172,16 @@ CREATE TABLE IF NOT EXISTS token_usage_samples (
   UNIQUE(provider, thread_id, thread_total_signature)
 );
 
+CREATE TABLE IF NOT EXISTS opencode_usage_samples (
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  thread_id TEXT NOT NULL,
+  message_id TEXT NOT NULL,
+  recorded_at TEXT NOT NULL,
+  total_tokens INTEGER NOT NULL,
+  estimated_usd REAL,
+  PRIMARY KEY(thread_id, message_id)
+);
+
 CREATE TABLE IF NOT EXISTS usage_windows (
   provider TEXT NOT NULL,
   window_kind TEXT NOT NULL CHECK(window_kind IN ('five_hour', 'weekly')),
@@ -237,6 +247,8 @@ CREATE INDEX IF NOT EXISTS idx_run_events_run_sequence ON run_events(run_id, seq
 CREATE INDEX IF NOT EXISTS idx_run_events_run_event ON run_events(run_id, event);
 CREATE INDEX IF NOT EXISTS idx_token_usage_samples_recorded ON token_usage_samples(provider, recorded_at);
 CREATE INDEX IF NOT EXISTS idx_token_usage_samples_chat ON token_usage_samples(chat_id, recorded_at);
+CREATE INDEX IF NOT EXISTS idx_opencode_usage_project_recorded ON opencode_usage_samples(project_id, recorded_at);
+CREATE INDEX IF NOT EXISTS idx_opencode_usage_recorded ON opencode_usage_samples(recorded_at);
 CREATE INDEX IF NOT EXISTS idx_automations_chat ON automations(project_id, chat_id);
 CREATE INDEX IF NOT EXISTS idx_automations_due ON automations(enabled, running, next_run_at);
 CREATE INDEX IF NOT EXISTS idx_remote_tasks_updated ON remote_tasks(updated_at);

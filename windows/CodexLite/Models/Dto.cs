@@ -45,6 +45,13 @@ public sealed record UsageBreakdownDto(
     UsageBreakdownWindowDto? FiveHour,
     UsageBreakdownWindowDto? Weekly);
 
+public sealed record OpenCodeUsageDto(
+    bool Installed, bool? ApiKeyConfigured, string? SelectedModel, OpenCodeUsageRunDto? LastRun, IReadOnlyList<OpenCodeUsageDayDto> Days);
+
+public sealed record OpenCodeUsageRunDto(string Status, string? Model, string? ObservedAt);
+
+public sealed record OpenCodeUsageDayDto(string Date, long? Tokens, double? EstimatedUsd, bool CostComplete);
+
 public sealed record UsageBreakdownWindowDto(
     string StartAt,
     string ResetsAt,

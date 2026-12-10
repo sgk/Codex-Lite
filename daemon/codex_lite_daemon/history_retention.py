@@ -6,6 +6,7 @@ import logging
 from datetime import datetime, timezone
 
 from .db import Database
+from .usage_tracking import UsageTrackingService
 
 
 SCHEMA = """
@@ -94,6 +95,7 @@ class HistoryRetention:
             if self.db.history_readers:
                 return
             self.purge_archived()
+            UsageTrackingService(self.db).prune_opencode_usage()
             for row in self.db.fetchall("SELECT chat_id FROM history_retention WHERE pruned_at IS NULL OR pruned_at<>compacted_at ORDER BY chat_id LIMIT 1"):
                 self.prune_chat(row["chat_id"])
         self.db.reclaim_unused_space()

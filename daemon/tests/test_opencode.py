@@ -48,7 +48,8 @@ async def test_opencode_accepts_once_routes_approval_and_projects_final(tmp_path
             rows = [{"id": "msg_current", "type": "user"}, {"id": "msg_prior", "type": "assistant"}]
             if finished.is_set():
                 rows.insert(0, {"id": "msg_next", "type": "user"})
-                rows.insert(0, {"id": "msg_reply", "type": "assistant", "content": [
+                rows.insert(0, {"id": "msg_tool_only", "type": "assistant", "time": {"completed": 22}, "tokens": {}, "cost": 0.1})
+                rows.insert(0, {"id": "msg_reply", "type": "assistant", "time": {"completed": 25}, "tokens": {}, "cost": 0.2, "content": [
                     {"type": "reasoning", "text": "非表示"}, {"type": "text", "text": "確認しました"},
                 ]})
             return httpx.Response(200, json={"data": rows})
@@ -76,6 +77,9 @@ async def test_opencode_accepts_once_routes_approval_and_projects_final(tmp_path
         await client.respond_server_request("per_once", {"decision": "accept"})
         reply = await asyncio.wait_for(queue.get(), 2)
         assert reply.params["item"]["text"] == "確認しました"
+        usage = await asyncio.wait_for(queue.get(), 2)
+        assert usage.method == "opencode/usage"
+        assert [item["id"] for item in usage.params["samples"]] == ["msg_tool_only", "msg_reply"]
         assert (await asyncio.wait_for(queue.get(), 2)).params["turn"]["status"] == "completed"
         assert other.empty()
         assert sum(path.endswith("/prompt") for _, path, _ in calls) == 2
@@ -180,6 +184,34 @@ async def test_opencode_automation_uses_the_chat_model(tmp_path, monkeypatch):
             assert result.status_code == 200
             assert result.json()["run"]["runId"] == "run_auto"
         assert calls == [(project["id"], chat["id"], "status", "opencode:gpt-test")]
+    finally:
+        app.state.db.close()
+
+
+async def test_project_usage_status_does_not_send_a_model_request(tmp_path, monkeypatch):
+    app = create_app(replace(make_test_config(tmp_path), runner_mode="app-server"))
+    gateway = app.state.remote_gateway
+    project = gateway.projects.create_project(str(tmp_path))
+    calls = []
+    monkeypatch.setattr("codex_lite_daemon.main.opencode_executable", lambda: "/usr/bin/opencode")
+
+    async def status(method, params):
+        calls.append((method, params))
+        if len(calls) == 1:
+            raise AppError("opencode_transport", "Local status unavailable", 502)
+        return {"apiKeyConfigured": True}
+
+    monkeypatch.setattr(app.state.app_server.client_for_provider("opencode"), "request", status)
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+            url = f"/projects/{project['id']}/usage/opencode"
+            unavailable = (await http.get(url)).json()
+            configured = (await http.get(url)).json()
+            assert unavailable["apiKeyConfigured"] is None and len(unavailable["days"]) == 14
+            assert unavailable["days"] == configured["days"]
+            assert configured["apiKeyConfigured"] is True
+            assert calls == [("opencode/usage-status", {"cwd": str(tmp_path)})] * 2
+            assert (await http.get("/projects/missing/usage/opencode")).status_code == 404
     finally:
         app.state.db.close()
 

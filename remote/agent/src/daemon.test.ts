@@ -74,6 +74,34 @@ test("再生イベントでもデーモンの発生時刻と秒以下精度を�
   assert.throws(() => parseSseBlock('id: 13\nevent: progress\ndata: {"summary":"work"}'), /daemon timestamp/);
 });
 
+test("OpenCode使用量はプロジェクト画面だけで取得し、旧デーモンでも使用状況を壊さない", async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), "codex-lite-usage-"));
+  const endpointFile = path.join(root, "endpoint.json");
+  const requests: string[] = [];
+  const server = createServer((request, response) => {
+    requests.push(request.url ?? "");
+    if (request.url === "/projects/old/usage/opencode") response.statusCode = 404;
+    response.end(JSON.stringify(request.url === "/projects/project%20a/usage/opencode"
+      ? { apiKeyConfigured: true, days: [] } : {}));
+  });
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(root, { recursive: true });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  await writeFile(endpointFile, JSON.stringify({ host: "127.0.0.1", port: address.port }));
+  const daemon = new LocalDaemon({ endpointFile } as AgentConfig);
+  assert.deepEqual((await daemon.runtime("project a")).openCodeUsage, { apiKeyConfigured: true, days: [] });
+  assert.equal((await daemon.runtime("project a", "chat")).openCodeUsage, null);
+  const old = await daemon.runtime("old");
+  assert.equal(old.openCodeUsage, null);
+  assert.deepEqual(old.usage, {});
+  assert.equal(requests.filter((url) => url === "/projects/project%20a/usage/opencode").length, 1);
+});
+
 test("指示文スナップショットは再生カーソルを進めず元の保存時刻を保持する", () => {
   const occurredAt = "2026-10-24T01:02:03.123456Z";
   const event = parseSseBlock(`event: instructions\ndata: ${JSON.stringify({ occurredAt, messages: [{ id: "instruction-1", createdAt: occurredAt }] })}`);

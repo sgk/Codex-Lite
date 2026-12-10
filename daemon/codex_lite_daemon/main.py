@@ -269,6 +269,22 @@ def create_app(config: Config | None = None) -> Starlette:
         provider = model_provider_for_model(app_settings.model)
         return {"provider": provider, "breakdown": usage_tracking.breakdown(provider)}
 
+    @get("/projects/{project_id}/usage/opencode")
+    async def opencode_project_usage(project_id: str) -> dict:
+        project = projects.get_project_row(project_id)
+        usage = usage_tracking.opencode_project_usage(project_id)
+        installed = use_app_server and bool(opencode_executable())
+        api_key_configured = None
+        if installed:
+            try:
+                async with asyncio.timeout(8):
+                    status = await app_servers.client_for_provider(OPENCODE_PROVIDER).request("opencode/usage-status", {"cwd": project["path"]})
+                    api_key_configured = status.get("apiKeyConfigured")
+            except (TimeoutError, AppError):
+                pass  # History is still available when the local integration status isn't.
+        selected = app_settings.model.removeprefix(OPENCODE_PREFIX) if model_provider_for_model(app_settings.model) == OPENCODE_PROVIDER else ""
+        return usage | {"installed": installed, "apiKeyConfigured": api_key_configured, "selectedModel": selected or None}
+
     @patch("/settings")
     async def update_settings(body: dict) -> dict:
         requested_model: str | None = None
