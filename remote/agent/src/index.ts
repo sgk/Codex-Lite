@@ -1,5 +1,6 @@
 import { initializeApp } from "firebase/app";
 import { mkdir, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { getAuth, GoogleAuthProvider, signInWithCredential } from "firebase/auth";
 import {
@@ -268,7 +269,7 @@ async function prepareTaskPayload(taskId: string, payload: RemoteTaskPayload): P
       const filePath = path.join(directory, `attachment-${index + 1}${extension}`);
       await writeFile(filePath, bytes, { mode: 0o600 });
       const cleanName = path.basename(attachment.name).replace(/[\u0000-\u001f\u007f]/g, "").slice(0, 200) || `attachment-${index + 1}${extension}`;
-      attachments.push({ path: filePath, name: cleanName, kind });
+      attachments.push({ path: filePath, name: cleanName, kind, sha256: createHash("sha256").update(bytes).digest("hex") });
     }
     const { attachments: _wireAttachments, ...rest } = payload;
     return {

@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+from dataclasses import replace
 
 import httpx
 import pytest
@@ -8,7 +9,9 @@ import pytest
 from codex_lite_daemon.app_server import SERVER_REQUEST_ID_KEY
 from codex_lite_daemon.deepseek import model_provider_for_model
 from codex_lite_daemon.errors import AppError
+from codex_lite_daemon.main import create_app
 from codex_lite_daemon.opencode import OpenCodeClient
+from test_api import make_test_config
 
 
 @pytest.mark.asyncio
@@ -29,10 +32,12 @@ async def test_opencode_accepts_once_routes_approval_and_projects_final(tmp_path
             return httpx.Response(200, json={"data": {session: {"type": "running"}} if not finished.is_set() and any(p.endswith("/prompt") for _, p, _ in calls) else {}})
         if path == "/api/session/" + session:
             assert str(tmp_path) == str(tmp_path.resolve())
-            return httpx.Response(200, json={"data": {"location": {"directory": str(tmp_path)}, "model": {"providerID": "openai"}, "outcome": "succeeded"}})
+            return httpx.Response(200, json={"data": {"location": {"directory": str(tmp_path)}, "model": {"providerID": "openai"}, "outcome": "succeeded", "time": {"idle": 30}}})
         if path.endswith("/prompt"):
-            assert body == {"text": "確認"}
-            return httpx.Response(200, json={"data": {"id": "msg_current"}})
+            if body == {"text": "確認"}:
+                return httpx.Response(200, json={"data": {"id": "msg_current", "time": {"created": 10}}})
+            assert body == {"text": "追加", "id": "msg_next", "delivery": "steer"}
+            return httpx.Response(200, json={"data": {"id": "msg_next", "time": {"created": 20}}})
         if path.endswith("/permission"):
             return httpx.Response(200, json={"data": [{"id": "per_once", "action": "shell", "resources": ["git status"]}]})
         if path.endswith("/reply"):
@@ -42,6 +47,7 @@ async def test_opencode_accepts_once_routes_approval_and_projects_final(tmp_path
         if path.endswith("/message"):
             rows = [{"id": "msg_current", "type": "user"}, {"id": "msg_prior", "type": "assistant"}]
             if finished.is_set():
+                rows.insert(0, {"id": "msg_next", "type": "user"})
                 rows.insert(0, {"id": "msg_reply", "type": "assistant", "content": [
                     {"type": "reasoning", "text": "非表示"}, {"type": "text", "text": "確認しました"},
                 ]})
@@ -64,12 +70,15 @@ async def test_opencode_accepts_once_routes_approval_and_projects_final(tmp_path
         assert approval.params["command"] == "git status"
         with pytest.raises(AppError, match="今回のみ"):
             await client.respond_server_request("per_once", {"decision": "acceptForSession"})
+        assert await client.request_if_running("turn/steer", {
+            "threadId": session, "expectedTurnId": "msg_current", "messageId": "msg_next", "input": [{"type": "text", "text": "追加"}],
+        }) == response
         await client.respond_server_request("per_once", {"decision": "accept"})
         reply = await asyncio.wait_for(queue.get(), 2)
         assert reply.params["item"]["text"] == "確認しました"
         assert (await asyncio.wait_for(queue.get(), 2)).params["turn"]["status"] == "completed"
         assert other.empty()
-        assert sum(path.endswith("/prompt") for _, path, _ in calls) == 1
+        assert sum(path.endswith("/prompt") for _, path, _ in calls) == 2
     assert model_provider_for_model("opencode:gpt-test") == "opencode"
 
 
@@ -102,6 +111,77 @@ async def test_opencode_waits_for_location_catalog_not_authentication(tmp_path):
             await client._require_key(str(tmp_path))
         assert err.value.code == "opencode_api_key_required"
         assert len(requests) == 2
+
+
+@pytest.mark.parametrize("native_status", ["active", "completed", "incomplete"])
+async def test_opencode_restart_only_submits_an_unfinished_run(tmp_path, monkeypatch, native_status):
+    app = create_app(replace(make_test_config(tmp_path), runner_mode="app-server"))
+    gateway = app.state.remote_gateway
+    project = gateway.projects.create_project(str(tmp_path))
+    chat = gateway.chats.create_chat(project["id"], "restart", {"model": "gpt-5-codex"})
+    db = app.state.db
+    db.execute("""INSERT INTO runs(id, chat_id, status, provider, accepted_model, thread_id, turn_id)
+        VALUES ('old', ?, 'running', 'opencode', 'opencode:gpt-test', 'ses_old', 'msg_old')""", (chat["id"],))
+    gateway.chats.db.execute("""INSERT INTO messages(id, chat_id, role, content, run_id, created_at, kind)
+        VALUES ('u', ?, 'user', 'work', 'old', '2026-12-10T00:00:00.123Z', 'instruction')""", (chat["id"],))
+    monkeypatch.setattr(gateway.app_runs, "list_active_runs", lambda: [{"id": "old", "chatId": chat["id"], "status": "running"}])
+    checks = []
+    submissions = []
+
+    async def check(method, params):
+        checks.append((method, params))
+        return {"status": native_status}
+
+    async def start(project_id, chat_id, content, attachments, project_row, chat_row, run_id, message, settings, *_):
+        submissions.append((project_id, chat_id, content, settings.model))
+
+    monkeypatch.setattr(app.state.app_server.client_for_provider("opencode"), "request", check)
+    monkeypatch.setattr(gateway.app_runs, "_start_message_run_reserved", start)
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+            assert (await http.post("/runs/prepare-app-restart")).json() == {"markedCount": 1}
+            db.execute("UPDATE runs SET status = 'failed', terminal_reason = 'daemon_restarted' WHERE id = 'old'")
+            monkeypatch.setattr(gateway.app_runs, "list_active_runs", lambda: [])
+            resumed = (await http.post("/runs/resume-after-app-restart")).json()
+            assert checks == [("opencode/restart-status", {"threadId": "ses_old", "turnId": "msg_old", "acceptedAtMs": 1796860800123.0})]
+            await asyncio.gather(*gateway.app_runs._submission_tasks.values())
+            repeated = (await http.post("/runs/resume-after-app-restart")).json()
+            assert repeated["resumed"] == []
+            if native_status == "incomplete":
+                assert len(resumed["resumed"]) == 1
+                assert submissions == [(project["id"], chat["id"], "つづけて", "opencode:gpt-test")]
+                assert db.fetchone("SELECT request_id FROM submission_receipts")["request_id"] == "resume:old"
+            else:
+                assert not resumed["resumed"] and not submissions
+                assert repeated["pendingCount"] == int(native_status == "active")
+    finally:
+        await gateway.app_runs.close_submissions()
+        await gateway.app_runs.flush_events()
+        db.close()
+
+
+async def test_opencode_automation_uses_the_chat_model(tmp_path, monkeypatch):
+    app = create_app(replace(make_test_config(tmp_path), runner_mode="app-server"))
+    gateway = app.state.remote_gateway
+    project = gateway.projects.create_project(str(tmp_path))
+    chat = gateway.chats.create_chat(project["id"], "daily", {"model": "opencode:gpt-test"})
+    calls = []
+
+    async def submit(project_id, chat_id, content, *, requested_model):
+        calls.append((project_id, chat_id, content, requested_model))
+        return {"runId": "run_auto"}
+
+    monkeypatch.setattr(gateway.app_runs, "submit_message", submit)
+    path = f"/projects/{project['id']}/chats/{chat['id']}/automations"
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+            automation = (await http.post(path, json={"name": "check", "prompt": "status", "interval_minutes": 5, "enabled": True})).json()
+            result = await http.post(f"{path}/{automation['id']}/run")
+            assert result.status_code == 200
+            assert result.json()["run"]["runId"] == "run_auto"
+        assert calls == [(project["id"], chat["id"], "status", "opencode:gpt-test")]
+    finally:
+        app.state.db.close()
 
 
 @pytest.mark.asyncio
@@ -141,8 +221,12 @@ async def test_opencode_v2_offline(tmp_path, monkeypatch):
         assert actual["title"] == "Example"
         assert any(rule["action"] == "external_directory" and rule["effect"] == "deny" for rule in actual["permissions"])
         sent = await client.request("turn/start", {"threadId": sid, "cwd": str(project), "input": [{"type": "text", "text": "Offline test"}]})
-        found, _ = await client._visible_replies("/api/session/" + sid, sent["turn"]["id"])
-        assert found
+        turn_id = sent["turn"]["id"]
+        followup_id = "msg_cxl_offline_steer"
+        assert await client.request("turn/steer", {"threadId": sid, "expectedTurnId": turn_id, "messageId": followup_id, "input": [{"type": "text", "text": "Offline follow-up"}]}) == sent
+        assert await client.request("opencode/steer-receipt", {"threadId": sid, "messageId": followup_id}) == {"accepted": True}
+        found, _, users = await client._visible_replies("/api/session/" + sid, turn_id)
+        assert found and turn_id in users
         await client.request("turn/interrupt", {"threadId": sid, "turnId": sent["turn"]["id"]})
     finally:
         await client.close()

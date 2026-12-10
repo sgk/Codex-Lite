@@ -1106,7 +1106,6 @@ async function sendInstruction(): Promise<void> {
   if (!elements.newChat.checked && !elements.chat.value) return showError("チャットを選択してください。");
   const activeRunId = elements.newChat.checked ? "" : selectedActiveRunId();
   if (runtimeSaving || runtimeReadyKey !== runtimeSelectionKey()) return showError("プロバイダ設定を取得中です。");
-  if (activeRunId && elements.provider.value === "opencode") return showError("OpenCodeの実行終了後に次の指示を送信してください。");
   if (!activeRunId && (isUnselectedModel(elements.model.value) || elements.provider.selectedOptions[0]?.disabled !== false)) {
     return showError("利用できるプロバイダとモデルを選択してください。");
   }
@@ -1118,7 +1117,7 @@ async function sendInstruction(): Promise<void> {
   const payload: RemoteTaskPayload = {
     projectId,
     ...(operation === "create_chat" ? { title: titleFromFirstInstruction(content) } : { chatId }),
-    ...(operation === "steer_run" ? { runId: activeRunId } : {}),
+    ...(operation === "steer_run" ? { runId: activeRunId, requestId: `web:${crypto.randomUUID()}` } : {}),
     model: elements.model.value,
     content,
     ...(wireAttachments.length ? { attachments: wireAttachments } : {}),

@@ -995,7 +995,7 @@ class AppServerRunService:
         """Save acceptance immediately; execution is owned by the daemon."""
         project = self.projects.get_project_row(project_id)
         chat = self.chats.get_chat_row(project_id, chat_id)
-        payload = [project_id, chat_id, content, attachments or []]
+        payload = [project_id, chat_id, content, _receipt_attachments(attachments)]
         if requested_model is not None:
             payload.append({"model": requested_model})
         if handoff_preview or handoff_confirmation is not None:
@@ -1004,6 +1004,8 @@ class AppServerRunService:
         if request_id is not None:
             if not request_id or len(request_id) > 200:
                 raise AppError("invalid_request_id", "Invalid submission request ID.", 400)
+            if self.chats.db.fetchone("SELECT 1 FROM opencode_steer_attempts WHERE request_id = ?", (request_id,)):
+                raise AppError("opencode_steer_unconfirmed", "追加指示は受付確認中です。同じ指示を新規送信しません。", 409)
             receipt = self.chats.db.fetchone("SELECT * FROM submission_receipts WHERE request_id = ?", (request_id,))
             if receipt is not None:
                 if receipt["payload_hash"] != payload_hash:
@@ -1176,7 +1178,7 @@ class AppServerRunService:
                         app_server, provider, project["path"], run_settings, chat["title"], handoff_staging=True,
                     )
                     provider_thread = {"thread_id": new_thread_id, "history_initialized": True}
-                input_items = _build_turn_input(content, attachments or [])
+                input_items = _build_turn_input(content, attachments or [], include_file_paths=provider != OPENCODE_PROVIDER)
                 if prior_context and (not bool(provider_thread.get("history_initialized")) or (last_provider is not None and last_provider != provider)):
                     input_items[0]["text"] = _provider_context_prompt(prior_context, str(input_items[0].get("text") or ""))
                 candidate_thread_ids = [str(provider_thread["thread_id"])]
@@ -1283,10 +1285,13 @@ class AppServerRunService:
                 )
         remove_deleted_handoff_archive(db, run_id)
 
-    async def _start_turn(self, app_server: Any, thread_id: str, project_path: str, input_items: list[dict[str, Any]], settings: AppServerRuntimeSettings) -> dict:
+    async def _start_turn(self, app_server: Any, thread_id: str, project_path: str, input_items: list[dict[str, Any]], settings: AppServerRuntimeSettings, *, opencode_message_id: str | None = None) -> dict:
         if model_provider_for_model(settings.model) == OPENCODE_PROVIDER:
             await _apply_codex_lite_thread_settings(app_server, thread_id, settings)
-            return await app_server.request("turn/start", {"threadId": thread_id, "cwd": project_path, "input": input_items})
+            params = {"threadId": thread_id, "cwd": project_path, "input": input_items}
+            if opencode_message_id is not None:
+                params["messageId"] = opencode_message_id
+            return await app_server.request("turn/start", params)
         try:
             await _apply_codex_lite_thread_settings(app_server, thread_id, settings)
         except AppError as exc:
@@ -1671,16 +1676,19 @@ class AppServerRunService:
         if request_id is not None:
             receipt = self.chats.db.fetchone("SELECT * FROM submission_receipts WHERE request_id = ?", (request_id,))
             if receipt is not None:
-                send_payload = [project_id, chat_id, content, attachments or []]
+                send_payload = [project_id, chat_id, content, _receipt_attachments(attachments)]
                 if requested_model is not None:
                     send_payload.append({"model": requested_model})
                 hashes = {
                     hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-                    for payload in (["steer", run_id, content, attachments or []], send_payload)
+                    for payload in (["steer", run_id, content, _receipt_attachments(attachments)], send_payload)
                 }
                 if receipt["payload_hash"] not in hashes:
                     raise AppError("request_id_conflict", "Request ID was already used for different content.", 409)
                 return self.get_run(str(receipt["run_id"])) | {"runId": receipt["run_id"], "messageId": receipt["message_id"], "createdAt": receipt["created_at"]}
+            recovered = await self._check_opencode_steer_attempt(run_id, content, attachments, request_id)
+            if recovered is not None:
+                return recovered | {"runId": run_id}
         if previous["status"] == "running":
             result = await self._steer_run_reserved(run_id, content, attachments, request_id)
             return result | {"runId": run_id}
@@ -1702,7 +1710,7 @@ class AppServerRunService:
         run = self.runs.get(run_id)
         if run is None:
             raise AppError("steer_failed", "Run is not active.", 409)
-        payload_hash = hashlib.sha256(json.dumps(["steer", run_id, content, attachments or []], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        payload_hash = _steer_payload_hash(run_id, content, attachments)
         if request_id is not None:
             if not request_id or len(request_id) > 200:
                 raise AppError("invalid_request_id", "Invalid submission request ID.", 400)
@@ -1711,10 +1719,11 @@ class AppServerRunService:
                 if receipt["payload_hash"] != payload_hash:
                     raise AppError("request_id_conflict", "Request ID was already used for different content.", 409)
                 return _run_out(run_id, run) | {"messageId": receipt["message_id"], "createdAt": receipt["created_at"]}
+            recovered = await self._check_opencode_steer_attempt(run_id, content, attachments, request_id)
+            if recovered is not None:
+                return recovered
         if run.status != "running":
             raise AppError("steer_run_finished", "Run has already finished.", 409)
-        if run.provider == OPENCODE_PROVIDER:
-            raise AppError("opencode_steer_unsupported", "OpenCodeの実行終了後に次の指示を送信してください。", 409)
         if run.handoff is not None or run.handoff_preview:
             raise AppError("handoff_in_progress", "引き継ぎの処理が終わってから指示を送ってください。", 409)
         if run.overload_retry_waiting:
@@ -1722,12 +1731,18 @@ class AppServerRunService:
         clean_content = content.strip()
         if not clean_content:
             raise AppError("validation_error", "Steer content must not be empty.", 400)
-        input_items = _build_turn_input(clean_content, attachments or [])
+        input_items = _build_turn_input(clean_content, attachments or [], include_file_paths=run.provider != OPENCODE_PROVIDER)
         accepted_at = utc_now()
         app_server = _app_server_for_provider(self.app_server, run.provider)
         chat_row = self.chats.get_chat_row_by_id(run.chat_id)
         run_settings = run.settings or self.threads.settings_for_chat(str(chat_row["project_id"]), run.chat_id)
         self.chats.record_model_reasoning_choice(run_settings.model, run_settings.reasoning_effort)
+        if run.provider == OPENCODE_PROVIDER:
+            request_id = request_id or new_id("steer")
+            self.chats.db.execute(
+                "INSERT INTO opencode_steer_attempts(request_id, payload_hash, run_id, content, attachments_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (request_id, payload_hash, run_id, clean_content, json.dumps(attachments or [], ensure_ascii=False), accepted_at),
+            )
         # Pause notification handling across the turn/steer completion race.
         # If the previous turn has just finished, steer falls back to a new
         # turn and the same watcher must move to that turn without losing its
@@ -1743,10 +1758,13 @@ class AppServerRunService:
                         "threadId": run.thread_id,
                         "expectedTurnId": run.turn_id,
                         "input": input_items,
+                        **({"messageId": _opencode_inbox_id(request_id)} if run.provider == OPENCODE_PROVIDER and request_id else {}),
                     },
                 )
             except AppError as exc:
                 no_active_turn = _is_no_active_turn(exc)
+                if run.provider == OPENCODE_PROVIDER and exc.code in {"opencode_attachment", "opencode_request_failed", "opencode_busy", "thread_not_found"} and exc.status_code < 500:
+                    self.chats.db.execute("DELETE FROM opencode_steer_attempts WHERE request_id = ?", (request_id,))
                 await self.events.publish(run_id, "progress", {"method": "turn/steer", "summary": exc.message})
                 if not no_active_turn:
                     raise
@@ -1759,7 +1777,10 @@ class AppServerRunService:
                     # app-server can emit the new turn's first notifications
                     # before returning its turn id.
                     app_server.bind_queue(run.notification_queue, run.thread_id)
-                    response = await self._start_turn(app_server, run.thread_id, str(project["path"]), input_items, run_settings)
+                    if run.provider == OPENCODE_PROVIDER and request_id:
+                        response = await self._start_turn(app_server, run.thread_id, str(project["path"]), input_items, run_settings, opencode_message_id=_opencode_inbox_id(request_id))
+                    else:
+                        response = await self._start_turn(app_server, run.thread_id, str(project["path"]), input_items, run_settings)
                     turn_id = _turn_id_from_response(response)
                     if not turn_id:
                         raise AppError("app_server_error", "turn/start did not return a turn id.", 502)
@@ -1772,6 +1793,8 @@ class AppServerRunService:
                             (turn_id, run.revision, run_id),
                         )
                 except Exception as start_exc:
+                    if run.provider == OPENCODE_PROVIDER and isinstance(start_exc, AppError) and start_exc.status_code < 500:
+                        self.chats.db.execute("DELETE FROM opencode_steer_attempts WHERE request_id = ?", (request_id,))
                     run.status = "failed"
                     run.error = str(start_exc)
                     run.finished_at = utc_now()
@@ -1788,26 +1811,56 @@ class AppServerRunService:
                         "summary": "The previous turn had already completed; the instruction was started as the next turn.",
                     },
                 )
-            with self.chats.db.transaction():
-                user_message = self.messages.insert_message(
-                    run.chat_id,
-                    "user",
-                    _content_with_attachment_summary(clean_content, attachments or []),
-                    run_id=run_id,
-                    kind="instruction",
-                    created_at=accepted_at,
-                    attachments=attachments,
-                )
-                if request_id is not None:
-                    self.chats.db.execute("INSERT INTO submission_receipts(request_id, payload_hash, run_id, message_id, created_at) VALUES (?, ?, ?, ?, ?)", (request_id, payload_hash, run_id, user_message["id"], accepted_at))
-            await self.events.publish(run_id, "instructions", {"messages": [user_message | {"requestId": request_id}]})
+            result = await self._record_steer(run_id, run.chat_id, clean_content, attachments, request_id, payload_hash, accepted_at)
             await self.events.publish(run_id, "progress", {"method": "turn/steer", "summary": "additional instructions sent"})
-            result = _run_out(run_id, run)
-            result["messageId"] = user_message["id"]
-            result["createdAt"] = user_message["createdAt"]
             return result
         finally:
             run.replacing_idle_turn = False
+
+    async def _check_opencode_steer_attempt(self, run_id: str, content: str, attachments: list[dict[str, Any]] | None, request_id: str) -> dict | None:
+        attempt = self.chats.db.fetchone("SELECT * FROM opencode_steer_attempts WHERE request_id = ?", (request_id,))
+        if attempt is None:
+            return None
+        if attempt["run_id"] != run_id or attempt["payload_hash"] != _steer_payload_hash(run_id, content, attachments):
+            raise AppError("request_id_conflict", "Request ID was already used for different content.", 409)
+        return await self._resolve_opencode_steer_attempt(attempt)
+
+    async def recover_opencode_submission_receipt(self, chat_id: str, request_id: str) -> None:
+        attempt = self.chats.db.fetchone("""SELECT a.* FROM opencode_steer_attempts a JOIN runs r ON r.id = a.run_id
+            WHERE a.request_id = ? AND r.chat_id = ?""", (request_id, chat_id))
+        if attempt is not None:
+            try:
+                await self._resolve_opencode_steer_attempt(attempt)
+            except AppError as exc:
+                if exc.code != "opencode_steer_unconfirmed":
+                    raise
+
+    async def _resolve_opencode_steer_attempt(self, attempt: dict) -> dict:
+        run_id, request_id = str(attempt["run_id"]), str(attempt["request_id"])
+        previous = self.get_run(run_id)
+        server = _app_server_for_provider(self.app_server, OPENCODE_PROVIDER)
+        confirmed = await server.request("opencode/steer-receipt", {"threadId": previous["threadId"], "messageId": _opencode_inbox_id(request_id)})
+        if not confirmed.get("accepted"):
+            raise AppError("opencode_steer_unconfirmed", "OpenCodeで追加指示の受付を確認できません。二重送信を防ぐため自動再送しません。", 409)
+        return await self._record_steer(run_id, str(previous["chatId"]), str(attempt["content"]), json.loads(attempt["attachments_json"]), request_id, str(attempt["payload_hash"]), str(attempt["created_at"]))
+
+    async def _record_steer(self, run_id: str, chat_id: str, content: str, attachments: list[dict[str, Any]] | None, request_id: str | None, payload_hash: str, accepted_at: str) -> dict:
+        with self.chats.db.transaction():
+            if request_id is not None:
+                receipt = self.chats.db.fetchone("SELECT * FROM submission_receipts WHERE request_id = ?", (request_id,))
+                if receipt is not None:
+                    if receipt["payload_hash"] != payload_hash:
+                        raise AppError("request_id_conflict", "Request ID was already used for different content.", 409)
+                    return self.get_run(run_id) | {"messageId": receipt["message_id"], "createdAt": receipt["created_at"]}
+            user_message = self.messages.insert_message(
+                chat_id, "user", _content_with_attachment_summary(content, attachments or []),
+                run_id=run_id, kind="instruction", created_at=accepted_at, attachments=attachments,
+            )
+            if request_id is not None:
+                self.chats.db.execute("INSERT INTO submission_receipts(request_id, payload_hash, run_id, message_id, created_at) VALUES (?, ?, ?, ?, ?)", (request_id, payload_hash, run_id, user_message["id"], accepted_at))
+                self.chats.db.execute("DELETE FROM opencode_steer_attempts WHERE request_id = ?", (request_id,))
+        await self.events.publish(run_id, "instructions", {"messages": [user_message | {"requestId": request_id}]})
+        return self.get_run(run_id) | {"messageId": user_message["id"], "createdAt": user_message["createdAt"]}
 
     async def resolve_approval(self, run_id: str, request_id: str, decision: str) -> dict:
         run = self.runs.get(run_id)
@@ -2849,6 +2902,19 @@ def _is_no_active_turn(exc: AppError) -> bool:
     return "no active turn" in exc.message.lower()
 
 
+def _opencode_inbox_id(request_id: str) -> str:
+    return "msg_" + hashlib.sha256(request_id.encode()).hexdigest()
+
+
+def _receipt_attachments(attachments: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    # A Web retry stages the same bytes under a new task directory.
+    return [{key: value for key, value in item.items() if key != "path"} if item.get("sha256") else item for item in attachments or []]
+
+
+def _steer_payload_hash(run_id: str, content: str, attachments: list[dict[str, Any]] | None) -> str:
+    return hashlib.sha256(json.dumps(["steer", run_id, content, _receipt_attachments(attachments)], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
 def _candidate_thread_ids(chat_id: str, codex_session_id: Any) -> list[str]:
     candidates = [chat_id]
     if codex_session_id:
@@ -2858,7 +2924,7 @@ def _candidate_thread_ids(chat_id: str, codex_session_id: Any) -> list[str]:
     return candidates
 
 
-def _build_turn_input(content: str, attachments: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _build_turn_input(content: str, attachments: list[dict[str, Any]], *, include_file_paths: bool = True) -> list[dict[str, Any]]:
     input_items: list[dict[str, Any]] = [{"type": "text", "text": content}]
     file_paths: list[Path] = []
     for attachment in attachments:
@@ -2870,7 +2936,7 @@ def _build_turn_input(content: str, attachments: list[dict[str, Any]]) -> list[d
         else:
             input_items.append({"type": "mention", "name": name, "path": str(path)})
             file_paths.append(path)
-    if file_paths:
+    if file_paths and include_file_paths:
         input_items[0]["text"] = _content_with_direct_attachment_instruction(content, file_paths)
     return input_items
 

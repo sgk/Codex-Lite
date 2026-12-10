@@ -25,6 +25,8 @@ test("終了後の再送は古いRunを外し同じチャットへ通常送信�
   const active = retryComposerTarget("steer_run", original, "new");
   assert.equal(active.operation, "steer_run");
   assert.equal(active.payload.runId, "new");
+  const tracked = { ...original, requestId: "receipt-1" };
+  assert.deepEqual(retryComposerTarget("steer_run", tracked, "new"), { operation: "steer_run", payload: tracked });
   assert.equal(retryComposerTarget("create_chat", original, "new").operation, "create_chat");
 });
 

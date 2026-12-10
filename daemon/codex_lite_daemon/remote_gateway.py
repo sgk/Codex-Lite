@@ -237,7 +237,7 @@ class RemoteGateway:
             (clean_task_id, operation, now, now),
         )
         try:
-            result = await self._execute_once(operation, payload)
+            result = await self._execute_once(operation, payload, task_id=clean_task_id)
         except AppError as exc:
             self.db.execute(
                 "UPDATE remote_tasks SET status = 'failed', error_code = ?, updated_at = ? WHERE task_id = ?",
@@ -278,7 +278,7 @@ class RemoteGateway:
                 return await asyncio.to_thread(self.files.read_remote_document, project_id, references[artifact_id])
         raise AppError("remote_artifact_not_found", "チャット内に対象の成果物リンクが見つかりません。", 404)
 
-    async def _execute_once(self, operation: str, payload: dict[str, Any]) -> dict[str, Any]:
+    async def _execute_once(self, operation: str, payload: dict[str, Any], *, task_id: str | None = None) -> dict[str, Any]:
         requested_model = _required_text(payload["model"], "model", 0, 120) if "model" in payload else None
         if operation == "send_message":
             project_id = _required_text(payload.get("projectId"), "projectId")
@@ -326,7 +326,8 @@ class RemoteGateway:
         if operation == "steer_run":
             if not self.use_app_server:
                 raise AppError("remote_steer_not_supported", "Remote steering requires app-server mode.", 409)
-            return await self.app_runs.submit_followup(run_id, _required_text(payload.get("content"), "content", 1, 100_000), _remote_attachments(payload), requested_model=requested_model, require_explicit_api=True)
+            request_id = _optional_id(payload.get("requestId"), "requestId") or task_id
+            return await self.app_runs.submit_followup(run_id, _required_text(payload.get("content"), "content", 1, 100_000), _remote_attachments(payload), request_id=request_id, requested_model=requested_model, require_explicit_api=True)
         if operation == "cancel_run":
             return await self.app_runs.cancel_run(run_id) if self.use_app_server else await self.runs.cancel_run(run_id)
         if operation == "resolve_approval":
@@ -388,11 +389,15 @@ def _remote_attachments(payload: dict[str, Any]) -> list[dict[str, str]]:
         kind = _required_text(item.get("kind"), f"attachments.{index}.kind", 1, 20)
         if kind not in {"image", "file"}:
             raise AppError("remote_validation_error", "Remote attachment kind is invalid.", 400)
-        result.append({
+        attachment = {
             "path": str(target),
             "name": _required_text(item.get("name"), f"attachments.{index}.name", 1, 200),
             "kind": kind,
-        })
+        }
+        digest = item.get("sha256")
+        if isinstance(digest, str) and len(digest) == 64 and all(c in "0123456789abcdef" for c in digest):
+            attachment["sha256"] = digest
+        result.append(attachment)
     return result
 
 

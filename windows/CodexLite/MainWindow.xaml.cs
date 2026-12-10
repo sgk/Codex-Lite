@@ -3856,14 +3856,12 @@ public partial class MainWindow : Window
         var isCancellingSelectedRun = _selectedChat is not null && _cancellingRunChatIds.Contains(_selectedChat.Id);
         var hasLiteRun = _activeRunsByChat.Count > 0;
         var isViewingActiveRunChat = selectedRun is not null;
-        var isOpenCodeRun = isViewingActiveRunChat && ProviderForModel(SelectedModel(ChatModelBox)) == "opencode";
         var hasChatComposerContent = HasChatComposerContent();
         var hasNewChatComposerContent = HasNewChatComposerContent();
         var externalProcessing = IsLikelyExternalProcessing();
         var canAttach = CanAttachToComposer();
         var canSendOrSteer = canContinueChat
             && hasChatComposerContent
-            && !isOpenCodeRun
             && !isCancellingSelectedRun
             && !externalProcessing
             && (isViewingActiveRunChat || (!_isApplyingRuntimeSetting && CanUseProviderModel(SelectedModel(ChatModelBox))));
@@ -3878,11 +3876,10 @@ public partial class MainWindow : Window
         MessageBox.IsEnabled = canContinueChat;
         AttachButton.IsEnabled = canAttach && _selectedChat is not null;
         PasteImageButton.IsEnabled = canAttach && _selectedChat is not null;
-        SendButton.Content = isViewingActiveRunChat && !isOpenCodeRun ? "追加指示" : "送信";
+        SendButton.Content = isViewingActiveRunChat ? "追加指示" : "送信";
         SendButton.IsEnabled = canSendOrSteer;
         SendButton.ToolTip = !canContinueChat
             ? "このチャットはCodex Liteから継続できません。"
-            : isOpenCodeRun ? "OpenCodeの実行終了後に次の指示を送信してください。"
             : !isViewingActiveRunChat && !CanUseProviderModel(SelectedModel(ChatModelBox))
             ? "利用できるプロバイダとモデルを選択してください。"
             : !_isDaemonHttpReady

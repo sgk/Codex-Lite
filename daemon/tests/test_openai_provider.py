@@ -79,6 +79,14 @@ async def test_api_send_keeps_the_model_selected_when_queued_and_same_visible_ch
             if method == "thread/start":
                 self.requests.append((method, params))
                 return {"thread": {"id": self.thread_id}}
+            if method == "turn/steer":
+                self.requests.append((method, params))
+                raise AppError("opencode_transport", "OpenCode reply was lost", 502)
+            if method == "opencode/steer-receipt":
+                self.requests.append((method, params))
+                steer = next(p for name, p in self.requests if name == "turn/steer")
+                assert params["messageId"] == steer["messageId"]
+                return {"accepted": True}
             return await super().request(method, params)
 
     api_model = f"{api_provider}:gpt-5-codex"
@@ -127,7 +135,16 @@ async def test_api_send_keeps_the_model_selected_when_queued_and_same_visible_ch
         assert chats.get_chat(project_id, chat_id)["title"] == "same visible chat"
         with pytest.raises(AppError, match="different content"):
             await runs.submit_message(project_id, chat_id, "次の指示", request_id="pending", requested_model="gpt-5-codex")
+        if api_provider == "opencode":
+            with pytest.raises(AppError, match="reply was lost"):
+                await runs.submit_followup(accepted["runId"], "追加", request_id="steer-1")
         await finish(servers[api_provider], "api-thread", "API側の回答")
+        if api_provider == "opencode":
+            recovered = await runs.submit_followup(accepted["runId"], "追加", request_id="steer-1")
+            assert recovered["runId"] == accepted["runId"]
+            assert recovered["messageId"] == (await runs.submit_followup(accepted["runId"], "追加", request_id="steer-1"))["messageId"]
+            assert sum(method == "turn/steer" for method, _ in api_calls) == 1
+            assert sum(method == "turn/start" for method, _ in api_calls) == 1
         returned = await runs.submit_message(project_id, chat_id, "サブスクに戻す", requested_model="gpt-5-codex")
         await runs._submission_tasks[returned["runId"]]
         sent = next(params for method, params in servers["openai"].requests if method == "turn/start")

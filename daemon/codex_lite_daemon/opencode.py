@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import mimetypes
 import os
 import re
 import shutil
 import signal
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any
 from urllib.parse import quote
 
 import httpx
@@ -20,6 +23,7 @@ OPENCODE_PROVIDER = "opencode"
 OPENCODE_PREFIX = "opencode:"
 MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,100}")
 EFFORTS = {"minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
+MAX_ATTACHMENTS_BYTES = 20_000_000
 
 
 def executable() -> str | None:
@@ -28,9 +32,15 @@ def executable() -> str | None:
     return shutil.which("opencode", path=codex_search_path())
 
 
-class _Turn(NamedTuple):
+@dataclass
+class _Turn:
     id: str
-    task: asyncio.Task
+    latest: str
+    created: float
+    task: asyncio.Task | None = None
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    changed: float = field(default_factory=time.monotonic)
+    inputs: set[str] = field(default_factory=set)
 
 
 class OpenCodeClient:
@@ -129,7 +139,7 @@ class OpenCodeClient:
         if self._idle:
             self._idle.cancel()
             self._idle = None
-        tasks = [turn.task for turn in self._turns.values()]
+        tasks = [turn.task for turn in self._turns.values() if turn.task is not None]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -291,30 +301,90 @@ class OpenCodeClient:
             if (session.get("model") or {}).get("providerID") != "openai":
                 raise AppError("opencode_model_required", "OpenCodeセッションにOpenAI APIモデルが設定されていません。", 422)
             await self._require_key(p["cwd"])
-            reply = await self._prompt(path, p["input"])
-            tid = reply.get("data", {}).get("id")
-            if not isinstance(tid, str) or not tid.startswith("msg_"):
-                raise AppError("opencode_protocol", "OpenCodeの送信受付IDを取得できませんでした。", 502)
-            self._turns[sid] = _Turn(tid, asyncio.create_task(self._watch(sid, tid, path, p["cwd"])))
+            tid, created = await self._prompt(path, p["input"], message_id=p.get("messageId"))
+            current = self._turns[sid] = _Turn(tid, tid, created)
+            current.inputs.add(tid)
+            current.task = asyncio.create_task(self._watch(sid, current, path, p["cwd"]))
             return {"turn": {"id": tid}}
         if method == "turn/steer":
-            raise AppError("opencode_steer_unsupported", "OpenCodeの実行終了後に次の指示を送信してください。", 409)
+            current = self._turns.get(sid)
+            if current is None:
+                raise AppError("opencode_no_active_turn", "OpenCode: no active turn.", 409)
+            async with current.lock:
+                if self._turns.get(sid) is not current or current.id != p.get("expectedTurnId"):
+                    raise AppError("opencode_no_active_turn", "OpenCode: no active turn.", 409)
+                if sid in self._interrupting:
+                    raise AppError("opencode_busy", "OpenCodeの停止処理中です。", 409)
+                message_id = p["messageId"]
+                attempted_at = time.time() * 1000
+                try:
+                    data = await self._prompt(path, p["input"], message_id=message_id)
+                except AppError as exc:
+                    if exc.status_code >= 500:
+                        # The provider may have accepted the prompt before the reply was lost.
+                        current.latest, current.created = message_id, attempted_at
+                        current.changed = time.monotonic()
+                        current.inputs.add(message_id)
+                    raise
+                current.latest, current.created = data
+                current.changed = time.monotonic()
+                current.inputs.add(message_id)
+                return {"turn": {"id": current.id}}
+        if method == "opencode/steer-receipt":
+            message_id = p["messageId"]
+            # An accepted prompt lives either in the inbox or in the delivered history.
+            pending = (await self._call("GET", path + "/inbox")).get("data", [])
+            if any(row.get("id") == message_id for row in pending):
+                return {"accepted": True}
+            try:
+                await self._call("GET", path + "/message/" + quote(message_id, safe=""))
+                return {"accepted": True}
+            except AppError as exc:
+                if exc.status_code != 404:
+                    raise
+                return {"accepted": False}
+        if method == "opencode/restart-status":
+            if sid in await self._active():
+                return {"status": "active"}
+            session = (await self._call("GET", path))["data"]
+            inbox = (await self._call("GET", path + "/inbox")).get("data", [])
+            if (session.get("outcome") == "succeeded" and not inbox and
+                    (session.get("time", {}).get("idle") or 0) >= p["acceptedAtMs"]):
+                found, _, _ = await self._visible_replies(path, p["turnId"])
+                if found:
+                    return {"status": "completed"}
+            return {"status": "incomplete"}
         if method == "turn/interrupt":
             current = self._turns.get(sid)
-            if current is None or current.id != p.get("turnId") or sid in self._interrupting:
+            if current is None or current.id != p.get("turnId"):
                 return {}
-            self._interrupting.add(sid)
-            try:
-                return await self._call("POST", path + "/interrupt")
-            finally:
-                self._interrupting.discard(sid)
+            async with current.lock:
+                if self._turns.get(sid) is not current or sid in self._interrupting:
+                    return {}
+                self._interrupting.add(sid)
+                try:
+                    result = await self._call("POST", path + "/interrupt", params={"resume": "false"})
+                    pending = (await self._call("GET", path + "/inbox")).get("data", [])
+                    for row in pending:
+                        message_id = row.get("id")
+                        if message_id in current.inputs:
+                            await self._call("DELETE", path + "/inbox/" + quote(message_id, safe=""))
+                    return result
+                finally:
+                    self._interrupting.discard(sid)
         raise AppError("opencode_unsupported", f"OpenCodeでは {method} を利用できません。", 409)
 
-    async def _prompt(self, path: str, items: list[dict]) -> dict:
+    async def _prompt(self, path: str, items: list[dict], *, message_id: str | None = None) -> tuple[str, float]:
         body: dict[str, Any] = {"text": items[0]["text"]}
+        if message_id is not None:
+            body.update(id=message_id, delivery="steer")
         if len(items) > 1:
-            body["files"] = [{"uri": Path(i["path"]).as_uri(), "name": i.get("name") or Path(i["path"]).name} for i in items[1:]]
-        return await self._call("POST", path + "/prompt", body)
+            body["files"] = await asyncio.to_thread(_attachment_payload, items[1:])
+        accepted = (await self._call("POST", path + "/prompt", body)).get("data", {})
+        tid, created = accepted.get("id"), (accepted.get("time") or {}).get("created")
+        if not isinstance(tid, str) or not tid.startswith("msg_") or not isinstance(created, (float, int)) or (message_id is not None and tid != message_id):
+            raise AppError("opencode_protocol", "OpenCodeの送信受付を確認できませんでした。", 502)
+        return tid, created
 
     async def respond_server_request(self, request_id: str, result: dict) -> None:
         sid = self._approval_routes.get(request_id)
@@ -325,15 +395,16 @@ class OpenCodeClient:
             raise AppError("approval_decision_unavailable", "OpenCodeでは今回のみ承認できます。", 400)
         await self._call("POST", f"/api/session/{quote(sid, safe='')}/permission/{quote(request_id, safe='')}/reply", {"decision": decision})
 
-    async def _watch(self, sid: str, tid: str, path: str, cwd: str) -> None:
+    async def _watch(self, sid: str, turn: _Turn, path: str, cwd: str) -> None:
         from .app_server import SERVER_REQUEST_ID_KEY
 
-        started = time.monotonic()
+        tid = turn.id
         pending: set[str] = set()
         displayed: set[str] = set()
         in_progress: set[str] = set()
         try:
             while True:
+                latest = turn.latest
                 active = sid in await self._active()
                 if active:
                     approvals = (await self._call("GET", path + "/permission")).get("data", [])
@@ -353,7 +424,9 @@ class OpenCodeClient:
                         self._approval_routes.pop(aid, None)
                         await self._emit(sid, tid, "serverRequest/resolved", {"requestId": aid})
                     pending = current
-                found, replies = await self._visible_replies(path, tid)
+                found, replies, user_ids = await self._visible_replies(path, tid)
+                if latest != turn.latest:
+                    continue
                 for reply in replies:
                     item_id = reply["id"]
                     content = reply.get("content", [])
@@ -362,25 +435,31 @@ class OpenCodeClient:
                     if active and item_id not in in_progress and not reply.get("time", {}).get("completed"):
                         in_progress.add(item_id)
                         await self._emit(sid, tid, "item/started", {"item": {"id": item_id, "type": "reasoning"}})
-                    if item_id not in displayed and (not active or (tool_calls and reply.get("time", {}).get("completed"))) and text.strip():
+                    earlier_reply = latest != tid and (reply.get("time", {}).get("created") or turn.created) < turn.created
+                    if item_id not in displayed and (not active or ((tool_calls or earlier_reply) and reply.get("time", {}).get("completed"))) and text.strip():
                         displayed.add(item_id)
-                        phase = "commentary" if tool_calls else "final_answer"
+                        phase = "commentary" if tool_calls or earlier_reply else "final_answer"
                         await self._emit(sid, tid, "item/completed", {
                             "item": {"type": "agentMessage", "id": item_id, "text": text, "phase": phase},
                         })
-                if not active and found:
-                    session = (await self._call("GET", path))["data"]
-                    outcome = session.get("outcome")
-                    if outcome == "failed":
-                        await self._emit(sid, tid, "app_server/exited", {"message": "OpenCodeの実行が失敗しました。認証・残高・モデル設定を確認してください。"})
-                    elif outcome == "interrupted":
-                        await self._emit(sid, tid, "turn/completed", {"turn": {"id": tid, "status": "interrupted"}})
-                    elif outcome == "succeeded":
-                        await self._emit(sid, tid, "turn/completed", {"turn": {"id": tid, "status": "completed"}})
-                    if outcome in {"failed", "interrupted", "succeeded"}:
-                        return
-                if not active and time.monotonic() - started > 15:
-                    raise AppError("opencode_unconfirmed", "OpenCodeで送信の実行を確認できません。自動再送は行いません。", 502)
+                if not active:
+                    async with turn.lock:
+                        if latest != turn.latest:
+                            continue
+                        session = (await self._call("GET", path))["data"]
+                        outcome = session.get("outcome")
+                        if (session.get("time", {}).get("idle") or 0) >= turn.created and (
+                            outcome in {"failed", "interrupted"} or (outcome == "succeeded" and found and latest in user_ids)
+                        ):
+                            # A steer that acquires the lock after this point must start a separate turn.
+                            self._turns.pop(sid, None)
+                            if outcome == "failed":
+                                await self._emit(sid, tid, "app_server/exited", {"message": "OpenCodeの実行が失敗しました。認証・残高・モデル設定を確認してください。"})
+                            else:
+                                await self._emit(sid, tid, "turn/completed", {"turn": {"id": tid, "status": "interrupted" if outcome == "interrupted" else "completed"}})
+                            return
+                        if time.monotonic() - turn.changed > 15:
+                            raise AppError("opencode_unconfirmed", "OpenCodeで送信の実行を確認できません。自動再送は行いません。", 502)
                 await asyncio.sleep(1)
         except (AppError, KeyError, TypeError, ValueError) as exc:
             message = exc.message if isinstance(exc, AppError) else "OpenCodeの実行通知の形式が不正です。"
@@ -388,21 +467,25 @@ class OpenCodeClient:
         finally:
             for aid in pending:
                 self._approval_routes.pop(aid, None)
-            self._turns.pop(sid, None)
+            if self._turns.get(sid) is turn:
+                self._turns.pop(sid, None)
 
-    async def _visible_replies(self, path: str, tid: str) -> tuple[bool, list[dict]]:
+    async def _visible_replies(self, path: str, tid: str) -> tuple[bool, list[dict], set[str]]:
         query = {"limit": "50", "order": "desc"}
         replies = []
+        user_ids: set[str] = set()
         for _ in range(8):
             result = await self._call("GET", path + "/message", params=query)
             for message in result["data"]:
+                if message["type"] == "user":
+                    user_ids.add(message["id"])
                 if message["id"] == tid:
-                    return True, list(reversed(replies))
+                    return True, list(reversed(replies)), user_ids
                 if message["type"] == "assistant":
                     replies.append(message)
             cursor = (result.get("cursor") or {}).get("next")
             if not cursor:
-                return False, []
+                return False, [], set()
             query = {"cursor": cursor}
         raise AppError("opencode_history_limit", "OpenCodeの今回の指示を履歴内で特定できません。", 502)
 
@@ -410,6 +493,25 @@ class OpenCodeClient:
 def _thread(session: dict) -> dict:
     return {"id": session["id"], "createdAt": session["time"]["created"] / 1000,
             "updatedAt": session["time"]["updated"] / 1000}
+
+
+def _attachment_payload(items: list[dict]) -> list[dict[str, str]]:
+    # An inbox item can be consumed after the Web agent has removed its staging file.
+    remaining = MAX_ATTACHMENTS_BYTES
+    files = []
+    for item in items:
+        path = Path(item["path"])
+        try:
+            with path.open("rb") as stream:
+                data = stream.read(remaining + 1)
+        except OSError as exc:
+            raise AppError("opencode_attachment", "OpenCodeへ送る添付ファイルを読み込めませんでした。", 400) from exc
+        if len(data) > remaining:
+            raise AppError("opencode_attachment", "OpenCodeの添付ファイルは合計20 MBまでです。", 400)
+        remaining -= len(data)
+        mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        files.append({"uri": f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}", "name": item.get("name") or path.name})
+    return files
 
 
 def _permissions(profile: str) -> list[dict[str, str]]:

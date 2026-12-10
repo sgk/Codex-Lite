@@ -66,6 +66,17 @@ CREATE TABLE IF NOT EXISTS submission_receipts (
   created_at TEXT NOT NULL
 );
 
+-- Reserve OpenCode inbox IDs before contacting the provider. If the response
+-- is lost, repeated requests can only check the original inbox/message ID.
+CREATE TABLE IF NOT EXISTS opencode_steer_attempts (
+  request_id TEXT PRIMARY KEY,
+  payload_hash TEXT NOT NULL,
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  content TEXT NOT NULL,
+  attachments_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
 -- One Codex Lite chat may have a separate internal thread per provider.
 -- Keeping this mapping in the Lite DB prevents provider-specific JSONL
 -- histories from being mixed while the visible chat remains one session.
@@ -218,6 +229,7 @@ CREATE INDEX IF NOT EXISTS idx_chats_project ON chats(project_id);
 CREATE INDEX IF NOT EXISTS idx_messages_chat_created ON messages(chat_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_messages_run ON messages(run_id);
 CREATE INDEX IF NOT EXISTS idx_submission_receipts_message ON submission_receipts(message_id);
+CREATE INDEX IF NOT EXISTS idx_opencode_steer_attempts_run ON opencode_steer_attempts(run_id);
 CREATE INDEX IF NOT EXISTS idx_chat_provider_threads_thread ON chat_provider_threads(provider, thread_id);
 CREATE INDEX IF NOT EXISTS idx_model_reasoning_history_used ON model_reasoning_history(used_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_runs_chat_started ON runs(chat_id, started_at);

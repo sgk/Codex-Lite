@@ -31,6 +31,9 @@ export function retryComposerTarget(operation: string, payload: RemoteTaskPayloa
   operation: "create_chat" | "send_message" | "steer_run"; payload: RemoteTaskPayload;
 } {
   if (operation === "create_chat") return { operation, payload: { ...payload } };
+  // The daemon can route an expired Run to the next send, but it must check
+  // the original receipt first in case the first task only lost its reply.
+  if (operation === "steer_run" && payload.requestId && payload.runId) return { operation, payload: { ...payload } };
   const { runId: _expiredRunId, ...instruction } = payload;
   return { operation: composerOperation(false, activeRunId),
     payload: { ...instruction, ...(activeRunId ? { runId: activeRunId } : {}) } };

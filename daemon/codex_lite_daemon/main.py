@@ -81,8 +81,6 @@ def create_app(config: Config | None = None) -> Starlette:
     use_app_server = cfg.runner_mode == "app-server"
     async def submit_automation(project_id: str, chat_id: str, content: str) -> dict:
         settings = app_threads.settings_for_chat(project_id, chat_id)
-        if model_provider_for_model(settings.model) == OPENCODE_PROVIDER:
-            raise AppError("opencode_manual_only", "OpenCodeの統合は手動送信のみです。", 409)
         return await app_runs.submit_message(project_id, chat_id, content, requested_model=settings.model)
 
     automation_runner = SimpleNamespace(start_message_run=submit_automation) if use_app_server else runs
@@ -552,7 +550,11 @@ def create_app(config: Config | None = None) -> Starlette:
 
     @get("/projects/{project_id}/chats/{chat_id}/submissions/{request_id}")
     async def get_submission_receipt(project_id: str, chat_id: str, request_id: str) -> dict | None:
-        return await asyncio.to_thread(messages.get_submission_receipt, project_id, chat_id, request_id)
+        result = await asyncio.to_thread(messages.get_submission_receipt, project_id, chat_id, request_id)
+        if result is None and use_app_server:
+            await app_runs.recover_opencode_submission_receipt(chat_id, request_id)
+            result = await asyncio.to_thread(messages.get_submission_receipt, project_id, chat_id, request_id)
+        return result
 
     @get("/runs/{run_id}")
     async def get_run(run_id: str) -> dict:
@@ -600,9 +602,6 @@ def create_app(config: Config | None = None) -> Starlette:
             str(run.get("id") or "")
             for run in active_runs
             if str(run.get("status") or "") in {"queued", "running"} and str(run.get("chatId") or "")
-            and not (use_app_server and model_provider_for_model(str((db.fetchone(
-                "SELECT accepted_model FROM runs WHERE id=?", (run["id"],)
-            ) or {}).get("accepted_model") or "")) == OPENCODE_PROVIDER)
         ]
         return {"markedCount": chats.mark_resume_on_start(run_ids)}
 
@@ -625,19 +624,37 @@ def create_app(config: Config | None = None) -> Starlette:
                 continue
             try:
                 accepted_model = None
+                resume_request_id = None
                 if use_app_server:
-                    source = db.fetchone("SELECT provider, accepted_model FROM runs WHERE id = ?", (source_run_id,)) or {}
+                    source = db.fetchone("SELECT provider, accepted_model, thread_id, turn_id FROM runs WHERE id = ?", (source_run_id,)) or {}
                     accepted_model = source.get("accepted_model")
                     if source.get("provider") == OPENCODE_PROVIDER or model_provider_for_model(accepted_model or "") == OPENCODE_PROVIDER:
-                        chats.clear_resume_on_start(chat_id, run_id=source_run_id)
-                        continue
+                        if model_provider_for_model(accepted_model or "") != OPENCODE_PROVIDER:
+                            raise AppError("resume_provider_unknown", "OpenCodeの元のモデルを確認できないため自動再開しません。", 409)
+                        resume_request_id = f"resume:{source_run_id}"
+                        if source.get("thread_id") and source.get("turn_id"):
+                            last = db.fetchone("""SELECT MAX(created_at) AS created_at FROM (
+                                SELECT created_at FROM messages WHERE run_id = ? AND kind = 'instruction'
+                                UNION ALL SELECT created_at FROM opencode_steer_attempts WHERE run_id = ?
+                            )""", (source_run_id, source_run_id)) or {}
+                            if not last.get("created_at"):
+                                raise AppError("resume_instruction_unknown", "OpenCodeの元の指示を確認できないため自動再開しません。", 409)
+                            status = await app_servers.client_for_provider(OPENCODE_PROVIDER).request("opencode/restart-status", {
+                                "threadId": source["thread_id"], "turnId": source["turn_id"],
+                                "acceptedAtMs": _message_timestamp(last["created_at"]).timestamp() * 1000,
+                            })
+                            if status["status"] == "completed":
+                                chats.clear_resume_on_start(chat_id, run_id=source_run_id)
+                                continue
+                            if status["status"] == "active":
+                                continue
                     if accepted_model is None:
                         current_provider = model_provider_for_model(app_threads.settings_for_chat(project_id, chat_id).model)
                         original_provider = source.get("provider")
                         if current_provider != (original_provider or "openai"):
                             raise AppError("resume_provider_unknown", "元の実行設定を確認できないため自動再開しません。", 409)
                 result = (
-                    await app_runs.submit_message(project_id, chat_id, "つづけて", requested_model=accepted_model)
+                    await app_runs.submit_message(project_id, chat_id, "つづけて", request_id=resume_request_id, requested_model=accepted_model)
                     if use_app_server
                     else runs.start_message_run(project_id, chat_id, "つづけて")
                 )
