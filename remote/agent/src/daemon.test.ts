@@ -74,13 +74,18 @@ test("再生イベントでもデーモンの発生時刻と秒以下精度を�
   assert.throws(() => parseSseBlock('id: 13\nevent: progress\ndata: {"summary":"work"}'), /daemon timestamp/);
 });
 
-test("OpenCode使用量はプロジェクト画面だけで取得し、旧デーモンでも使用状況を壊さない", async (t) => {
+test("OpenCode使用量はOpenCodeを選んだプロジェクト画面だけで取得する", async (t) => {
   const root = await mkdtemp(path.join(tmpdir(), "codex-lite-usage-"));
   const endpointFile = path.join(root, "endpoint.json");
   const requests: string[] = [];
+  let model = "opencode:";
   const server = createServer((request, response) => {
     requests.push(request.url ?? "");
     if (request.url === "/projects/old/usage/opencode") response.statusCode = 404;
+    if (request.url?.endsWith("/settings")) {
+      response.end(JSON.stringify({ model }));
+      return;
+    }
     response.end(JSON.stringify(request.url === "/projects/project%20a/usage/opencode"
       ? { apiKeyConfigured: true, days: [] } : {}));
   });
@@ -99,7 +104,12 @@ test("OpenCode使用量はプロジェクト画面だけで取得し、旧デー
   const old = await daemon.runtime("old");
   assert.equal(old.openCodeUsage, null);
   assert.deepEqual(old.usage, {});
-  assert.equal(requests.filter((url) => url === "/projects/project%20a/usage/opencode").length, 1);
+  for (model of ["openai:select", "openai-api:gpt-6.2-sol", "deepseek-chat"]) {
+    assert.equal((await daemon.runtime("project a")).openCodeUsage, null);
+  }
+  assert.deepEqual(requests.filter((url) => url.endsWith("/usage/opencode")), [
+    "/projects/project%20a/usage/opencode", "/projects/old/usage/opencode",
+  ]);
 });
 
 test("指示文スナップショットは再生カーソルを進めず元の保存時刻を保持する", () => {

@@ -894,7 +894,7 @@
                             </StackPanel>
                         </Grid>
                     </Border>
-                    <Border Grid.Row="3" BorderBrush="#D6DCE5" BorderThickness="1" Background="#FAFBFC" Padding="12" Margin="0,0,0,10">
+                    <Border x:Name="OpenCodeUsageBorder" Grid.Row="3" Visibility="Collapsed" BorderBrush="#D6DCE5" BorderThickness="1" Background="#FAFBFC" Padding="12" Margin="0,0,0,10">
                         <StackPanel>
                             <DockPanel LastChildFill="True">
                                 <TextBlock DockPanel.Dock="Right" VerticalAlignment="Center" Margin="8,0,0,0"><Hyperlink Click="OpenApiCredits_Click">OpenAI APIのクレジットを確認</Hyperlink></TextBlock>

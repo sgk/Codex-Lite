@@ -61,18 +61,20 @@ export class LocalDaemon {
     const settingsPath = chatId
       ? `/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(chatId)}/settings`
       : "/settings";
-    const [settings, models, openCodeUsage] = await Promise.all([
+    const [settings, models] = await Promise.all([
       this.json<Record<string, unknown>>(settingsPath),
       this.json<Record<string, unknown>>("/models"),
-      chatId ? Promise.resolve(null) : this.json<Record<string, unknown>>(
-        `/projects/${encodeURIComponent(projectId)}/usage/opencode`, { signal: AbortSignal.timeout(10_000) },
-      ).catch(() => null), // Older daemons and local integration failures don't hide the other usage cards.
     ]);
+    const openCodeUsageTask = !chatId && typeof settings.model === "string" && settings.model.startsWith("opencode:")
+      ? this.json<Record<string, unknown>>(
+        `/projects/${encodeURIComponent(projectId)}/usage/opencode`, { signal: AbortSignal.timeout(10_000) },
+      ).catch(() => null) // Older daemons and local integration failures don't hide the other usage cards.
+      : Promise.resolve(null);
     try {
       const usage = await this.json<Record<string, unknown>>("/usage/capacity", { signal: AbortSignal.timeout(15_000) });
-      return { settings, models, usage, openCodeUsage };
+      return { settings, models, usage, openCodeUsage: await openCodeUsageTask };
     } catch (error) {
-      return { settings, models, openCodeUsage, usage: null, usageError: error instanceof Error ? error.message : String(error) };
+      return { settings, models, openCodeUsage: await openCodeUsageTask, usage: null, usageError: error instanceof Error ? error.message : String(error) };
     }
   }
 

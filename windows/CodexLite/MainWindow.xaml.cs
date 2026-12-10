@@ -3426,10 +3426,10 @@ public partial class MainWindow : Window
         _usageCapacityCts = cts;
         var projectId = _selectedProject.Id;
         var modelRefreshTask = RefreshModelListAsync(cts.Token);
-        var openCodeRefreshTask = RefreshOpenCodeUsageAsync(projectId, cts.Token);
         var provider = CurrentUsageProvider();
         WritePerformanceLog("usage-refresh-start", $"projectId={LogText(projectId)} provider={LogText(provider)}");
         SetUsageProviderText(provider);
+        var openCodeRefreshTask = provider == "opencode" ? RefreshOpenCodeUsageAsync(projectId, cts.Token) : Task.CompletedTask;
         _fiveHourUsageWindow = null;
         _weeklyUsageWindow = null;
         SetUsageCapacityText(
@@ -3539,15 +3539,18 @@ public partial class MainWindow : Window
         try
         {
             var usage = await _client.GetOpenCodeUsageAsync(projectId, cancellationToken);
-            if (!cancellationToken.IsCancellationRequested && _selectedProject?.Id == projectId && _selectedChat is null)
+            if (!cancellationToken.IsCancellationRequested && IsCurrentOpenCodeUsageProject(projectId))
                 SetOpenCodeUsage(usage, "取得不可");
         }
         catch (Exception ex) when (ex is OperationCanceledException or System.Net.Http.HttpRequestException or JsonException or IOException)
         {
-            if (_selectedProject?.Id == projectId && _selectedChat is null && !_usageRefreshPending && !_isClosing)
+            if (IsCurrentOpenCodeUsageProject(projectId) && !_usageRefreshPending && !_isClosing)
                 SetOpenCodeUsage(null, "取得不可");
         }
     }
+
+    private bool IsCurrentOpenCodeUsageProject(string projectId) =>
+        _selectedProject?.Id == projectId && _selectedChat is null && CurrentUsageProvider() == "opencode";
 
     private void SetOpenCodeUsage(OpenCodeUsageDto? usage, string emptyStatus)
     {
@@ -3646,6 +3649,7 @@ public partial class MainWindow : Window
         UsageProviderText.Text = "提供元: 未取得";
         UsageBalanceBorder.Visibility = Visibility.Collapsed;
         OpenAiUsagePanel.Visibility = Visibility.Visible;
+        OpenCodeUsageBorder.Visibility = Visibility.Collapsed;
         SetUsageCapacityText("未取得", "未取得");
         SetUsageBalanceText("未取得", "未取得", "");
         ApplyUsageBreakdown(null);
@@ -3747,6 +3751,7 @@ public partial class MainWindow : Window
         Grid.SetColumn(isDeepSeek ? DeepSeekBalancePanel : CodexCreditsPanel, 0);
         Grid.SetColumnSpan(isDeepSeek ? DeepSeekBalancePanel : CodexCreditsPanel, 2);
         OpenAiUsagePanel.Visibility = provider == "openai" ? Visibility.Visible : Visibility.Collapsed;
+        OpenCodeUsageBorder.Visibility = provider == "opencode" ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void SetUsageBalanceText(string codex, string deepSeek, string detail)
@@ -3758,7 +3763,7 @@ public partial class MainWindow : Window
 
     private string CurrentUsageProvider()
     {
-        return ProviderForModel(_runtimeSettings?.Model ?? "");
+        return NewChatProviderBox.SelectedValue as string ?? ProviderForModel(_runtimeSettings?.Model ?? "");
     }
 
     private static string FormatCodexCredits(CodexCreditsDto? credits)
@@ -6837,6 +6842,11 @@ public partial class MainWindow : Window
             _isLoadingRuntimeSettings = true;
             try { ApplyProviderModels(providerBox, modelBox, SelectedModel(modelBox)); }
             finally { _isLoadingRuntimeSettings = false; }
+            if (isNewChat && _selectedProject is not null && _selectedChat is null)
+            {
+                SetOpenCodeUsage(null, "取得中…");
+                SetUsageProviderText(CurrentUsageProvider());
+            }
         }
         if (ReferenceEquals(source, modelBox) || ReferenceEquals(source, providerBox))
         {

@@ -70,7 +70,7 @@ const elements = {
   conversationBody: byId<HTMLElement>("conversation-body"), history: byId<HTMLElement>("history"), sendQueue: byId<HTMLElement>("send-queue"), error: byId<HTMLElement>("error"), runProgress: byId<HTMLElement>("run-progress"), runProgressText: byId<HTMLElement>("run-progress-text"), cancelRun: byId<HTMLButtonElement>("cancel-run"), approvalActions: byId<HTMLElement>("approval-actions"), approvalSummary: byId<HTMLElement>("approval-summary"),
   usagePanel: byId<HTMLElement>("usage-panel"), usageRefresh: byId<HTMLButtonElement>("usage-refresh"), usageProvider: byId<HTMLElement>("usage-provider"), usageFiveText: byId<HTMLElement>("usage-five-text"), usageWeekText: byId<HTMLElement>("usage-week-text"), usageCredits: byId<HTMLElement>("usage-credits"), usageFiveBar: byId<HTMLElement>("usage-five-bar"), usageWeekBar: byId<HTMLElement>("usage-week-bar"), usageFiveStart: byId<HTMLElement>("usage-five-start"), usageFiveEnd: byId<HTMLElement>("usage-five-end"), usageWeekStart: byId<HTMLElement>("usage-week-start"), usageWeekEnd: byId<HTMLElement>("usage-week-end"),
   usageFiveTokens: byId<HTMLElement>("usage-five-tokens"), usageWeekTokens: byId<HTMLElement>("usage-week-tokens"), usageFiveProjects: byId<HTMLOListElement>("usage-five-projects"), usageWeekProjects: byId<HTMLOListElement>("usage-week-projects"),
-  openCodeUsageStatus: byId<HTMLElement>("opencode-usage-status"), openCodeUsageLastRun: byId<HTMLElement>("opencode-usage-last-run"), openCodeUsageSummary: byId<HTMLElement>("opencode-usage-summary"), openCodeUsageCharts: byId<HTMLElement>("opencode-usage-charts"), openCodeUsageTokens: byId<HTMLElement>("opencode-usage-tokens"), openCodeUsageCost: byId<HTMLElement>("opencode-usage-cost"), openCodeUsageDates: byId<HTMLElement>("opencode-usage-dates"),
+  openCodeUsage: byId<HTMLElement>("opencode-usage"), openCodeUsageStatus: byId<HTMLElement>("opencode-usage-status"), openCodeUsageLastRun: byId<HTMLElement>("opencode-usage-last-run"), openCodeUsageSummary: byId<HTMLElement>("opencode-usage-summary"), openCodeUsageCharts: byId<HTMLElement>("opencode-usage-charts"), openCodeUsageTokens: byId<HTMLElement>("opencode-usage-tokens"), openCodeUsageCost: byId<HTMLElement>("opencode-usage-cost"), openCodeUsageDates: byId<HTMLElement>("opencode-usage-dates"),
   sidebar: document.querySelector<HTMLElement>(".sidebar")!, treeMenu: byId<HTMLButtonElement>("tree-menu"), sidebarBackdrop: byId<HTMLButtonElement>("sidebar-backdrop"),
   projectTree: byId<HTMLElement>("project-tree"), treeEmpty: byId<HTMLElement>("tree-empty"), breadcrumb: byId<HTMLElement>("breadcrumb"), conversationTitle: byId<HTMLElement>("conversation-title"), conversationStatus: byId<HTMLElement>("conversation-status"),
   approve: byId<HTMLButtonElement>("approve"), approveAlways: byId<HTMLButtonElement>("approve-always"), decline: byId<HTMLButtonElement>("decline"),
@@ -239,6 +239,7 @@ elements.provider.addEventListener("change", () => {
   const model = modelName(elements.model.value);
   const provider = elements.provider.value;
   const match = runtimeModels.find((candidate) => !isUnselectedModel(candidate) && model.length > 0 && providerForModel(candidate) === provider && modelName(candidate) === model);
+  applyOpenCodeUsage(undefined, "取得中…");
   setProviderModels(match ?? unselectedModel(provider));
   updateReasoningOptions("");
   void runtimeSettingChanged();
@@ -1746,6 +1747,7 @@ async function refreshRuntime(force = false): Promise<void> {
   const key = runtimeSelectionKey();
   if (!force && runtimeKey === key) return;
   runtimeKey = key;
+  if (runtimeReadyKey !== key) elements.openCodeUsage.hidden = true;
   applyOpenCodeUsage(undefined, "取得中…");
   elements.runtimeLoading.hidden = false;
   elements.usageRefresh.disabled = true;
@@ -1790,6 +1792,7 @@ function modelName(model: string): string { return model.replace(/^(openai-api|o
 function setProviderModels(selected: string): void {
   const provider = elements.provider.value;
   const native = provider === "opencode";
+  elements.openCodeUsage.hidden = !native;
   elements.approvalLevel.title = native ? "OpenCode標準ではOpenCodeの権限ルールに従います。WSLのシェルはサンドボックスではありません。" : "";
   for (const option of elements.approvalLevel.options) {
     if (option.value === "approve-for-me") option.textContent = native ? "OpenCode標準" : "自動で承認";
@@ -1864,7 +1867,10 @@ async function runtimeSettingChanged(): Promise<void> {
     });
     runtimeKey = "";
     await refreshRuntime(true);
-  } catch (error) { showError(error); }
+  } catch (error) {
+    applyOpenCodeUsage(undefined, "取得不可");
+    showError(error);
+  }
   finally {
     runtimeSaving = false;
     elements.model.disabled = !elements.project.value;
