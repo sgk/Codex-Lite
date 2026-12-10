@@ -1,7 +1,9 @@
 import asyncio
 import json
 import os
+import socket
 from dataclasses import replace
+from pathlib import Path
 
 import httpx
 import pytest
@@ -10,8 +12,51 @@ from codex_lite_daemon.app_server import SERVER_REQUEST_ID_KEY
 from codex_lite_daemon.deepseek import model_provider_for_model
 from codex_lite_daemon.errors import AppError
 from codex_lite_daemon.main import create_app
-from codex_lite_daemon.opencode import OpenCodeClient, _approval_save_patterns, _permissions
+from codex_lite_daemon.opencode import OpenCodeClient, _approval_save_patterns, _permissions, _process_env
 from test_api import make_test_config
+
+
+@pytest.fixture
+def ssh_agent_socket(tmp_path, monkeypatch):
+    path = tmp_path / "agent.sock"
+    with socket.socket(socket.AF_UNIX) as agent:
+        agent.bind(str(path))
+        agent.listen()
+        monkeypatch.setattr("codex_lite_daemon.process_env._LOGIN_ENV", {
+            "SSH_AUTH_SOCK": str(path), "SSH_AGENT_PID": "42",
+        })
+        yield path
+
+
+def test_opencode_forwards_ssh_socket(tmp_path, monkeypatch):
+    ssh_agent_socket = tmp_path / "agent.sock"
+    monkeypatch.setattr(Path, "is_socket", lambda path: path == ssh_agent_socket)
+    monkeypatch.setattr("codex_lite_daemon.process_env._LOGIN_ENV", {
+        "SSH_AUTH_SOCK": str(ssh_agent_socket), "SSH_AGENT_PID": "42",
+    })
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/not-the-login-shell/agent.sock")
+    monkeypatch.setenv("SSH_AGENT_PID", "43")
+    monkeypatch.setenv("GIT_SSH_COMMAND", "not-forwarded")
+    monkeypatch.setenv("OPENAI_API_KEY", "dummy-not-forwarded")
+
+    env = _process_env("/usr/bin/opencode")
+    assert env["SSH_AUTH_SOCK"] == str(ssh_agent_socket)
+    assert {"SSH_AGENT_PID", "GIT_SSH_COMMAND", "OPENAI_API_KEY"}.isdisjoint(env)
+
+
+@pytest.mark.parametrize("value", [None, "relative.sock", "regular-file", "missing.sock"])
+def test_opencode_skips_unusable_ssh_socket(tmp_path, monkeypatch, value):
+    (tmp_path / "regular-file").touch()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SSH_AUTH_SOCK", str(tmp_path / "parent.sock"))
+    is_socket = Path.is_socket
+    monkeypatch.setattr(Path, "is_socket", lambda path: path.name in {"relative.sock", "parent.sock"} or is_socket(path))
+    login_env = {}
+    if value is not None:
+        login_env["SSH_AUTH_SOCK"] = value if value == "relative.sock" else str(tmp_path / value)
+    monkeypatch.setattr("codex_lite_daemon.process_env._LOGIN_ENV", login_env)
+
+    assert "SSH_AUTH_SOCK" not in _process_env("/usr/bin/opencode")
 
 
 @pytest.mark.asyncio
@@ -254,12 +299,13 @@ async def test_project_usage_status_does_not_send_a_model_request(tmp_path, monk
 
 
 @pytest.mark.asyncio
-async def test_opencode_v2_offline(tmp_path, monkeypatch):
+async def test_opencode_v2_offline(tmp_path, monkeypatch, request):
     binary = os.environ.get("CODEX_LITE_OFFLINE_OPENCODE_BIN")
     if not binary:
         pytest.skip("requires OpenCode v2 in an isolated network namespace")
     with open("/proc/self/net/dev", encoding="utf-8") as interfaces:
         assert [line.split(":")[0].strip() for line in interfaces if ":" in line] == ["lo"]
+    request.getfixturevalue("ssh_agent_socket")
     for key in ("DATA", "CONFIG", "STATE", "CACHE"):
         monkeypatch.setenv(f"XDG_{key}_HOME", str(tmp_path / key))
     config_dir = tmp_path / "CONFIG" / "opencode"
@@ -308,6 +354,12 @@ async def test_opencode_v2_offline(tmp_path, monkeypatch):
         assert await effect("shell", "git push origin main") == "deny"
         assert await effect("read", ".env") == "ask"
         assert await effect("external_directory", "/outside") == "deny"
+        await client._call("POST", f"/api/session/{sid}/shell", {
+            "command": 'test -S "$SSH_AUTH_SOCK" && touch ssh-agent-visible',
+        })
+        async with asyncio.timeout(5):
+            while not (project / "ssh-agent-visible").exists():
+                await asyncio.sleep(0.05)
         sent = await client.request("turn/start", {"threadId": sid, "cwd": str(project), "input": [{"type": "text", "text": "Offline test"}]})
         turn_id = sent["turn"]["id"]
         followup_id = "msg_cxl_offline_steer"

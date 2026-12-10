@@ -18,6 +18,7 @@ from urllib.parse import quote
 import httpx
 
 from .errors import AppError
+from .process_env import codex_search_path, ssh_agent_socket_from_login_shell
 
 OPENCODE_PROVIDER = "opencode"
 OPENCODE_PREFIX = "opencode:"
@@ -27,9 +28,18 @@ MAX_ATTACHMENTS_BYTES = 20_000_000
 
 
 def executable() -> str | None:
-    from .process_env import codex_search_path
-
     return shutil.which("opencode", path=codex_search_path())
+
+
+def _process_env(binary: str) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k in {
+        "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TERM", "TZ", "WSL_DISTRO_NAME",
+        "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
+    } or k.startswith("LC_")}
+    env["PATH"] = str(Path(binary).parent) + os.pathsep + os.defpath
+    if agent_socket := ssh_agent_socket_from_login_shell():
+        env["SSH_AUTH_SOCK"] = agent_socket
+    return env
 
 
 @dataclass
@@ -79,15 +89,10 @@ class OpenCodeClient:
             if not binary:
                 raise AppError("opencode_missing", "WSLにOpenCode v2をインストールしてください。", 503)
             self._cwd.mkdir(parents=True, exist_ok=True)
-            env = {k: v for k, v in os.environ.items() if k in {
-                "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TERM", "TZ", "WSL_DISTRO_NAME",
-                "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
-            } or k.startswith("LC_")}
-            env["PATH"] = str(Path(binary).parent) + os.pathsep + os.defpath
             try:
                 self._process = await asyncio.create_subprocess_exec(
                     binary, "serve", "--hostname", "127.0.0.1", "--port", "0",
-                    cwd=self._cwd, env=env, stdin=asyncio.subprocess.DEVNULL,
+                    cwd=self._cwd, env=_process_env(binary), stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
                     start_new_session=True,
                 )

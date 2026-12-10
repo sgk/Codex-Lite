@@ -61,6 +61,18 @@ def codex_search_path() -> str:
     return _login_shell_env().get("PATH") or DEFAULT_PATH
 
 
+def ssh_agent_socket_from_login_shell() -> str | None:
+    """Return the WSL login shell's configured SSH agent socket, if usable."""
+    value = _login_shell_env().get("SSH_AUTH_SOCK")
+    if not value:
+        return None
+    path = Path(value)
+    try:
+        return value if path.is_absolute() and path.is_socket() else None
+    except OSError:
+        return None
+
+
 def _login_shell_env() -> dict[str, str]:
     global _LOGIN_ENV
     if _LOGIN_ENV is not None:
