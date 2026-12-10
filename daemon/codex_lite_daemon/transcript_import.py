@@ -20,6 +20,9 @@ from .provider_context import visible_user_request
 from .services import ChatService, ProjectService
 
 
+JSONL_HISTORY_PROVIDERS = frozenset({"openai", OPENAI_API_PROVIDER, DEEPSEEK_PROVIDER})
+
+
 @dataclass
 class ProjectCandidate:
     path: Path
@@ -421,6 +424,8 @@ class TranscriptImportService:
         return self.config.codex_home
 
     def missing_active_transcripts(self, provider: str, sources: dict[str, tuple[str, str | None]]) -> set[str]:
+        if provider not in JSONL_HISTORY_PROVIDERS:
+            return set()
         home = self._provider_home(provider)
         if home is None:
             return set()

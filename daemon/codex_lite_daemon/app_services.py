@@ -29,7 +29,7 @@ from .openai_api import OPENAI_API_PROVIDER, codex_model, read_openai_api_key
 from .opencode import MODEL_ID as OPENCODE_MODEL_ID, OPENCODE_PREFIX, OPENCODE_PROVIDER
 from .run_service import EventHub
 from .services import ChatService, MessageService, ProjectService
-from .transcript_import import TranscriptImportService
+from .transcript_import import JSONL_HISTORY_PROVIDERS, TranscriptImportService
 from .usage_tracking import UsageTrackingService
 from .util.ids import new_id
 from .util.time import utc_now
@@ -101,6 +101,8 @@ class AppServerThreadService:
                 continue
             primary = sources[0]
             provider = model_provider_for_model(primary["model"] if primary["model"] is not None else self.settings.model)
+            if provider not in JSONL_HISTORY_PROVIDERS:
+                continue  # OpenCode's sessions do not have Codex rollout files.
             source = next((row for row in sources if row["provider"] == provider), None)
             if source:
                 thread_id = source["thread_id"]

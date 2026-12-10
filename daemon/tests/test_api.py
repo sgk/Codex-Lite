@@ -6049,6 +6049,20 @@ async def test_chat_list_warns_only_for_missing_history_of_selected_provider(lin
         deepseek_path.unlink()
         assert await warnings() == {chat_id: "deepseek", fresh_id: None}
 
+        store = Database(cfg.database_path)
+        try:
+            chats = ChatService(store, ProjectService(store, cfg))
+            chats.upsert_provider_thread(project_id, chat_id, "opencode", "ses_current", history_initialized=True)
+            chats.upsert_provider_thread(project_id, chat_id, "openai-api", "api-thread", history_initialized=True)
+        finally:
+            store.close()
+        response = await client.patch(f"{endpoint}/{chat_id}/settings", json={"model": "opencode:gpt-6.2-sol"})
+        assert response.status_code == 200
+        assert await warnings() == {chat_id: None, fresh_id: None}
+        response = await client.patch(f"{endpoint}/{chat_id}/settings", json={"model": "openai-api:gpt-6.2-sol"})
+        assert response.status_code == 200
+        assert await warnings() == {chat_id: "openai-api", fresh_id: None}
+
         response = await client.patch(f"{endpoint}/{chat_id}/settings", json={"model": "gpt-6.2-sol"})
         assert response.status_code == 200
         moved_path = openai_path.parent / "2026" / openai_path.name

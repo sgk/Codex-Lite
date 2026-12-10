@@ -206,11 +206,12 @@ public sealed class ChatTreeItem : INotifyPropertyChanged
 
     public bool HasOnlyDisabledAutomations => Chat.HasAutomation && !Chat.HasEnabledAutomation;
 
-    public bool HasHistoryWarning => Chat.MissingHistoryProvider is not null;
+    public bool HasHistoryWarning => HistoryWarningText.Length > 0;
 
     public string HistoryWarningText => Chat.MissingHistoryProvider switch
     {
         "openai" => "OpenAI側の履歴ファイルが見つかりません",
+        "openai-api" => "OpenAI API側の履歴ファイルが見つかりません",
         "deepseek" => "DeepSeek側の履歴ファイルが見つかりません",
         _ => "",
     };
