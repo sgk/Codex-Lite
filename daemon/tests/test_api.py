@@ -3625,7 +3625,8 @@ async def test_run_terminal_paths_release_thread_and_queue(linux_tmp_path: Path,
 
 
 @pytest.mark.asyncio
-async def test_app_server_command_approval_is_streamed_and_resolved(linux_tmp_path: Path) -> None:
+@pytest.mark.parametrize("resolution", ["accept", "provider", "stop"])
+async def test_app_server_command_approval_is_streamed_and_resolved(linux_tmp_path: Path, resolution: str) -> None:
     project_dir = linux_tmp_path / "project"
     project_dir.mkdir()
     cfg = make_test_config(linux_tmp_path)
@@ -3635,7 +3636,7 @@ async def test_app_server_command_approval_is_streamed_and_resolved(linux_tmp_pa
     chats = ChatService(db, projects)
     messages = MessageService(db, chats)
     transcripts = TranscriptImportService(cfg, projects, chats)
-    app_server = TurnStartAppServer()
+    app_server = IdleReadAppServer() if resolution == "stop" else TurnStartAppServer()
     threads = AppServerThreadService(projects, chats, messages, transcripts, app_server, make_runtime_settings())  # type: ignore[arg-type]
     runs = AppServerRunService(projects, threads, messages, app_server, max_concurrent_runs=1, settings=make_runtime_settings())  # type: ignore[arg-type]
 
@@ -3673,18 +3674,33 @@ async def test_app_server_command_approval_is_streamed_and_resolved(linux_tmp_pa
         }
     ]
 
-    resolved = await runs.resolve_approval(result["runId"], "71", "accept")
+    run_id = result["runId"]
+    pending = runs.get_run(run_id)
+    assert pending["pendingApprovals"][0]["availableDecisions"] == ["accept", "decline", "cancel"]
+    if resolution == "accept":
+        resolved = await runs.resolve_approval(run_id, "71", "accept")
+        assert resolved["status"] == "running" and resolved["eventSequence"] > pending["eventSequence"]
+        assert app_server.server_responses == [(71, {"decision": "accept"})]
+    elif resolution == "provider":
+        await app_server.subscribers[-1].put(AppServerNotification("serverRequest/resolved", {"threadId": "thread_1", "requestId": 71}))
+        assert app_server.server_responses == []
+    else:
+        await runs.cancel_run(run_id)
+        assert app_server.server_responses == []
+        assert ("turn/interrupt", {"threadId": "thread_1", "turnId": "turn_1"}) in app_server.requests
 
-    assert resolved["status"] == "running"
-    assert app_server.server_responses == [(71, {"decision": "accept"})]
+    stream = runs.stream_events(run_id, after_sequence=pending["eventSequence"])
+    try:
+        assert "event: instructions" in await asyncio.wait_for(anext(stream), 2)
+        event = await asyncio.wait_for(anext(stream), 2)
+        if resolution == "stop":
+            assert "event: done" in event and '"status": "cancelled"' in event
+        else:
+            assert "event: progress" in event and '"requestId": "71"' in event
+    finally:
+        await stream.aclose()
+        await runs.close_watchers()
     assert runs.list_run_diagnostics()[0]["pendingApprovals"] == []
-    await app_server.subscribers[-1].put(
-        AppServerNotification(
-            "turn/completed",
-            {"threadId": "thread_1", "turn": {"id": "turn_1", "status": "completed"}},
-        )
-    )
-    await asyncio.sleep(0)
     db.close()
 
 

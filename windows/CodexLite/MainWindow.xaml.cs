@@ -57,6 +57,13 @@ public partial class MainWindow : Window
     private static readonly TimeSpan PreparedSendTransportLifetime = TimeSpan.FromMinutes(14);
 
     private sealed record ActiveUiRun(string RunId, string ProjectId, string ChatId, CancellationTokenSource Cancellation);
+    private sealed class RunApprovalInbox
+    {
+        public long Sequence { get; set; }
+        public string? Provider { get; set; }
+        public Dictionary<string, PendingApprovalDto> Pending { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, string> Errors { get; } = new(StringComparer.Ordinal);
+    }
     private sealed class QueuedComposerSubmission : INotifyPropertyChanged
     {
         public QueuedComposerSubmission(
@@ -237,6 +244,8 @@ public partial class MainWindow : Window
     private string _codexHomeMode = DefaultCodexHomeMode();
     private bool _wrapFileText;
     private readonly Dictionary<string, ActiveUiRun> _activeRunsByChat = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, RunApprovalInbox> _approvalsByRun = new(StringComparer.Ordinal);
+    private readonly HashSet<(string RunId, string RequestId)> _sendingApprovalDecisions = [];
     private readonly Dictionary<string, long> _lastRunEventSequenceByRun = new(StringComparer.Ordinal);
     private readonly HashSet<string> _streamOwners = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _eventTimesByRun = new(StringComparer.Ordinal);
@@ -545,6 +554,7 @@ public partial class MainWindow : Window
             {
                 if (_activeRunsByChat.Values.Any(run => run.RunId == daemonRun.Id))
                 {
+                    ApplyRunApprovalSnapshot(daemonRun);
                     continue;
                 }
                 if ((_isPreparingSend && _selectedChat?.Id == daemonRun.ChatId)
@@ -599,15 +609,7 @@ public partial class MainWindow : Window
         if (string.IsNullOrWhiteSpace(run.ProjectId)) return;
         try
         {
-            foreach (var approval in run.PendingApprovals ?? [])
-            {
-                var data = JsonSerializer.Serialize(new
-                {
-                    requestId = approval.RequestId, method = approval.Method,
-                    reason = approval.Reason, command = approval.Command, cwd = approval.Cwd
-                }, _json);
-                await HandleApprovalEventAsync(run.ChatId, run.Id, data, cancellationToken);
-            }
+            ApplyRunApprovalSnapshot(run);
             await StreamRunAsync(run.Id, run.ProjectId, run.ChatId,
                 $"local-assistant-{run.Id}", DateTimeOffset.Now, cancellationToken, afterSequence);
         }
@@ -624,6 +626,7 @@ public partial class MainWindow : Window
                 && active.Cancellation.Token == cancellationToken)
             {
                 _activeRunsByChat.Remove(run.ChatId);
+                _approvalsByRun.Remove(run.Id);
                 active.Cancellation.Dispose();
                 EndRunActivity(run.ChatId);
                 UpdateCommandButtonState();
@@ -631,38 +634,109 @@ public partial class MainWindow : Window
         }
     }
 
-    private async Task HandleApprovalEventAsync(string chatId, string runId, string data, CancellationToken cancellationToken)
+    private RunApprovalInbox ApprovalInboxFor(string runId)
     {
-        var requestId = ExtractSseString(data, "requestId");
-        var run = await _client.GetRunAsync(runId, cancellationToken);
-        if (run?.PendingApprovals?.Any(item => item.RequestId == requestId) != true)
-            return; // Replayed approvals may already have been resolved.
-        var method = ExtractSseString(data, "method");
-        var reason = ExtractSseString(data, "reason");
-        var command = ExtractSseString(data, "command");
-        var cwd = ExtractSseString(data, "cwd");
-        WritePerformanceLog(
-            "approval-request",
-            $"runId={LogText(runId)} requestId={LogText(requestId)} method={LogText(method)}");
-        ShowRunProgressForChat(chatId, "承認待ち");
-        var result = System.Windows.MessageBox.Show(
-            this,
-            ApprovalPromptText(method, reason, command, cwd),
-            "Codexの承認要求",
-            MessageBoxButton.YesNoCancel,
-            MessageBoxImage.Question,
-            MessageBoxResult.Cancel);
-        var decision = result switch
+        if (!_approvalsByRun.TryGetValue(runId, out var inbox))
+            _approvalsByRun.Add(runId, inbox = new RunApprovalInbox());
+        return inbox;
+    }
+
+    private void ApplyRunApprovalSnapshot(RunDto run)
+    {
+        if (ActiveRunForChat(run.ChatId)?.RunId != run.Id) return;
+        var inbox = ApprovalInboxFor(run.Id);
+        if (run.EventSequence < inbox.Sequence) return;
+        inbox.Sequence = run.EventSequence;
+        inbox.Provider = run.Provider ?? inbox.Provider;
+        inbox.Pending.Clear();
+        if (run.Status == "running")
+            foreach (var item in run.PendingApprovals ?? []) inbox.Pending[item.RequestId] = item;
+        foreach (var requestId in inbox.Errors.Keys.Where(key => !inbox.Pending.ContainsKey(key)).ToArray())
+            inbox.Errors.Remove(requestId);
+        if (_selectedChat?.Id == run.ChatId) RefreshRunApprovalPanel();
+    }
+
+    private void HandleApprovalEvent(string runId, string data, long sequence)
+    {
+        if (JsonSerializer.Deserialize<PendingApprovalDto>(data, _json) is not { } approval || string.IsNullOrEmpty(approval.RequestId)) return;
+        var inbox = ApprovalInboxFor(runId);
+        if (sequence > 0 && sequence <= inbox.Sequence) return;
+        inbox.Sequence = Math.Max(sequence, inbox.Sequence);
+        var provider = ExtractSseString(data, "provider");
+        if (provider.Length != 0) inbox.Provider = provider;
+        inbox.Pending[approval.RequestId] = approval;
+        RefreshRunApprovalPanel();
+    }
+
+    private void RemoveRunApproval(string runId, string requestId, long sequence = 0)
+    {
+        if (requestId.Length == 0 || !_approvalsByRun.TryGetValue(runId, out var inbox)) return;
+        if (sequence > 0 && sequence <= inbox.Sequence) return;
+        inbox.Sequence = Math.Max(sequence, inbox.Sequence);
+        inbox.Pending.Remove(requestId);
+        inbox.Errors.Remove(requestId);
+        RefreshRunApprovalPanel();
+    }
+
+    private void RefreshRunApprovalPanel()
+    {
+        var run = SelectedActiveRun();
+        if (run is null || !_approvalsByRun.TryGetValue(run.RunId, out var inbox) || inbox.Pending.Values.FirstOrDefault() is not { } approval)
         {
-            MessageBoxResult.Yes => "accept",
-            MessageBoxResult.No => "decline",
-            _ => "cancel",
-        };
-        await _client.ResolveRunApprovalAsync(runId, requestId, decision, cancellationToken);
-        WritePerformanceLog(
-            "approval-response",
-            $"runId={LogText(runId)} requestId={LogText(requestId)} decision={LogText(decision)}");
-        ShowRunProgressForChat(chatId, decision == "accept" ? "承認済み" : "承認しませんでした");
+            RunApprovalPanel.Visibility = Visibility.Collapsed;
+            return;
+        }
+        RunApprovalPanel.Visibility = Visibility.Visible;
+        var provider = inbox.Provider == "opencode" || approval.Reason?.StartsWith("OpenCode:", StringComparison.Ordinal) == true ? "OpenCode" : "Codex";
+        RunApprovalTitle.Text = $"{provider}の承認待ち（{inbox.Pending.Count}件）";
+        RunApprovalDetails.Text = ApprovalPromptText(approval);
+        RunApprovalError.Text = inbox.Errors.GetValueOrDefault(approval.RequestId) ?? "";
+        RunApprovalError.Visibility = RunApprovalError.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        var busy = _sendingApprovalDecisions.Contains((run.RunId, approval.RequestId)) || _cancellingRunChatIds.Contains(run.ChatId);
+        SetApprovalDecisionButton(RunApproveButton, approval, "accept", busy);
+        SetApprovalDecisionButton(RunDeclineButton, approval, "decline", busy);
+        SetApprovalDecisionButton(RunCancelApprovalButton, approval, "cancel", busy);
+    }
+
+    private static bool CanDecideApproval(PendingApprovalDto approval, string decision) =>
+        approval.AvailableDecisions is not { Count: > 0 } allowed || allowed.Contains(decision);
+
+    private static void SetApprovalDecisionButton(Button button, PendingApprovalDto approval, string decision, bool busy)
+    {
+        var supported = CanDecideApproval(approval, decision);
+        button.Visibility = supported ? Visibility.Visible : Visibility.Collapsed;
+        button.IsEnabled = supported && !busy;
+    }
+
+    private async void RunApprovalDecision_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: string decision } || SelectedActiveRun() is not { } run
+            || _cancellingRunChatIds.Contains(run.ChatId) || !_approvalsByRun.TryGetValue(run.RunId, out var inbox)
+            || inbox.Pending.Values.FirstOrDefault() is not { } approval || !CanDecideApproval(approval, decision)
+            || !_sendingApprovalDecisions.Add((run.RunId, approval.RequestId))) return;
+        inbox.Errors.Remove(approval.RequestId);
+        RefreshRunApprovalPanel();
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var result = await _client.ResolveRunApprovalAsync(run.RunId, approval.RequestId, decision, timeout.Token);
+            if (result is not null) ApplyRunApprovalSnapshot(result);
+            RemoveRunApproval(run.RunId, approval.RequestId);
+        }
+        catch (DaemonRequestException ex) when (ex.Code is "approval_not_found" or "approval_failed")
+        {
+            RemoveRunApproval(run.RunId, approval.RequestId);
+        }
+        catch (Exception ex)
+        {
+            if (inbox.Pending.ContainsKey(approval.RequestId)) inbox.Errors[approval.RequestId] = $"承認結果を確認できませんでした: {ShortError(ex)}";
+            _ = ReconcileActiveRunsAsync(); // Verify state without automatically sending the decision again.
+        }
+        finally
+        {
+            _sendingApprovalDecisions.Remove((run.RunId, approval.RequestId));
+            RefreshRunApprovalPanel();
+        }
     }
 
     private async void MainWindow_Closing(object? sender, CancelEventArgs e)
@@ -3995,6 +4069,7 @@ public partial class MainWindow : Window
             : "Codex Liteで開始した応答中のみ停止できます。Codexアプリ側で開始した処理はここから停止できません。";
         UpdateComposerHint(canContinueChat, canStartNewChat, hasChatComposerContent, hasNewChatComposerContent, externalProcessing, hasLiteRun, isViewingActiveRunChat);
         SyncSelectedRunProgress(selectedRun);
+        RefreshRunApprovalPanel();
         UpdateHandoffControls();
     }
 
@@ -8861,6 +8936,10 @@ public partial class MainWindow : Window
             {
                 ShowRunProgressForChat(chatId, $"{reconnectingMessage} | stream {elapsedText} | last {idleText} ago");
             }
+            else if (_approvalsByRun.TryGetValue(runId, out var inbox) && inbox.Pending.Count != 0)
+            {
+                ShowRunProgressForChat(chatId, $"承認待ち | {inbox.Pending.Count}件");
+            }
             else
             {
                 ShowRunProgressForChat(chatId, $"実行中 | stream {elapsedText} | total {totalText} | last {lastEventName} {idleText} ago");
@@ -8909,7 +8988,7 @@ public partial class MainWindow : Window
                 if (item.Event == "approval")
                 {
                     FlushReasoningProgress(runId);
-                    await HandleApprovalEventAsync(chatId, runId, item.Data, cancellationToken);
+                    HandleApprovalEvent(runId, item.Data, item.Sequence);
                 }
                 else if (item.Event == "output")
                 {
@@ -8954,6 +9033,8 @@ public partial class MainWindow : Window
                 {
                     var progress = ExtractSseText(item.Data);
                     var progressMethod = ExtractSseString(item.Data, "method");
+                    if (progressMethod is "approval/resolved" or "serverRequest/resolved")
+                        RemoveRunApproval(runId, ExtractSseString(item.Data, "requestId"), item.Sequence);
                     var progressDetails = ExtractSseString(item.Data, "details");
                     if (IsCodexLiteDynamicToolProgress(progressMethod))
                     {
@@ -9106,6 +9187,7 @@ public partial class MainWindow : Window
         {
             heartbeat.Stop();
             _streamOwners.Remove(runId);
+            _approvalsByRun.Remove(runId);
             FlushAssistantMessageText(currentAssistantMessageId);
             FlushReasoningProgress(runId, remove: true);
             if (_streamOwners.Count == 0 && _streamingText.Count == 0)
@@ -9961,27 +10043,23 @@ public partial class MainWindow : Window
         return "";
     }
 
-    private static string ApprovalPromptText(string method, string reason, string command, string cwd)
+    private static string ApprovalPromptText(PendingApprovalDto approval)
     {
-        var heading = method.Equals("item/fileChange/requestApproval", StringComparison.Ordinal)
-            ? "Codexがファイル変更の承認を求めています。"
-            : "Codexがコマンド実行の承認を求めています。";
-        var details = new List<string> { heading };
-        if (!string.IsNullOrWhiteSpace(reason))
+        var details = new List<string>();
+        if (!string.IsNullOrWhiteSpace(approval.Reason))
         {
-            details.Add($"理由: {reason}");
+            details.Add($"理由: {approval.Reason}");
         }
-        if (!string.IsNullOrWhiteSpace(command))
+        if (!string.IsNullOrWhiteSpace(approval.Command))
         {
-            var commandText = command.Length <= 1200 ? command : command[..1200] + "…";
-            details.Add($"コマンド:\n{commandText}");
+            details.Add($"コマンド:\n{approval.Command}");
         }
-        if (!string.IsNullOrWhiteSpace(cwd))
+        if (!string.IsNullOrWhiteSpace(approval.Cwd))
         {
-            details.Add($"作業場所: {cwd}");
+            details.Add($"作業場所: {approval.Cwd}");
         }
-        details.Add("「はい」で承認、「いいえ」で拒否、「キャンセル」で中止します。");
-        return string.Join("\n\n", details);
+        var operation = approval.Method == "item/fileChange/requestApproval" ? "ファイル変更" : "コマンド実行";
+        return operation + (details.Count == 0 ? "" : "\n" + string.Join("\n", details));
     }
 
     private async void Cancel_Click(object sender, RoutedEventArgs e)

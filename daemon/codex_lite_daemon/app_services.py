@@ -1887,10 +1887,11 @@ class AppServerRunService:
             "progress",
             {
                 "method": "approval/resolved",
+                "requestId": request_id,
                 "summary": _approval_decision_summary(decision),
             },
         )
-        return _run_out(run_id, run)
+        return self.get_run(run_id)
 
     async def stream_events(self, run_id: str, after_sequence: int | None = None) -> AsyncIterator[str]:
         # Canonical instructions precede every output replay, including reconnects
@@ -2120,6 +2121,7 @@ class AppServerRunService:
                         "progress",
                         {
                             "method": notification.method,
+                            "requestId": resolved_id,
                             "summary": "承認要求が解決されました",
                         },
                     )
@@ -2223,6 +2225,7 @@ class AppServerRunService:
                         {
                             "requestId": request_id,
                             "method": notification.method,
+                            "provider": run.provider,
                             "itemId": notification.params.get("itemId"),
                             "reason": notification.params.get("reason"),
                             "command": _approval_command(notification.params.get("command")),
@@ -3390,6 +3393,7 @@ def _run_out(run_id: str, run: AppServerActiveRun) -> dict:
                 "reason": approval.get("reason"),
                 "command": approval.get("command"),
                 "cwd": approval.get("cwd"),
+                "availableDecisions": approval.get("availableDecisions"),
             }
             for request_id, approval in run.pending_approvals.items()
         ],

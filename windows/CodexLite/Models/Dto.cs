@@ -316,7 +316,8 @@ public sealed record PendingApprovalDto(
     string Method,
     string? Reason,
     string? Command,
-    string? Cwd);
+    string? Cwd,
+    IReadOnlyList<string>? AvailableDecisions = null);
 
 public sealed record MessagePostResult(string MessageId, string RunId, string? CreatedAt = null, string Status = "queued", long EventSequence = 0);
 

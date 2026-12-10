@@ -1452,6 +1452,20 @@
                         </ItemsControl.ItemTemplate>
                     </ItemsControl>
                     <StackPanel Grid.Row="3" Margin="0,8,0,0">
+                        <Border x:Name="RunApprovalPanel" Visibility="Collapsed" Background="#FFF9EF" BorderBrush="#E7C56B" BorderThickness="1" Padding="8" Margin="0,0,0,4">
+                            <StackPanel>
+                                <TextBlock x:Name="RunApprovalTitle" FontWeight="SemiBold" Foreground="#744A00"/>
+                                <ScrollViewer MaxHeight="90" VerticalScrollBarVisibility="Auto" Margin="0,3,0,4">
+                                    <TextBlock x:Name="RunApprovalDetails" TextWrapping="Wrap"/>
+                                </ScrollViewer>
+                                <TextBlock x:Name="RunApprovalError" Foreground="#B42318" TextWrapping="Wrap" Visibility="Collapsed"/>
+                                <WrapPanel HorizontalAlignment="Right">
+                                    <Button x:Name="RunApproveButton" Content="今回のみ承認" Tag="accept" Click="RunApprovalDecision_Click" Margin="0,4,6,0" Padding="8,2"/>
+                                    <Button x:Name="RunDeclineButton" Content="拒否" Tag="decline" Click="RunApprovalDecision_Click" Margin="0,4,6,0" Padding="8,2"/>
+                                    <Button x:Name="RunCancelApprovalButton" Content="要求を中止" Tag="cancel" Click="RunApprovalDecision_Click" Margin="0,4,0,0" Padding="8,2"/>
+                                </WrapPanel>
+                            </StackPanel>
+                        </Border>
                         <Border x:Name="RunProgressPanel"
                                 Visibility="Collapsed"
                                 Background="#F6F8FA"

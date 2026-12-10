@@ -15,7 +15,8 @@ from test_api import make_test_config
 
 
 @pytest.mark.asyncio
-async def test_opencode_accepts_once_routes_approval_and_projects_final(tmp_path, monkeypatch):
+@pytest.mark.parametrize("stop", [False, True])
+async def test_opencode_routes_approval_or_stops_while_waiting(tmp_path, monkeypatch, stop):
     client = OpenCodeClient(tmp_path)
     session = "ses_first"
     calls = []
@@ -32,7 +33,7 @@ async def test_opencode_accepts_once_routes_approval_and_projects_final(tmp_path
             return httpx.Response(200, json={"data": {session: {"type": "running"}} if not finished.is_set() and any(p.endswith("/prompt") for _, p, _ in calls) else {}})
         if path == "/api/session/" + session:
             assert str(tmp_path) == str(tmp_path.resolve())
-            return httpx.Response(200, json={"data": {"location": {"directory": str(tmp_path)}, "model": {"providerID": "openai"}, "outcome": "succeeded", "time": {"idle": 30}}})
+            return httpx.Response(200, json={"data": {"location": {"directory": str(tmp_path)}, "model": {"providerID": "openai"}, "outcome": "interrupted" if stop else "succeeded", "time": {"idle": 30}}})
         if path.endswith("/prompt"):
             if body == {"text": "確認"}:
                 return httpx.Response(200, json={"data": {"id": "msg_current", "time": {"created": 10}}})
@@ -44,9 +45,15 @@ async def test_opencode_accepts_once_routes_approval_and_projects_final(tmp_path
             assert body == {"decision": "once"}
             finished.set()
             return httpx.Response(204)
+        if path.endswith("/interrupt"):
+            assert request.url.params["resume"] == "false"
+            finished.set()
+            return httpx.Response(200, json={"data": {"interrupted": True}})
+        if path.endswith("/inbox"):
+            return httpx.Response(200, json={"data": []})
         if path.endswith("/message"):
             rows = [{"id": "msg_current", "type": "user"}, {"id": "msg_prior", "type": "assistant"}]
-            if finished.is_set():
+            if finished.is_set() and not stop:
                 rows.insert(0, {"id": "msg_next", "type": "user"})
                 rows.insert(0, {"id": "msg_tool_only", "type": "assistant", "time": {"completed": 22}, "tokens": {}, "cost": 0.1})
                 rows.insert(0, {"id": "msg_reply", "type": "assistant", "time": {"completed": 25}, "tokens": {}, "cost": 0.2, "content": [
@@ -69,6 +76,12 @@ async def test_opencode_accepts_once_routes_approval_and_projects_final(tmp_path
         approval = await asyncio.wait_for(queue.get(), 2)
         assert approval.params[SERVER_REQUEST_ID_KEY] == "per_once"
         assert approval.params["command"] == "git status"
+        if stop:
+            await client.request_if_running("turn/interrupt", {"threadId": session, "turnId": "msg_current"})
+            assert (await asyncio.wait_for(queue.get(), 2)).params["turn"]["status"] == "interrupted"
+            assert not any(path.endswith("/reply") for _, path, _ in calls)
+            assert other.empty()
+            return
         with pytest.raises(AppError, match="今回のみ"):
             await client.respond_server_request("per_once", {"decision": "acceptForSession"})
         assert await client.request_if_running("turn/steer", {
