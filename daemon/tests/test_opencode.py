@@ -10,17 +10,19 @@ from codex_lite_daemon.app_server import SERVER_REQUEST_ID_KEY
 from codex_lite_daemon.deepseek import model_provider_for_model
 from codex_lite_daemon.errors import AppError
 from codex_lite_daemon.main import create_app
-from codex_lite_daemon.opencode import OpenCodeClient
+from codex_lite_daemon.opencode import OpenCodeClient, _approval_save_patterns, _permissions
 from test_api import make_test_config
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stop", [False, True])
-async def test_opencode_routes_approval_or_stops_while_waiting(tmp_path, monkeypatch, stop):
+@pytest.mark.parametrize("outcome", ["once", "always", "moved", "stop"])
+async def test_opencode_routes_approval_or_stops_while_waiting(tmp_path, monkeypatch, outcome):
+    stop = outcome == "stop"
     client = OpenCodeClient(tmp_path)
     session = "ses_first"
     calls = []
     finished = asyncio.Event()
+    directory = str(tmp_path)
     original_sleep = asyncio.sleep
 
     async def transport(request):
@@ -29,20 +31,23 @@ async def test_opencode_routes_approval_or_stops_while_waiting(tmp_path, monkeyp
         calls.append((request.method, path, body))
         if path == "/api/integration":
             return httpx.Response(200, json={"data": [{"id": "openai", "connections": [{"type": "credential", "method": "key"}]}]})
+        if path == "/api/location":
+            assert request.url.params["location[directory]"] == str(tmp_path)
+            return httpx.Response(200, json={"project": {"id": "project", "directory": str(tmp_path), "canonical": str(tmp_path)}})
         if path == "/api/session/active":
             return httpx.Response(200, json={"data": {session: {"type": "running"}} if not finished.is_set() and any(p.endswith("/prompt") for _, p, _ in calls) else {}})
         if path == "/api/session/" + session:
             assert str(tmp_path) == str(tmp_path.resolve())
-            return httpx.Response(200, json={"data": {"location": {"directory": str(tmp_path)}, "model": {"providerID": "openai"}, "outcome": "interrupted" if stop else "succeeded", "time": {"idle": 30}}})
+            return httpx.Response(200, json={"data": {"location": {"directory": directory}, "model": {"providerID": "openai"}, "outcome": "interrupted" if stop else "succeeded", "time": {"idle": 30}}})
         if path.endswith("/prompt"):
             if body == {"text": "確認"}:
                 return httpx.Response(200, json={"data": {"id": "msg_current", "time": {"created": 10}}})
             assert body == {"text": "追加", "id": "msg_next", "delivery": "steer"}
             return httpx.Response(200, json={"data": {"id": "msg_next", "time": {"created": 20}}})
         if path.endswith("/permission"):
-            return httpx.Response(200, json={"data": [{"id": "per_once", "action": "shell", "resources": ["git status"]}]})
+            return httpx.Response(200, json={"data": [{"id": "per_once", "action": "shell", "resources": ["git status"], "save": ["git status *"]}]})
         if path.endswith("/reply"):
-            assert body == {"decision": "once"}
+            assert body == {"decision": "always" if outcome == "always" else "once"}
             finished.set()
             return httpx.Response(204)
         if path.endswith("/interrupt"):
@@ -76,18 +81,26 @@ async def test_opencode_routes_approval_or_stops_while_waiting(tmp_path, monkeyp
         approval = await asyncio.wait_for(queue.get(), 2)
         assert approval.params[SERVER_REQUEST_ID_KEY] == "per_once"
         assert approval.params["command"] == "git status"
+        assert approval.params["savePatterns"] == ["git status *"]
+        assert "acceptAlways" in approval.params["availableDecisions"]
         if stop:
             await client.request_if_running("turn/interrupt", {"threadId": session, "turnId": "msg_current"})
             assert (await asyncio.wait_for(queue.get(), 2)).params["turn"]["status"] == "interrupted"
             assert not any(path.endswith("/reply") for _, path, _ in calls)
             assert other.empty()
             return
-        with pytest.raises(AppError, match="今回のみ"):
+        with pytest.raises(AppError, match="使えない判断"):
             await client.respond_server_request("per_once", {"decision": "acceptForSession"})
+        if outcome == "moved":
+            directory = str(tmp_path / "other")
+            with pytest.raises(AppError) as denied:
+                await client.respond_server_request("per_once", {"decision": "acceptAlways"})
+            assert denied.value.code == "approval_project_changed"
+            assert not any(path.endswith("/reply") for _, path, _ in calls)
         assert await client.request_if_running("turn/steer", {
             "threadId": session, "expectedTurnId": "msg_current", "messageId": "msg_next", "input": [{"type": "text", "text": "追加"}],
         }) == response
-        await client.respond_server_request("per_once", {"decision": "accept"})
+        await client.respond_server_request("per_once", {"decision": "acceptAlways" if outcome == "always" else "accept"})
         reply = await asyncio.wait_for(queue.get(), 2)
         assert reply.params["item"]["text"] == "確認しました"
         usage = await asyncio.wait_for(queue.get(), 2)
@@ -97,6 +110,17 @@ async def test_opencode_routes_approval_or_stops_while_waiting(tmp_path, monkeyp
         assert other.empty()
         assert sum(path.endswith("/prompt") for _, path, _ in calls) == 2
     assert model_provider_for_model("opencode:gpt-test") == "opencode"
+
+
+def test_opencode_native_mode_defers_to_configured_rules_and_keeps_lite_denials():
+    manual = _permissions(":workspace")
+    native = _permissions(":workspace", native=True)
+    assert manual == [{"action": "*", "resource": "*", "effect": "ask"}] + native
+    assert {"action": "external_directory", "resource": "*", "effect": "deny"} in native
+    assert {"action": "subagent", "resource": "*", "effect": "deny"} in native
+    assert not _approval_save_patterns("shell", ["git status *", "**"])
+    assert not _approval_save_patterns("read", [".env"])
+    assert _approval_save_patterns("shell", ["git status *"]) == ("git status *",)
 
 
 @pytest.mark.asyncio
@@ -238,6 +262,9 @@ async def test_opencode_v2_offline(tmp_path, monkeypatch):
         assert [line.split(":")[0].strip() for line in interfaces if ":" in line] == ["lo"]
     for key in ("DATA", "CONFIG", "STATE", "CACHE"):
         monkeypatch.setenv(f"XDG_{key}_HOME", str(tmp_path / key))
+    config_dir = tmp_path / "CONFIG" / "opencode"
+    config_dir.mkdir(parents=True)
+    (config_dir / "opencode.json").write_text(json.dumps({"permissions": [{"action": "shell", "resource": "git push *", "effect": "deny"}]}))
     monkeypatch.setattr("codex_lite_daemon.opencode.executable", lambda: binary)
     project = tmp_path / "project"
     project.mkdir()
@@ -265,6 +292,22 @@ async def test_opencode_v2_offline(tmp_path, monkeypatch):
         assert actual["location"]["directory"] == str(project)
         assert actual["title"] == "Example"
         assert any(rule["action"] == "external_directory" and rule["effect"] == "deny" for rule in actual["permissions"])
+        permission_path = f"/api/session/{sid}/permission"
+        async def effect(action, resource):
+            return (await client._call("POST", permission_path, {"action": action, "resources": [resource]}))["data"]["effect"]
+        assert await client._can_save_project_approval(str(project))
+        request = (await client._call("POST", permission_path, {
+            "action": "shell", "resources": ["git status -sb"], "save": ["git status *"],
+        }))["data"]
+        assert request["effect"] == "ask"
+        await client._call("POST", f"{permission_path}/{request['id']}/reply", {"decision": "always"})
+        assert await effect("shell", "git status --short") == "allow"
+        assert await effect("shell", "git log -6 --oneline") == "ask"
+        await client.request("thread/settings/update", {"threadId": sid, "model": model, "permissions": ":workspace", "approvalPolicy": "on-request", "approvalsReviewer": "auto_review"})
+        assert await effect("shell", "git log -6 --oneline") == "allow"
+        assert await effect("shell", "git push origin main") == "deny"
+        assert await effect("read", ".env") == "ask"
+        assert await effect("external_directory", "/outside") == "deny"
         sent = await client.request("turn/start", {"threadId": sid, "cwd": str(project), "input": [{"type": "text", "text": "Offline test"}]})
         turn_id = sent["turn"]["id"]
         followup_id = "msg_cxl_offline_steer"

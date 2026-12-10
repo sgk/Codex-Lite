@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator
 from urllib.parse import unquote, urlsplit
 
+from .app_services import APPROVAL_DECISIONS
 from .errors import AppError
 from .file_service import FileService, is_remote_document_path
 from .deepseek import model_provider_for_model
@@ -334,7 +335,7 @@ class RemoteGateway:
             if not self.use_app_server:
                 raise AppError("remote_approval_not_supported", "Remote approval requires app-server mode.", 409)
             decision = _required_text(payload.get("decision"), "decision")
-            if decision not in {"accept", "acceptForSession", "decline", "cancel"}:
+            if decision not in APPROVAL_DECISIONS:
                 raise AppError("remote_invalid_decision", "Remote approval decision is invalid.", 400)
             return await self.app_runs.resolve_approval(run_id, _required_text(payload.get("requestId"), "requestId"), decision)
         raise AppError("remote_operation_not_allowed", "Remote operation is not allowed.", 400)

@@ -73,7 +73,7 @@ const elements = {
   openCodeUsageStatus: byId<HTMLElement>("opencode-usage-status"), openCodeUsageLastRun: byId<HTMLElement>("opencode-usage-last-run"), openCodeUsageSummary: byId<HTMLElement>("opencode-usage-summary"), openCodeUsageCharts: byId<HTMLElement>("opencode-usage-charts"), openCodeUsageTokens: byId<HTMLElement>("opencode-usage-tokens"), openCodeUsageCost: byId<HTMLElement>("opencode-usage-cost"), openCodeUsageDates: byId<HTMLElement>("opencode-usage-dates"),
   sidebar: document.querySelector<HTMLElement>(".sidebar")!, treeMenu: byId<HTMLButtonElement>("tree-menu"), sidebarBackdrop: byId<HTMLButtonElement>("sidebar-backdrop"),
   projectTree: byId<HTMLElement>("project-tree"), treeEmpty: byId<HTMLElement>("tree-empty"), breadcrumb: byId<HTMLElement>("breadcrumb"), conversationTitle: byId<HTMLElement>("conversation-title"), conversationStatus: byId<HTMLElement>("conversation-status"),
-  approve: byId<HTMLButtonElement>("approve"), decline: byId<HTMLButtonElement>("decline"),
+  approve: byId<HTMLButtonElement>("approve"), approveAlways: byId<HTMLButtonElement>("approve-always"), decline: byId<HTMLButtonElement>("decline"),
 };
 
 let user: User | null = null;
@@ -268,6 +268,7 @@ elements.composer.addEventListener("drop", (event) => {
   void addFiles([...(event.dataTransfer?.files ?? [])]);
 });
 elements.approve.addEventListener("click", () => void resolveApproval("accept"));
+elements.approveAlways.addEventListener("click", () => void resolveApproval("acceptAlways"));
 elements.decline.addEventListener("click", () => void resolveApproval("decline"));
 elements.treeMenu.addEventListener("click", () => setMobileSidebarOpen(!elements.sidebar.classList.contains("mobile-open")));
 elements.sidebarBackdrop.addEventListener("click", () => setMobileSidebarOpen(false));
@@ -1550,10 +1551,11 @@ function renderRunApproval(runId: string, status: string, value: unknown, cancel
   const pending = pendingApprovalDecisions.has(key);
   elements.approvalActions.hidden = !activeApproval || decided;
   elements.approve.hidden = !activeApproval?.canApprove;
+  elements.approveAlways.hidden = !activeApproval?.canApproveAlways;
   elements.decline.hidden = !activeApproval?.canDecline;
-  elements.approve.disabled = elements.decline.disabled = pending;
+  elements.approve.disabled = elements.approveAlways.disabled = elements.decline.disabled = pending;
   elements.approvalSummary.textContent = activeApproval
-    ? `${count > 1 ? `承認待ち${count}件 · ` : ""}${activeApproval.summary}` : "";
+    ? `${count > 1 ? `承認待ち${count}件 · ` : ""}${activeApproval.summary}${activeApproval.canApproveAlways ? `\n常に許可で保存する範囲:\n${activeApproval.savePatterns.join("\n")}` : ""}` : "";
 }
 
 async function cancelActiveRun(): Promise<void> {
@@ -1594,9 +1596,9 @@ function reconcilePendingCancel(): void {
   }
 }
 
-async function resolveApproval(decision: "accept" | "decline"): Promise<void> {
+async function resolveApproval(decision: "accept" | "acceptAlways" | "decline"): Promise<void> {
   const approval = activeApproval;
-  if (!approval || (decision === "accept" ? !approval.canApprove : !approval.canDecline)) return;
+  if (!approval || !(decision === "accept" ? approval.canApprove : decision === "acceptAlways" ? approval.canApproveAlways : approval.canDecline)) return;
   const key = approvalDecisionKey(approval);
   if (pendingApprovalDecisions.has(key) || acknowledgedApprovalDecisions.has(key)) return;
   const selectedAtSubmission = runtimeSelectionKey();
@@ -1787,7 +1789,13 @@ function modelName(model: string): string { return model.replace(/^(openai-api|o
 
 function setProviderModels(selected: string): void {
   const provider = elements.provider.value;
-  elements.approvalLevel.title = provider === "opencode" ? "OpenCodeでは操作ごとに承認が必要です。" : "";
+  const native = provider === "opencode";
+  elements.approvalLevel.title = native ? "OpenCode標準ではOpenCodeの権限ルールに従います。WSLのシェルはサンドボックスではありません。" : "";
+  for (const option of elements.approvalLevel.options) {
+    if (option.value === "approve-for-me") option.textContent = native ? "OpenCode標準" : "自動で承認";
+    if (option.value === "full-access") option.disabled = native;
+  }
+  if (native && elements.approvalLevel.value === "full-access") elements.approvalLevel.value = "ask-for-approval";
   const options = [...new Set([selected, ...runtimeModels])]
     .filter((model) => providerForModel(model) === provider && !isUnselectedModel(model))
     .map((value) => ({ value, label: modelName(value) || "既定" }));

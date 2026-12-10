@@ -17,6 +17,17 @@ test("既に待っている承認を復元し、解決されたIDだけを消す
   assert.equal(projection.size, 0);
 });
 
+test("保存範囲のある常時許可だけをウェブへ渡す", () => {
+  const projection = new RunApprovalProjection({ status: "running", pendingApprovals: [
+    { requestId: "a", availableDecisions: ["accept", "acceptAlways"], savePatterns: ["git status *"] },
+  ] });
+  assert.deepEqual(projection.current?.availableDecisions, ["accept", "acceptAlways"]);
+  assert.deepEqual(projection.current?.savePatterns, ["git status *"]);
+  assert.equal(projection.apply({ sequence: 1, event: "progress", data: { method: "approval/resolved", requestId: "a" } }), true);
+  assert.equal(projection.apply({ sequence: 2, event: "approval", data: { requestId: "b", availableDecisions: ["accept", "acceptAlways"] } }), true);
+  assert.deepEqual(projection.current?.availableDecisions, ["accept"]);
+});
+
 test("終了境界の追加指示で新しいRunが始まればWebへ実行状態を中継する", () => {
   assert.equal(shouldRelayAcceptedRun("steer_run", "next", "finished"), true);
   assert.equal(shouldRelayAcceptedRun("steer_run", "active", "active"), false);

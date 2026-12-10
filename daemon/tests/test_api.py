@@ -3679,6 +3679,11 @@ async def test_app_server_command_approval_is_streamed_and_resolved(linux_tmp_pa
     assert pending["pendingApprovals"][0]["availableDecisions"] == ["accept", "decline", "cancel"]
     gateway = RemoteGateway(db, projects, chats, threads, SimpleNamespace(), runs, make_runtime_settings(), transcripts, True)
 
+    with pytest.raises(AppError) as unsupported:
+        await gateway.execute("web-persistent", "resolve_approval", {"runId": run_id, "requestId": "71", "decision": "acceptAlways"})
+    assert unsupported.value.code == "approval_decision_unavailable"
+    assert app_server.server_responses == []
+
     async def web_decision(decision):
         return await gateway.execute("web-decision", "resolve_approval", {"runId": run_id, "requestId": "71", "decision": decision})
 

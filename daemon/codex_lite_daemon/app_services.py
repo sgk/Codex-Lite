@@ -50,7 +50,7 @@ APPROVAL_REQUEST_METHODS = {
     "item/commandExecution/requestApproval",
     "item/fileChange/requestApproval",
 }
-APPROVAL_DECISIONS = {"accept", "acceptForSession", "decline", "cancel"}
+APPROVAL_DECISIONS = {"accept", "acceptForSession", "acceptAlways", "decline", "cancel"}
 
 
 @dataclass
@@ -1884,6 +1884,8 @@ class AppServerRunService:
             raise AppError("approval_not_found", "Approval request was not found or was already resolved.", 404)
         if decision not in APPROVAL_DECISIONS:
             raise AppError("validation_error", "Approval decision is invalid.", 400)
+        if decision == "acceptAlways" and (run.provider != OPENCODE_PROVIDER or not approval.get("savePatterns")):
+            raise AppError("approval_decision_unavailable", "この要求ではプロジェクトに許可を保存できません。", 400)
         available = approval.get("availableDecisions")
         if isinstance(available, list) and available and decision not in available:
             raise AppError("approval_decision_unavailable", "That approval decision is not available for this request.", 400)
@@ -2225,6 +2227,7 @@ class AppServerRunService:
                         "method": notification.method,
                         "itemId": notification.params.get("itemId"),
                         "availableDecisions": notification.params.get("availableDecisions"),
+                        "savePatterns": notification.params.get("savePatterns"),
                         "reason": notification.params.get("reason"),
                         "command": _approval_command(notification.params.get("command")),
                         "cwd": notification.params.get("cwd"),
@@ -2242,6 +2245,7 @@ class AppServerRunService:
                             "command": _approval_command(notification.params.get("command")),
                             "cwd": notification.params.get("cwd"),
                             "availableDecisions": notification.params.get("availableDecisions"),
+                            "savePatterns": notification.params.get("savePatterns"),
                             "networkApprovalContext": notification.params.get("networkApprovalContext"),
                         },
                     )
@@ -2584,6 +2588,7 @@ def _approval_decision_summary(decision: str) -> str:
     return {
         "accept": "今回の操作を承認しました",
         "acceptForSession": "このセッションで同種の操作を承認しました",
+        "acceptAlways": "このプロジェクトに許可を保存しました",
         "decline": "操作を拒否しました",
         "cancel": "操作をキャンセルしました",
     }.get(decision, decision)
@@ -3405,6 +3410,7 @@ def _run_out(run_id: str, run: AppServerActiveRun) -> dict:
                 "command": approval.get("command"),
                 "cwd": approval.get("cwd"),
                 "availableDecisions": approval.get("availableDecisions"),
+                "savePatterns": approval.get("savePatterns"),
             }
             for request_id, approval in run.pending_approvals.items()
         ],

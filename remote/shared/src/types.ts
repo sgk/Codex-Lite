@@ -29,7 +29,7 @@ export interface RemoteTaskPayload {
   title?: string;
   runId?: string;
   requestId?: string;
-  decision?: "accept" | "acceptForSession" | "decline" | "cancel";
+  decision?: "accept" | "acceptForSession" | "acceptAlways" | "decline" | "cancel";
   model?: string;
   reasoningEffort?: string;
   permissionProfile?: string;

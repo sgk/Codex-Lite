@@ -694,12 +694,15 @@ public partial class MainWindow : Window
         RunApprovalError.Visibility = RunApprovalError.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
         var busy = _sendingApprovalDecisions.Contains((run.RunId, approval.RequestId)) || _cancellingRunChatIds.Contains(run.ChatId);
         SetApprovalDecisionButton(RunApproveButton, approval, "accept", busy);
+        SetApprovalDecisionButton(RunAlwaysApproveButton, approval, "acceptAlways", busy);
         SetApprovalDecisionButton(RunDeclineButton, approval, "decline", busy);
         SetApprovalDecisionButton(RunCancelApprovalButton, approval, "cancel", busy);
     }
 
     private static bool CanDecideApproval(PendingApprovalDto approval, string decision) =>
-        approval.AvailableDecisions is not { Count: > 0 } allowed || allowed.Contains(decision);
+        decision == "acceptAlways"
+            ? approval.SavePatterns is { Count: > 0 } && approval.AvailableDecisions?.Contains(decision) == true
+            : approval.AvailableDecisions is not { Count: > 0 } allowed || allowed.Contains(decision);
 
     private static void SetApprovalDecisionButton(Button button, PendingApprovalDto approval, string decision, bool busy)
     {
@@ -6632,10 +6635,24 @@ public partial class MainWindow : Window
     {
         var provider = providerBox.SelectedValue as string ?? "openai";
         var permissionBox = ReferenceEquals(modelBox, NewChatModelBox) ? NewChatPermissionModeBox : ChatPermissionModeBox;
-        if (provider == "opencode")
-            permissionBox.ToolTip = "OpenCodeでは操作ごとに承認が必要です。";
-        else
-            permissionBox.ClearValue(FrameworkElement.ToolTipProperty);
+        var nativeOpenCode = provider == "opencode";
+        foreach (var item in permissionBox.Items.OfType<ComboBoxItem>())
+        {
+            if (Equals(item.Tag, "ask-for-approval"))
+            {
+                item.ToolTip = nativeOpenCode ? "保存済みの許可を除き、未許可の操作について確認します。"
+                    : "ワークスペース内で動作し、範囲外の操作は確認します";
+            }
+            else if (Equals(item.Tag, "approve-for-me"))
+            {
+                item.Content = nativeOpenCode ? "OpenCode標準" : "自動で承認";
+                item.ToolTip = nativeOpenCode ? "OpenCodeの権限ルールに従います。WSLのシェルはサンドボックスではありません。"
+                    : "ワークスペース内で動作し、範囲外の確認を自動レビューします";
+            }
+            else if (Equals(item.Tag, "full-access")) item.IsEnabled = !nativeOpenCode;
+        }
+        if (nativeOpenCode && SelectedPermissionMode(permissionBox) == "full-access")
+            SelectPermissionMode(permissionBox, "ask-for-approval");
         var choices = _providerModelChoices.Where(choice => ProviderForModel(choice.Model) == provider && !IsUnselectedModel(choice.Model)).ToList();
         var placeholder = UnselectedModel(provider);
         choices.Insert(choices.Count(choice => choice.IsRecent), new ModelChoice(placeholder, "", false));
@@ -6906,7 +6923,10 @@ public partial class MainWindow : Window
 
     private static string DisplayRuntimeSettings(AppSettingsDto settings)
     {
-        var mode = PermissionModeLabel(PermissionModeForSettings(settings));
+        var selected = PermissionModeForSettings(settings);
+        var mode = ProviderForModel(settings.Model) == "opencode"
+            ? (selected == "approve-for-me" ? "OpenCode標準" : "承認を求める")
+            : PermissionModeLabel(selected);
         var model = string.IsNullOrWhiteSpace(settings.Model) ? "既定" : settings.Model;
         var effort = string.IsNullOrWhiteSpace(settings.ReasoningEffort) ? "思考:既定" : $"思考:{settings.ReasoningEffort}";
         return $"{mode}, {model}, {effort}";
@@ -10057,6 +10077,10 @@ public partial class MainWindow : Window
         if (!string.IsNullOrWhiteSpace(approval.Cwd))
         {
             details.Add($"作業場所: {approval.Cwd}");
+        }
+        if (CanDecideApproval(approval, "acceptAlways"))
+        {
+            details.Add($"常に許可で保存する範囲:\n{string.Join("\n", approval.SavePatterns!)}");
         }
         var operation = approval.Method == "item/fileChange/requestApproval" ? "ファイル変更" : "コマンド実行";
         return operation + (details.Count == 0 ? "" : "\n" + string.Join("\n", details));

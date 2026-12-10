@@ -104,10 +104,13 @@ export function webRunApproval(runId: string, status: string, value: unknown) {
   const approval = value as Record<string, unknown>;
   if (typeof approval.requestId !== "string" || !approval.requestId || (approval.runId !== undefined && approval.runId !== runId)) return undefined;
   const allows = (decision: string) => !Array.isArray(approval.availableDecisions) || approval.availableDecisions.includes(decision);
+  const savePatterns = Array.isArray(approval.savePatterns) ? approval.savePatterns.filter((value): value is string => typeof value === "string" && value.length > 0) : [];
+  const canApproveAlways = savePatterns.length > 0 && Array.isArray(approval.availableDecisions) && approval.availableDecisions.includes("acceptAlways");
   return {
     runId, requestId: approval.requestId,
     summary: approvalSummary(typeof approval.reason === "string" ? approval.reason : "", typeof approval.command === "string" ? approval.command : ""),
-    canApprove: allows("accept"), canDecline: allows("decline"),
+    canApprove: allows("accept"), canDecline: allows("decline"), canApproveAlways,
+    savePatterns: canApproveAlways ? savePatterns : [],
   };
 }
 

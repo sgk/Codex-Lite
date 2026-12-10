@@ -1461,6 +1461,7 @@
                                 <TextBlock x:Name="RunApprovalError" Foreground="#B42318" TextWrapping="Wrap" Visibility="Collapsed"/>
                                 <WrapPanel HorizontalAlignment="Right">
                                     <Button x:Name="RunApproveButton" Content="今回のみ承認" Tag="accept" Click="RunApprovalDecision_Click" Margin="0,4,6,0" Padding="8,2"/>
+                                    <Button x:Name="RunAlwaysApproveButton" Content="このプロジェクトで常に許可" Tag="acceptAlways" Click="RunApprovalDecision_Click" Margin="0,4,6,0" Padding="8,2"/>
                                     <Button x:Name="RunDeclineButton" Content="拒否" Tag="decline" Click="RunApprovalDecision_Click" Margin="0,4,6,0" Padding="8,2"/>
                                     <Button x:Name="RunCancelApprovalButton" Content="要求を中止" Tag="cancel" Click="RunApprovalDecision_Click" Margin="0,4,0,0" Padding="8,2"/>
                                 </WrapPanel>

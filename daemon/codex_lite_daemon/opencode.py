@@ -43,6 +43,13 @@ class _Turn:
     inputs: set[str] = field(default_factory=set)
 
 
+@dataclass(frozen=True)
+class _ApprovalRoute:
+    session_id: str
+    cwd: str
+    save_patterns: tuple[str, ...]
+
+
 class OpenCodeClient:
     def __init__(self, cwd: Path) -> None:
         self._cwd = cwd
@@ -52,7 +59,7 @@ class OpenCodeClient:
         self._queues: dict[asyncio.Queue, tuple[str, str | None]] = {}
         self._turns: dict[str, _Turn] = {}
         self._interrupting: set[str] = set()
-        self._approval_routes: dict[str, str] = {}
+        self._approval_routes: dict[str, _ApprovalRoute] = {}
         self._idle: asyncio.TimerHandle | None = None
         self._leases = 0
 
@@ -286,7 +293,9 @@ class OpenCodeClient:
             ref = {"providerID": "openai", "id": model}
             if p.get("effort"):
                 ref["variant"] = p["effort"]
-            await self._call("PATCH", path, {"permissions": _permissions(str(p.get("permissions") or ":read-only"))})
+            profile = str(p.get("permissions") or ":read-only")
+            native = profile == ":workspace" and p.get("approvalPolicy") == "on-request" and p.get("approvalsReviewer") == "auto_review"
+            await self._call("PATCH", path, {"permissions": _permissions(profile, native=native)})
             return await self._call("POST", path + "/model", {"model": ref})
         if method == "thread/name/set":
             return await self._call("PATCH", path, {"title": p["name"]})
@@ -398,13 +407,29 @@ class OpenCodeClient:
         return tid, created
 
     async def respond_server_request(self, request_id: str, result: dict) -> None:
-        sid = self._approval_routes.get(request_id)
-        if sid is None:
+        route = self._approval_routes.get(request_id)
+        if route is None:
             raise AppError("approval_not_found", "OpenCodeの承認要求は既に終了しています。", 404)
-        decision = {"accept": "once", "decline": "reject", "cancel": "reject"}.get(result.get("decision"))
+        decision = {"accept": "once", "acceptAlways": "always", "decline": "reject", "cancel": "reject"}.get(result.get("decision"))
+        path = f"/api/session/{quote(route.session_id, safe='')}"
+        if decision == "always":
+            if not route.save_patterns:
+                raise AppError("approval_decision_unavailable", "このOpenCode要求はプロジェクトに許可を保存できません。", 400)
+            session = (await self._call("GET", path))["data"]
+            if session.get("location", {}).get("directory") != route.cwd or not await self._can_save_project_approval(route.cwd):
+                raise AppError("approval_project_changed", "許可の保存先を確認できません。常に許可は送信しませんでした。", 409)
         if not decision:
-            raise AppError("approval_decision_unavailable", "OpenCodeでは今回のみ承認できます。", 400)
-        await self._call("POST", f"/api/session/{quote(sid, safe='')}/permission/{quote(request_id, safe='')}/reply", {"decision": decision})
+            raise AppError("approval_decision_unavailable", "このOpenCode要求には使えない判断です。", 400)
+        await self._call("POST", f"{path}/permission/{quote(request_id, safe='')}/reply", {"decision": decision})
+
+    async def _can_save_project_approval(self, cwd: str) -> bool:
+        # Do not save a rule for the catch-all project, a parent repository or another worktree.
+        try:
+            location = await self._call("GET", "/api/location", params={"location[directory]": cwd})
+        except AppError:
+            return False  # Still show the approval, but don't offer to persist it.
+        project = location.get("project") or {}
+        return bool(project.get("id") and project["id"] != "global" and project.get("directory") == cwd and project.get("canonical") == cwd)
 
     async def _watch(self, sid: str, turn: _Turn, path: str, cwd: str) -> None:
         from .app_server import SERVER_REQUEST_ID_KEY
@@ -414,6 +439,7 @@ class OpenCodeClient:
         displayed: set[str] = set()
         in_progress: set[str] = set()
         reported_usage: set[str] = set()
+        can_save: bool | None = None
         try:
             while True:
                 latest = turn.latest
@@ -425,12 +451,17 @@ class OpenCodeClient:
                         aid = approval["id"]
                         current.add(aid)
                         if aid not in pending:
-                            self._approval_routes[aid] = sid
                             resources = approval.get("resources") or []
                             action = str(approval.get("action") or "tool")
+                            patterns = _approval_save_patterns(action, approval.get("save"))
+                            if patterns and can_save is None:
+                                can_save = await self._can_save_project_approval(cwd)
+                            saved = patterns if can_save else ()
+                            self._approval_routes[aid] = _ApprovalRoute(sid, cwd, saved)
                             await self._emit(sid, tid, "item/commandExecution/requestApproval", {
-                                SERVER_REQUEST_ID_KEY: aid, "availableDecisions": ["accept", "decline"],
+                                SERVER_REQUEST_ID_KEY: aid, "availableDecisions": ["accept", "decline"] + (["acceptAlways"] if saved else []),
                                 "reason": f"OpenCode: {action}", "command": "\n".join(str(s) for s in resources), "cwd": cwd,
+                                "savePatterns": list(saved),
                             })
                     for aid in pending - current:
                         self._approval_routes.pop(aid, None)
@@ -533,9 +564,19 @@ def _attachment_payload(items: list[dict]) -> list[dict[str, str]]:
     return files
 
 
-def _permissions(profile: str) -> list[dict[str, str]]:
-    rules = [{"action": "*", "resource": "*", "effect": "ask"}]
-    denied = ["external_directory", "automation", "automation_create", "task", "question", "webfetch", "websearch"]
+def _approval_save_patterns(action: str, value: Any) -> tuple[str, ...]:
+    # Do not expose native "always" for an entire tool or an unknown/sensitive action.
+    if action not in {"shell", "edit"} or not isinstance(value, list) or not value or len(value) > 20:
+        return ()
+    if any(not isinstance(rule, str) or len(rule) > 1000 or not any(ch.isalnum() for ch in rule) or any(ord(ch) < 32 for ch in rule) for rule in value):
+        return ()
+    return tuple(value)
+
+
+def _permissions(profile: str, *, native: bool = False) -> list[dict[str, str]]:
+    # Without a wildcard override, OpenCode applies its native defaults and configured permission rules.
+    rules = [] if native else [{"action": "*", "resource": "*", "effect": "ask"}]
+    denied = ["external_directory", "automation", "automation_create", "task", "subagent", "question", "webfetch", "websearch"]
     if profile == ":read-only":
         denied += ["edit", "write", "patch", "shell"]
     return rules + [{"action": action, "resource": "*", "effect": "deny"} for action in denied]

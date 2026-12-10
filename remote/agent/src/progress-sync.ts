@@ -6,7 +6,7 @@ export function shouldRelayAcceptedRun(operation: string, runId: string, previou
 }
 
 export class RunApprovalProjection {
-  private readonly pending = new Map<string, { requestId: string; reason: string; command: string; availableDecisions?: string[] }>();
+  private readonly pending = new Map<string, { requestId: string; reason: string; command: string; availableDecisions?: string[]; savePatterns?: string[] }>();
   private sequence: number;
 
   constructor(snapshot: Record<string, unknown>) {
@@ -37,9 +37,11 @@ export class RunApprovalProjection {
     const requestId = stringField(value, "requestId");
     if (!requestId || this.pending.has(requestId)) return false;
     const choices = value.availableDecisions;
+    const savePatterns = Array.isArray(value.savePatterns) ? value.savePatterns.filter((rule): rule is string => typeof rule === "string" && rule.length > 0) : [];
     this.pending.set(requestId, {
       requestId, reason: stringField(value, "reason"), command: stringField(value, "command"),
-      ...(Array.isArray(choices) && choices.length ? { availableDecisions: choices.filter((choice): choice is string => choice === "accept" || choice === "decline") } : {}),
+      ...(Array.isArray(choices) && choices.length ? { availableDecisions: choices.filter((choice): choice is string => choice === "accept" || choice === "decline" || (choice === "acceptAlways" && savePatterns.length > 0)) } : {}),
+      ...(savePatterns.length > 0 ? { savePatterns } : {}),
     });
     return true;
   }

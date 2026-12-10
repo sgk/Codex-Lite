@@ -5,11 +5,13 @@ import { groupChatTree, retryComposerTarget, webRunApproval } from "./conversati
 test("ウェブでも現在の実行の承認だけを操作できる", () => {
   const desktop = { requestId: "a", reason: "確認", command: "git status", availableDecisions: ["decline"] };
   assert.deepEqual(webRunApproval("run", "waiting_for_approval", desktop), {
-    runId: "run", requestId: "a", summary: "確認 / 対象コマンド: git status", canApprove: false, canDecline: true,
+    runId: "run", requestId: "a", summary: "確認 / 対象コマンド: git status", canApprove: false, canDecline: true, canApproveAlways: false, savePatterns: [],
   });
   assert.equal(webRunApproval("run", "waiting_for_approval", { ...desktop, runId: "old" }), undefined);
   assert.equal(webRunApproval("run", "running", desktop), undefined);
   assert.equal(webRunApproval("run", "waiting_for_approval", { requestId: "web-task", runId: "run" })?.canApprove, true);
+  assert.equal(webRunApproval("run", "waiting_for_approval", { ...desktop, availableDecisions: ["acceptAlways"] })?.canApproveAlways, false);
+  assert.deepEqual(webRunApproval("run", "waiting_for_approval", { ...desktop, availableDecisions: ["acceptAlways"], savePatterns: ["git status *"] })?.savePatterns, ["git status *"]);
 });
 
 test("サブエージェントを明示された親の下に表示し、親が見えないチャットは選択可能にする", () => {
