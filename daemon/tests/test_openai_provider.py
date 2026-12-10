@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import os
 from pathlib import Path
 
 import pytest
 
-from codex_lite_daemon.app_server import AppServerClient, AppServerClientPool
+from codex_lite_daemon.app_server import AppServerClient, AppServerClientPool, AppServerNotification
 from codex_lite_daemon.app_services import AppServerRunService, AppServerThreadService
 from codex_lite_daemon.db import Database
 from codex_lite_daemon.errors import AppError
@@ -57,7 +58,8 @@ def test_paginated_transcript_takes_user_text_from_completed_user_items_only():
     }}, 1) is None
 
 
-async def test_api_send_keeps_the_model_selected_when_queued_and_same_visible_chat(tmp_path, monkeypatch):
+@pytest.mark.parametrize("api_provider", ["openai-api", "opencode"])
+async def test_api_send_keeps_the_model_selected_when_queued_and_same_visible_chat(tmp_path, monkeypatch, api_provider):
     monkeypatch.setattr("codex_lite_daemon.app_services.read_openai_api_key", lambda: "sk-unit-test")
     project_dir = tmp_path / "project"
     project_dir.mkdir()
@@ -79,7 +81,8 @@ async def test_api_send_keeps_the_model_selected_when_queued_and_same_visible_ch
                 return {"thread": {"id": self.thread_id}}
             return await super().request(method, params)
 
-    servers = {"openai": Server("original-thread"), "openai-api": Server("api-thread")}
+    api_model = f"{api_provider}:gpt-5-codex"
+    servers = {"openai": Server("original-thread"), api_provider: Server("api-thread")}
 
     class Pool:
         def client_for_provider(self, provider):
@@ -90,40 +93,53 @@ async def test_api_send_keeps_the_model_selected_when_queued_and_same_visible_ch
     runs = AppServerRunService(projects, threads, messages, Pool(), max_concurrent_runs=2, settings=settings, db=db)
     project_id = projects.create_project(str(project_dir))["id"]
     chat_id = chats.create_chat(project_id, "same visible chat")["id"]
+    async def finish(server, thread_id, text):
+        common = {"threadId": thread_id, "turnId": "turn_1"}
+        queue = server.subscribers[-1]
+        queue.put_nowait(AppServerNotification("item/completed", {**common, "item": {
+            "id": "answer", "type": "agentMessage", "phase": "final_answer", "text": text,
+        }}))
+        queue.put_nowait(AppServerNotification("turn/completed", {**common, "turn": {"id": "turn_1", "status": "completed"}}))
+        await asyncio.wait_for(asyncio.gather(*runs._watcher_tasks), 3)
+
     chats.upsert_provider_thread(project_id, chat_id, "openai", "original-thread", history_initialized=True)
     messages.insert_message(chat_id, "user", "元の指示\n二行目", kind="instruction")
     messages.insert_message(chat_id, "assistant", "  途中の情報。\n", kind="work")
     messages.insert_message(chat_id, "tool", "非表示情報", kind="activity")
     try:
-        accepted = await runs.submit_message(project_id, chat_id, "次の指示", request_id="pending", requested_model="openai-api:gpt-5-codex")
-        assert runs.get_run(accepted["runId"])["provider"] == "openai-api"
+        accepted = await runs.submit_message(project_id, chat_id, "次の指示", request_id="pending", requested_model=api_model)
+        assert runs.get_run(accepted["runId"])["provider"] == api_provider
         chats.update_chat_settings(project_id, chat_id, {"model": "gpt-5-codex"})
         await runs._submission_tasks[accepted["runId"]]
         assert not servers["openai"].requests
-        api_calls = servers["openai-api"].requests
-        assert any(method == "thread/start" and params["model"] == "gpt-5-codex" for method, params in api_calls)
+        api_calls = servers[api_provider].requests
+        if api_provider == "opencode":
+            assert any(method == "thread/settings/update" and params["model"] == "gpt-5-codex" for method, params in api_calls)
+        else:
+            assert any(method == "thread/start" and params["model"] == "gpt-5-codex" for method, params in api_calls)
         sent = next(params for method, params in api_calls if method == "turn/start")
         assert sent["threadId"] == "api-thread"
         inp = sent["input"][0]["text"]
         assert '元の指示\\n二行目' in inp and '  途中の情報。\\n' in inp
         assert inp.count("次の指示") == 1 and "非表示情報" not in inp
-        assert chats.get_provider_thread(project_id, chat_id, "openai-api")["thread_id"] == "api-thread"
+        assert chats.get_provider_thread(project_id, chat_id, api_provider)["thread_id"] == "api-thread"
         assert chats.get_provider_thread(project_id, chat_id, "openai")["thread_id"] == "original-thread"
         assert chats.get_chat(project_id, chat_id)["title"] == "same visible chat"
         with pytest.raises(AppError, match="different content"):
             await runs.submit_message(project_id, chat_id, "次の指示", request_id="pending", requested_model="gpt-5-codex")
-        messages.insert_message(chat_id, "assistant", "API側の回答", run_id=accepted["runId"], kind="conclusion")
-        runs.runs[accepted["runId"]].status = "succeeded"
-        runs._finish_run_row(accepted["runId"], "succeeded")
+        await finish(servers[api_provider], "api-thread", "API側の回答")
         returned = await runs.submit_message(project_id, chat_id, "サブスクに戻す", requested_model="gpt-5-codex")
         await runs._submission_tasks[returned["runId"]]
         sent = next(params for method, params in servers["openai"].requests if method == "turn/start")
         assert sent["threadId"] == "original-thread"
         assert "API側の回答" in sent["input"][0]["text"]
         assert runs.get_run(returned["runId"])["provider"] == "openai"
-        assert db.fetchone("SELECT accepted_model FROM runs WHERE id = ?", (accepted["runId"],))["accepted_model"] == "openai-api:gpt-5-codex"
+        assert db.fetchone("SELECT accepted_model FROM runs WHERE id = ?", (accepted["runId"],))["accepted_model"] == api_model
+        await finish(servers["openai"], "original-thread", "サブスク側の回答")
     finally:
+        await runs.close_submissions()
         await runs.close_watchers()
+        await runs.flush_events()
         db.close()
 
 

@@ -28,6 +28,7 @@ from .daemon_log import RedirectedDaemonLog, daemon_logging_config
 from .codex_state import CodexStateService
 from .deepseek import DEEPSEEK_PROVIDER, deepseek_model_ids, deepseek_reasoning_efforts, model_provider_for_model
 from .openai_api import OPENAI_API_MODEL_PREFIX, OPENAI_API_PROVIDER, read_openai_api_key
+from .opencode import OPENCODE_PREFIX, OPENCODE_PROVIDER, executable as opencode_executable
 from .db import Database
 from .dynamic_tools import CodexLiteDynamicTools
 from .errors import AppError
@@ -78,7 +79,13 @@ def create_app(config: Config | None = None) -> Starlette:
     app_usage = AppServerUsageService(app_servers, usage_tracking=usage_tracking)
     runs.recover_stale_runs()
     use_app_server = cfg.runner_mode == "app-server"
-    automation_runner = SimpleNamespace(start_message_run=app_runs.submit_message) if use_app_server else runs
+    async def submit_automation(project_id: str, chat_id: str, content: str) -> dict:
+        settings = app_threads.settings_for_chat(project_id, chat_id)
+        if model_provider_for_model(settings.model) == OPENCODE_PROVIDER:
+            raise AppError("opencode_manual_only", "OpenCodeの統合は手動送信のみです。", 409)
+        return await app_runs.submit_message(project_id, chat_id, content, requested_model=settings.model)
+
+    automation_runner = SimpleNamespace(start_message_run=submit_automation) if use_app_server else runs
     remote_gateway = RemoteGateway(db, projects, chats, app_threads, runs, app_runs, app_settings, transcript_import, use_app_server)
     automations.set_change_listener(remote_gateway.mark_catalog_changed)
     dynamic_tools.set_change_listener(remote_gateway.mark_catalog_changed)
@@ -211,10 +218,16 @@ def create_app(config: Config | None = None) -> Starlette:
     @get("/models")
     async def list_models() -> dict:
         if not use_app_server:
-            return _model_list_out(_static_model_options(app_settings.model), {}, app_settings.model, dynamic=False)
+            return _model_list_out(_static_model_options(app_settings.model), {}, app_settings.model, dynamic=False) | {"openCodeInstalled": False}
         async def catalog(provider: str) -> tuple[list[str], dict[str, list[str]]]:
             try:
                 response = await app_servers.client_for_provider(provider).request("model/list", {})
+                if provider == OPENCODE_PROVIDER:
+                    rows = response.get("data", [])
+                    return ([row["id"] for row in rows], {
+                        row["id"]: [v["reasoningEffort"] for v in row["supportedReasoningEfforts"]]
+                        for row in rows
+                    })
                 return _model_catalog_from_response(response)
             except AppError:
                 return [], {}
@@ -226,6 +239,10 @@ def create_app(config: Config | None = None) -> Starlette:
             api_models, api_efforts = await catalog(OPENAI_API_PROVIDER)
             models.extend(OPENAI_API_MODEL_PREFIX + model for model in api_models if not model.startswith("deepseek-"))
             efforts_by_model.update({OPENAI_API_MODEL_PREFIX + model: efforts for model, efforts in api_efforts.items()})
+        if opencode_executable():
+            opencode_models, opencode_efforts = await catalog(OPENCODE_PROVIDER)
+            models.extend(OPENCODE_PREFIX + model for model in opencode_models)
+            efforts_by_model.update({OPENCODE_PREFIX + model: levels for model, levels in opencode_efforts.items()})
         return _model_list_out(models, efforts_by_model, app_settings.model, dynamic=bool(models))
 
     @post("/send/prepare")
@@ -233,10 +250,12 @@ def create_app(config: Config | None = None) -> Starlette:
         model = _optional_str(body, "model") if body else None
         selected = (model or "") if body and "model" in body else app_settings.model
         provider = model_provider_for_model(selected)
-        if selected in {"openai:select", "openai-api:", "deepseek-"}:
+        if selected in {"openai:select", "openai-api:", "deepseek-", OPENCODE_PREFIX}:
             raise AppError("provider_model_required", "選択したプロバイダのモデルを選んでください。", 422)
         if use_app_server:
             await app_servers.client_for_provider(provider).prepare()
+        elif provider == OPENCODE_PROVIDER:
+            raise AppError("opencode_unavailable", "このデーモンの実行モードではOpenCodeを利用できません。", 409)
         return {"ready": True, "provider": provider}
 
     @get("/usage/capacity")
@@ -494,8 +513,8 @@ def create_app(config: Config | None = None) -> Starlette:
     @post("/projects/{project_id}/chats/{chat_id}/messages")
     async def create_message(project_id: str, chat_id: str, body: dict) -> dict:
         content = _required_str(body, "content", min_length=1)
+        requested_model = _normalized_model(_optional_str(body, "model") or "") if body.get("model") is not None else None
         if use_app_server:
-            requested_model = _normalized_model(_optional_str(body, "model") or "") if body.get("model") is not None else None
             followup_run_id = _optional_str(body, "followupRunId")
             if followup_run_id:
                 previous = app_runs.get_run(followup_run_id)
@@ -506,6 +525,8 @@ def create_app(config: Config | None = None) -> Starlette:
             else:
                 result = await app_runs.submit_message(project_id, chat_id, content, _attachments(body), _optional_str(body, "requestId"), requested_model=requested_model)
         else:
+            if model_provider_for_model(requested_model if requested_model is not None else app_threads.settings_for_chat(project_id, chat_id).model) == OPENCODE_PROVIDER:
+                raise AppError("opencode_unavailable", "このデーモンの実行モードではOpenCodeを利用できません。", 409)
             result = runs.start_message_run(project_id, chat_id, content)
         return result
 
@@ -579,6 +600,9 @@ def create_app(config: Config | None = None) -> Starlette:
             str(run.get("id") or "")
             for run in active_runs
             if str(run.get("status") or "") in {"queued", "running"} and str(run.get("chatId") or "")
+            and not (use_app_server and model_provider_for_model(str((db.fetchone(
+                "SELECT accepted_model FROM runs WHERE id=?", (run["id"],)
+            ) or {}).get("accepted_model") or "")) == OPENCODE_PROVIDER)
         ]
         return {"markedCount": chats.mark_resume_on_start(run_ids)}
 
@@ -604,6 +628,9 @@ def create_app(config: Config | None = None) -> Starlette:
                 if use_app_server:
                     source = db.fetchone("SELECT provider, accepted_model FROM runs WHERE id = ?", (source_run_id,)) or {}
                     accepted_model = source.get("accepted_model")
+                    if source.get("provider") == OPENCODE_PROVIDER or model_provider_for_model(accepted_model or "") == OPENCODE_PROVIDER:
+                        chats.clear_resume_on_start(chat_id, run_id=source_run_id)
+                        continue
                     if accepted_model is None:
                         current_provider = model_provider_for_model(app_threads.settings_for_chat(project_id, chat_id).model)
                         original_provider = source.get("provider")
@@ -995,6 +1022,8 @@ def _model_ids_from_response(response: object) -> list[str]:
 
 
 def _static_reasoning_efforts(model: str = "") -> list[str]:
+    if model.startswith(OPENCODE_PREFIX):
+        return [""]
     if model.strip().lower().startswith("deepseek-"):
         return ["", *deepseek_reasoning_efforts()]
     if model in _STATIC_OPENAI_REASONING_EFFORTS:
@@ -1018,6 +1047,7 @@ def _model_list_out(models: list[str], efforts_by_model: dict[str, list[str]], s
         "dynamic": dynamic,
         "openAiApiConfigured": bool(read_openai_api_key()),
         "deepSeekConfigured": bool(configured_deepseek_models),
+        "openCodeInstalled": bool(opencode_executable()),
     }
 
 
@@ -1034,6 +1064,7 @@ def _settings_out(settings: AppServerRuntimeSettings, models: list[str], recent_
         "availableModels": models,
         "openAiApiConfigured": bool(read_openai_api_key()),
         "deepSeekConfigured": bool(deepseek_model_ids()),
+        "openCodeInstalled": bool(opencode_executable()),
         "availableReasoningEfforts": _static_reasoning_efforts(settings.model),
         "recentModelReasoningChoices": [
             {

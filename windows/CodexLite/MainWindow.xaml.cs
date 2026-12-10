@@ -133,10 +133,12 @@ public partial class MainWindow : Window
     private bool _remoteListenerFailed;
     private sealed record ModelChoice(string Model, string ReasoningEffort, bool IsRecent);
     private const string OpenAiApiPrefix = "openai-api:";
+    private const string OpenCodePrefix = "opencode:";
     private const string SelectOpenAiModel = "openai:select";
     private const string SelectDeepSeekModel = "deepseek-";
     private List<ModelChoice> _providerModelChoices = new();
     private bool _openAiApiConfigured;
+    private bool _openCodeInstalled;
     private bool _deepSeekConfigured;
     private sealed class ChatHistoryCacheEntry
     {
@@ -3582,8 +3584,8 @@ public partial class MainWindow : Window
     private void SetUsageProviderText(string provider)
     {
         var isDeepSeek = string.Equals(provider, "deepseek", StringComparison.OrdinalIgnoreCase);
-        UsageProviderText.Text = isDeepSeek ? "提供元: DeepSeek" : provider == "openai-api" ? "提供元: OpenAI API" : "提供元: OpenAI / Codex";
-        UsageBalanceBorder.Visibility = provider == "openai-api" ? Visibility.Collapsed : Visibility.Visible;
+        UsageProviderText.Text = isDeepSeek ? "提供元: DeepSeek" : provider == "opencode" ? "提供元: OpenCode / OpenAI API" : provider == "openai-api" ? "提供元: OpenAI API" : "提供元: OpenAI / Codex";
+        UsageBalanceBorder.Visibility = provider is "openai-api" or "opencode" ? Visibility.Collapsed : Visibility.Visible;
         CodexCreditsPanel.Visibility = provider == "openai" ? Visibility.Visible : Visibility.Collapsed;
         DeepSeekBalancePanel.Visibility = isDeepSeek ? Visibility.Visible : Visibility.Collapsed;
         Grid.SetColumn(isDeepSeek ? DeepSeekBalancePanel : CodexCreditsPanel, 0);
@@ -3854,12 +3856,14 @@ public partial class MainWindow : Window
         var isCancellingSelectedRun = _selectedChat is not null && _cancellingRunChatIds.Contains(_selectedChat.Id);
         var hasLiteRun = _activeRunsByChat.Count > 0;
         var isViewingActiveRunChat = selectedRun is not null;
+        var isOpenCodeRun = isViewingActiveRunChat && ProviderForModel(SelectedModel(ChatModelBox)) == "opencode";
         var hasChatComposerContent = HasChatComposerContent();
         var hasNewChatComposerContent = HasNewChatComposerContent();
         var externalProcessing = IsLikelyExternalProcessing();
         var canAttach = CanAttachToComposer();
         var canSendOrSteer = canContinueChat
             && hasChatComposerContent
+            && !isOpenCodeRun
             && !isCancellingSelectedRun
             && !externalProcessing
             && (isViewingActiveRunChat || (!_isApplyingRuntimeSetting && CanUseProviderModel(SelectedModel(ChatModelBox))));
@@ -3874,10 +3878,11 @@ public partial class MainWindow : Window
         MessageBox.IsEnabled = canContinueChat;
         AttachButton.IsEnabled = canAttach && _selectedChat is not null;
         PasteImageButton.IsEnabled = canAttach && _selectedChat is not null;
-        SendButton.Content = isViewingActiveRunChat ? "追加指示" : "送信";
+        SendButton.Content = isViewingActiveRunChat && !isOpenCodeRun ? "追加指示" : "送信";
         SendButton.IsEnabled = canSendOrSteer;
         SendButton.ToolTip = !canContinueChat
             ? "このチャットはCodex Liteから継続できません。"
+            : isOpenCodeRun ? "OpenCodeの実行終了後に次の指示を送信してください。"
             : !isViewingActiveRunChat && !CanUseProviderModel(SelectedModel(ChatModelBox))
             ? "利用できるプロバイダとモデルを選択してください。"
             : !_isDaemonHttpReady
@@ -6253,7 +6258,7 @@ public partial class MainWindow : Window
     private void ApplyRuntimeSettingsSelection(AppSettingsDto settings)
     {
         _runtimeSettings = settings;
-        SetProviderAvailability(settings.OpenAiApiConfigured, settings.DeepSeekConfigured);
+        SetProviderAvailability(settings.OpenAiApiConfigured, settings.DeepSeekConfigured, settings.OpenCodeInstalled);
         UpdateModelChoices(settings.AvailableModels, settings.RecentModelReasoningChoices);
         ApplyRuntimeSettingsToControls(settings, NewChatPermissionModeBox, NewChatModelBox, NewChatReasoningEffortBox);
         SetNewChatRuntimeSettingsControlsEnabled(true);
@@ -6266,7 +6271,7 @@ public partial class MainWindow : Window
 
     private void ApplyChatRuntimeSettingsSelection(AppSettingsDto settings)
     {
-        SetProviderAvailability(settings.OpenAiApiConfigured, settings.DeepSeekConfigured);
+        SetProviderAvailability(settings.OpenAiApiConfigured, settings.DeepSeekConfigured, settings.OpenCodeInstalled);
         UpdateModelChoices(settings.AvailableModels, settings.RecentModelReasoningChoices);
         ApplyRuntimeSettingsToControls(settings, ChatPermissionModeBox, ChatModelBox, ChatReasoningEffortBox);
         RefreshSendTransportReadiness();
@@ -6292,7 +6297,7 @@ public partial class MainWindow : Window
 
     private void InitializeChatRuntimeSettings()
     {
-        SetProviderAvailability(false, false);
+        SetProviderAvailability(false, false, false);
         PopulatePermissionModeChoices(NewChatPermissionModeBox);
         PopulatePermissionModeChoices(ChatPermissionModeBox);
         UpdateModelChoices(Array.Empty<string>());
@@ -6422,32 +6427,37 @@ public partial class MainWindow : Window
         }
     }
 
-    private static string ProviderForModel(string model) => model.StartsWith(OpenAiApiPrefix, StringComparison.Ordinal)
+    private static string ProviderForModel(string model) => model.StartsWith(OpenCodePrefix, StringComparison.Ordinal)
+        ? "opencode" : model.StartsWith(OpenAiApiPrefix, StringComparison.Ordinal)
         ? "openai-api" : model.StartsWith("deepseek-", StringComparison.OrdinalIgnoreCase) ? "deepseek" : "openai";
 
-    private static string ModelName(string model) => model.StartsWith(OpenAiApiPrefix, StringComparison.Ordinal)
+    private static string ModelName(string model) => model.StartsWith(OpenCodePrefix, StringComparison.Ordinal)
+        ? model[OpenCodePrefix.Length..] : model.StartsWith(OpenAiApiPrefix, StringComparison.Ordinal)
         ? model[OpenAiApiPrefix.Length..] : model;
 
     private static string UnselectedModel(string provider) => provider switch
     {
         "openai-api" => OpenAiApiPrefix,
+        "opencode" => OpenCodePrefix,
         "deepseek" => SelectDeepSeekModel,
         _ => SelectOpenAiModel,
     };
 
-    private static bool IsUnselectedModel(string model) => model is OpenAiApiPrefix or SelectDeepSeekModel or SelectOpenAiModel;
+    private static bool IsUnselectedModel(string model) => model is OpenAiApiPrefix or OpenCodePrefix or SelectDeepSeekModel or SelectOpenAiModel;
 
     private bool CanUseProviderModel(string model) => !IsUnselectedModel(model) && (ProviderForModel(model) switch
     {
         "openai-api" => _openAiApiConfigured,
+        "opencode" => _openCodeInstalled,
         "deepseek" => _deepSeekConfigured,
         _ => true,
     });
 
-    private void SetProviderAvailability(bool openAi, bool deepSeek)
+    private void SetProviderAvailability(bool openAi, bool deepSeek, bool openCode)
     {
         _openAiApiConfigured = openAi;
         _deepSeekConfigured = deepSeek;
+        _openCodeInstalled = openCode;
         var loading = _isLoadingRuntimeSettings;
         _isLoadingRuntimeSettings = true;
         try
@@ -6460,6 +6470,7 @@ public partial class MainWindow : Window
                 box.Items.Add(new ComboBoxItem { Tag = "openai", Content = "OpenAIサブスク" });
                 box.Items.Add(new ComboBoxItem { Tag = "openai-api", Content = openAi ? "OpenAI API" : "OpenAI API（未設定）", IsEnabled = openAi });
                 box.Items.Add(new ComboBoxItem { Tag = "deepseek", Content = deepSeek ? "DeepSeek API" : "DeepSeek API（未設定）", IsEnabled = deepSeek });
+                box.Items.Add(new ComboBoxItem { Tag = "opencode", Content = openCode ? "OpenCode / OpenAI API" : "OpenCode（未導入）", IsEnabled = openCode });
                 box.SelectedValue = selected;
             }
         }
@@ -6469,6 +6480,11 @@ public partial class MainWindow : Window
     private void ApplyProviderModels(ComboBox providerBox, ComboBox modelBox, string selected)
     {
         var provider = providerBox.SelectedValue as string ?? "openai";
+        var permissionBox = ReferenceEquals(modelBox, NewChatModelBox) ? NewChatPermissionModeBox : ChatPermissionModeBox;
+        if (provider == "opencode")
+            permissionBox.ToolTip = "OpenCodeでは操作ごとに承認が必要です。";
+        else
+            permissionBox.ClearValue(FrameworkElement.ToolTipProperty);
         var choices = _providerModelChoices.Where(choice => ProviderForModel(choice.Model) == provider && !IsUnselectedModel(choice.Model)).ToList();
         var placeholder = UnselectedModel(provider);
         choices.Insert(choices.Count(choice => choice.IsRecent), new ModelChoice(placeholder, "", false));
@@ -6508,7 +6524,7 @@ public partial class MainWindow : Window
 
     private void ApplyModelList(ModelListDto modelList)
     {
-        SetProviderAvailability(modelList.OpenAiApiConfigured, modelList.DeepSeekConfigured);
+        SetProviderAvailability(modelList.OpenAiApiConfigured, modelList.DeepSeekConfigured, modelList.OpenCodeInstalled);
         if (modelList.Dynamic || _discoveredModels.Count == 0)
         {
             _discoveredModels.Clear();

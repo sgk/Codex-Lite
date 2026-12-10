@@ -42,6 +42,14 @@ ${EDITOR:-nano} ~/.config/codex-lite/openai.env
 
 再起動後、送信欄で「プロバイダ → OpenAI API」を選び、使用するモデルを選択します。同じチャット内で「OpenAIサブスク」へ戻せます。API利用はOpenAI Platform側の利用となり、サブスク枠とは別です。`codex login --with-api-key` で通常のCodex認証を置き換える必要はありません。キーをチャット、クラウド同期設定、リポジトリには入れないでください。サブスク上限や認証失敗時に自動で切り替わることはありません。
 
+## OpenCodeでOpenAI APIを使う
+
+WSLにOpenCode v2をインストールし、OpenCode内の `/connect` で OpenAI の **APIキー認証** を設定します。Codex Liteの送信欄で「プロバイダ → OpenCode / OpenAI API」を選び、モデルを選択してください。デスクトップとWebのどちらから送っても、デスクトップ側のWSLで実行します。
+
+この選択ではCodexを経由せず、[OpenCodeのローカルAPI](https://opencode.ai/docs/build/api)を使います。Codex Liteの `openai.env` やCodexのサブスク認証とは別です。特典キーは、このOpenCode側にのみ設定してください。同じチャット内で切り替えられますが、引き継ぐのは会話本文で、前の実行環境やツールの状態は引き継ぎません。
+
+OpenCodeは手動送信・停止に対応します。コマンドや編集の承認はその都度求め、許可された操作はWSLのユーザー権限で実行されます。Codexのサンドボックスと同等ではありません。実行中の追加指示、Codex Liteのオートメーション、再起動後の自動再開には対応しません。実行が終わってから次の指示を送ってください。
+
 ## DeepSeek APIキーの設定
 
 DeepSeekを使用する場合は、WSL側の次のファイルにAPIキーを保存します。Windows側の `.codex` や、このリポジトリ内には保存しません。

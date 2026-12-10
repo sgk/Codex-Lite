@@ -13,6 +13,7 @@ from .errors import AppError
 from .file_service import FileService, is_remote_document_path
 from .deepseek import model_provider_for_model
 from .openai_api import OPENAI_API_PROVIDER
+from .opencode import OPENCODE_PROVIDER
 from .util.time import utc_now
 
 
@@ -282,6 +283,7 @@ class RemoteGateway:
         if operation == "send_message":
             project_id = _required_text(payload.get("projectId"), "projectId")
             chat_id = _required_text(payload.get("chatId"), "chatId")
+            self._reject_legacy_opencode(requested_model, self.app_threads.settings_for_chat(project_id, chat_id).model)
             content = _required_text(payload.get("content"), "content", 1, 100_000)
             attachments = _remote_attachments(payload)
             if attachments and not self.use_app_server:
@@ -293,6 +295,7 @@ class RemoteGateway:
 
         if operation == "create_chat":
             project_id = _required_text(payload.get("projectId"), "projectId")
+            self._reject_legacy_opencode(requested_model, self.app_settings.model)
             title = _optional_text(payload.get("title"), 200) or "New Chat"
             if self.use_app_server:
                 self._require_explicit_api_model(requested_model, self.app_settings.model)
@@ -335,9 +338,13 @@ class RemoteGateway:
             return await self.app_runs.resolve_approval(run_id, _required_text(payload.get("requestId"), "requestId"), decision)
         raise AppError("remote_operation_not_allowed", "Remote operation is not allowed.", 400)
 
+    def _reject_legacy_opencode(self, requested_model: str | None, stored_model: str) -> None:
+        if not self.use_app_server and model_provider_for_model(stored_model if requested_model is None else requested_model) == OPENCODE_PROVIDER:
+            raise AppError("opencode_unavailable", "このデーモンの実行モードではOpenCodeを利用できません。", 409)
+
     @staticmethod
     def _require_explicit_api_model(requested_model: str | None, stored_model: str) -> None:
-        if requested_model is None and model_provider_for_model(stored_model) == OPENAI_API_PROVIDER:
+        if requested_model is None and model_provider_for_model(stored_model) in {OPENAI_API_PROVIDER, OPENCODE_PROVIDER}:
             raise AppError("remote_api_model_required", "Webでプロバイダとモデルを確認してから送信してください。", 409)
 
     def stream_events(self, run_id: str, after_sequence: int | None = None) -> AsyncIterator[bytes]:

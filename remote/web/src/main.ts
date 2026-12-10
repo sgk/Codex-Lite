@@ -1106,6 +1106,7 @@ async function sendInstruction(): Promise<void> {
   if (!elements.newChat.checked && !elements.chat.value) return showError("チャットを選択してください。");
   const activeRunId = elements.newChat.checked ? "" : selectedActiveRunId();
   if (runtimeSaving || runtimeReadyKey !== runtimeSelectionKey()) return showError("プロバイダ設定を取得中です。");
+  if (activeRunId && elements.provider.value === "opencode") return showError("OpenCodeの実行終了後に次の指示を送信してください。");
   if (!activeRunId && (isUnselectedModel(elements.model.value) || elements.provider.selectedOptions[0]?.disabled !== false)) {
     return showError("利用できるプロバイダとモデルを選択してください。");
   }
@@ -1751,13 +1752,14 @@ async function refreshRuntime(force = false): Promise<void> {
 }
 
 function runtimeSelectionKey(): string { return `${elements.device.value}/${elements.project.value}/${elements.chat.value}`; }
-function providerForModel(model: string): string { return model.startsWith("openai-api:") ? "openai-api" : model.toLowerCase().startsWith("deepseek-") ? "deepseek" : "openai"; }
-function unselectedModel(provider: string): string { return provider === "openai-api" ? "openai-api:" : provider === "deepseek" ? "deepseek-" : "openai:select"; }
+function providerForModel(model: string): string { return model.startsWith("opencode:") ? "opencode" : model.startsWith("openai-api:") ? "openai-api" : model.toLowerCase().startsWith("deepseek-") ? "deepseek" : "openai"; }
+function unselectedModel(provider: string): string { return provider === "opencode" ? "opencode:" : provider === "openai-api" ? "openai-api:" : provider === "deepseek" ? "deepseek-" : "openai:select"; }
 function isUnselectedModel(model: string): boolean { return model === unselectedModel(providerForModel(model)); }
-function modelName(model: string): string { return model.startsWith("openai-api:") ? model.slice("openai-api:".length) : model; }
+function modelName(model: string): string { return model.replace(/^(openai-api|opencode):/, ""); }
 
 function setProviderModels(selected: string): void {
   const provider = elements.provider.value;
+  elements.approvalLevel.title = provider === "opencode" ? "OpenCodeでは操作ごとに承認が必要です。" : "";
   const options = [...new Set([selected, ...runtimeModels])]
     .filter((model) => providerForModel(model) === provider && !isUnselectedModel(model))
     .map((value) => ({ value, label: modelName(value) || "既定" }));
@@ -1779,13 +1781,15 @@ function applyRuntime(result: Record<string, unknown>): void {
   runtimeModels = ["", ...availableModels];
   const apiConfigured = models.openAiApiConfigured === true || settings.openAiApiConfigured === true;
   const deepSeekConfigured = models.deepSeekConfigured === true || settings.deepSeekConfigured === true || availableModels.some((model) => providerForModel(model) === "deepseek");
+  const openCodeInstalled = models.openCodeInstalled === true || settings.openCodeInstalled === true;
   replaceSelectOptions(elements.provider, [
     { value: "openai", label: "OpenAIサブスク" },
     { value: "openai-api", label: apiConfigured ? "OpenAI API" : "OpenAI API（未設定）" },
     { value: "deepseek", label: deepSeekConfigured ? "DeepSeek API" : "DeepSeek API（未設定）" },
+    { value: "opencode", label: openCodeInstalled ? "OpenCode / OpenAI API" : "OpenCode（未導入）" },
   ], providerForModel(currentModel));
   for (const option of Array.from(elements.provider.options)) {
-    option.disabled = (option.value === "openai-api" && !apiConfigured) || (option.value === "deepseek" && !deepSeekConfigured);
+    option.disabled = (option.value === "openai-api" && !apiConfigured) || (option.value === "deepseek" && !deepSeekConfigured) || (option.value === "opencode" && !openCodeInstalled);
   }
   setProviderModels(currentModel);
   updateReasoningOptions(text(settings.reasoningEffort));
@@ -1794,7 +1798,7 @@ function applyRuntime(result: Record<string, unknown>): void {
 }
 
 function updateReasoningOptions(selected = ""): void {
-  const fallback = ["", "low", "medium", "high", "xhigh", "max"];
+  const fallback = providerForModel(elements.model.value) === "opencode" ? [""] : ["", "low", "medium", "high", "xhigh", "max"];
   const efforts = [...new Set(["", ...(reasoningByModel[elements.model.value] ?? fallback)])];
   const labels: Record<string, string> = { "": "既定", minimal: "最小", low: "低", medium: "中", high: "高", xhigh: "最大", max: "最大+", ultra: "超高" };
   replaceSelectOptions(elements.reasoning, efforts.map((value) => ({ value, label: labels[value] || value })), selected);
@@ -1837,8 +1841,8 @@ function applyUsage(usage: Record<string, unknown> | undefined, error: string): 
   const provider = usage ? text(usage.provider) || "openai" : "";
   const isDeepSeek = provider === "deepseek";
   elements.usagePanel.classList.toggle("deepseek", isDeepSeek);
-  elements.usagePanel.classList.toggle("openai-api", provider === "openai-api");
-  elements.usageProvider.textContent = provider ? `提供元: ${isDeepSeek ? "DeepSeek" : provider === "openai-api" ? "OpenAI API" : "OpenAI / Codex"}` : "提供元: 取得不可";
+  elements.usagePanel.classList.toggle("openai-api", provider === "openai-api" || provider === "opencode");
+  elements.usageProvider.textContent = provider ? `提供元: ${isDeepSeek ? "DeepSeek" : provider === "opencode" ? "OpenCode / OpenAI API" : provider === "openai-api" ? "OpenAI API" : "OpenAI / Codex"}` : "提供元: 取得不可";
   const fetchedAt = Date.parse(text(usage?.fetchedAt));
   const observedAt = Number.isFinite(fetchedAt) ? fetchedAt : Date.now();
   applyUsageWindow(elements.usageFiveText, elements.usageFiveBar, elements.usageFiveStart, elements.usageFiveEnd, usage && isObject(usage.fiveHour) ? usage.fiveHour : undefined, error, observedAt);

@@ -11,6 +11,7 @@ from .config import Config
 from .deepseek import DEEPSEEK_PROVIDER, ensure_model_catalog
 from .errors import AppError
 from .openai_api import OPENAI_API_PROVIDER, api_home, read_openai_api_key
+from .opencode import OPENCODE_PROVIDER, OpenCodeClient
 from .process_env import codex_process_env
 from .runner.codex_runner import CodexRunner
 
@@ -546,12 +547,13 @@ class AppServerClientPool:
             "openai": AppServerClient(config, codex_runner, "openai"),
             OPENAI_API_PROVIDER: AppServerClient(config, codex_runner, OPENAI_API_PROVIDER),
             DEEPSEEK_PROVIDER: AppServerClient(config, codex_runner, DEEPSEEK_PROVIDER),
+            OPENCODE_PROVIDER: OpenCodeClient(config.app_data_dir / "opencode-service"),
         }
         # The OpenAI client is the default lifecycle target. DeepSeek joins
         # the shutdown set once it is actually selected.
         self._used_providers = {"openai"}
 
-    def client_for_provider(self, provider: str) -> AppServerClient:
+    def client_for_provider(self, provider: str) -> AppServerClient | OpenCodeClient:
         normalized = _normalize_provider(provider)
         self._used_providers.add(normalized)
         return self._clients[normalized]
@@ -595,7 +597,7 @@ def _link_global_agents_files(primary_home: Path, provider_home: Path) -> None:
 def _normalize_provider(provider: str | None) -> str:
     if provider is None:
         return "openai"
-    if provider not in {"openai", DEEPSEEK_PROVIDER, OPENAI_API_PROVIDER}:
+    if provider not in {"openai", DEEPSEEK_PROVIDER, OPENAI_API_PROVIDER, OPENCODE_PROVIDER}:
         raise AppError("invalid_provider", "Unknown Codex provider.", 400)
     return provider
 

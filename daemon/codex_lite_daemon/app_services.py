@@ -24,6 +24,7 @@ from .errors import AppError
 from .dynamic_tools import LIST_AUTOMATIONS_TOOL, CodexLiteDynamicTools
 from .provider_context import PROVIDER_CONTEXT_PREFIX
 from .openai_api import OPENAI_API_PROVIDER, codex_model, read_openai_api_key
+from .opencode import MODEL_ID as OPENCODE_MODEL_ID, OPENCODE_PREFIX, OPENCODE_PROVIDER
 from .run_service import EventHub
 from .services import ChatService, MessageService, ProjectService
 from .transcript_import import TranscriptImportService
@@ -32,6 +33,7 @@ from .util.ids import new_id
 from .util.time import utc_now
 
 
+EXACT_HISTORY_PROVIDERS = {OPENAI_API_PROVIDER, OPENCODE_PROVIDER}
 REASONING_PROGRESS_BATCH_SECONDS = 0.15
 REASONING_PROGRESS_MAX_BATCH_CHARS = 4096
 CANCEL_IDLE_WAIT_SECONDS = 15.0
@@ -247,6 +249,8 @@ class AppServerThreadService:
         files = []
         counted = set()
         for provider, thread_id, saved_path in sources:
+            if provider == OPENCODE_PROVIDER:
+                continue
             internal = provider != "openai"
             path = self.transcripts.find_transcript_path(
                 project_path, thread_id, saved_path, include_internal=internal, include_archived=archived,
@@ -511,7 +515,7 @@ class AppServerThreadService:
             # An imported conversation may predate Lite's own message rows.
             # Keep that native prefix when an API sibling joins the chat.
             native_boundary = (_message_timestamp(first_local)
-                               if any(row["provider"] == OPENAI_API_PROVIDER for row in provider_threads) else None)
+                               if any(row["provider"] in EXACT_HISTORY_PROVIDERS for row in provider_threads) else None)
             transcript_messages = [
                 message
                 for message in transcript_messages
@@ -540,6 +544,8 @@ class AppServerThreadService:
             return self.history.page(chat_id, max(1, min(limit, 500)), before_id)
 
     def _resolve_transcript_path(self, project_id: str, project_path: str, chat_id: str, session_id: str, transcript_path: Any, provider: str) -> Path | None:
+        if provider == OPENCODE_PROVIDER:
+            return None
         saved_path = str(transcript_path) if transcript_path else None
         include_internal = provider != "openai"
         resolved_path = self.transcripts.find_transcript_path(project_path, session_id, saved_path, include_internal=include_internal)
@@ -577,7 +583,7 @@ class AppServerThreadService:
         # configured (primarily compatibility for embedded/test callers).
         dedicated_deepseek = provider == DEEPSEEK_PROVIDER and getattr(getattr(app_server, "config", None), "deepseek_codex_home", None) is not None
         existing_provider_threads = self.chats.list_provider_threads(project_id, chat_id)
-        if provider == OPENAI_API_PROVIDER and not any(row["provider"] == "openai" for row in existing_provider_threads):
+        if provider in EXACT_HISTORY_PROVIDERS and not any(row["provider"] == "openai" for row in existing_provider_threads):
             original = _primary_openai_thread_id(chat, self.transcripts.config.codex_home)
             if original is not None:
                 self.chats.upsert_provider_thread(project_id, chat_id, "openai", original, chat["transcript_path"], history_initialized=True)
@@ -710,7 +716,7 @@ class AppServerUsageService:
         self.usage_tracking = usage_tracking
 
     async def read_capacity(self, provider: str = "openai", *, sample_only: bool = False) -> dict:
-        if provider == OPENAI_API_PROVIDER:
+        if provider in EXACT_HISTORY_PROVIDERS:
             return {"provider": provider, "fiveHour": None, "weekly": None, "deepseekBalance": None,
                     "codexCredits": None, "fetchedAt": utc_now()}
         if provider == DEEPSEEK_PROVIDER:
@@ -796,14 +802,18 @@ def _app_server_for_provider(app_server: Any, provider: str) -> Any:
     client_for_provider = getattr(app_server, "client_for_provider", None)
     if callable(client_for_provider):
         return client_for_provider(provider)
-    if provider == OPENAI_API_PROVIDER:
-        raise AppError("openai_api_unavailable", "OpenAI API専用の実行環境がありません。", 503)
+    if provider in EXACT_HISTORY_PROVIDERS:
+        raise AppError("provider_unavailable", "指定した専用の実行環境がありません。", 503)
     return app_server
 
 
 def _validate_api_model(model: str) -> None:
-    if model in {"openai:select", "openai-api:", "deepseek-"}:
+    if model in {"openai:select", "openai-api:", "deepseek-", OPENCODE_PREFIX}:
         raise AppError("provider_model_required", "選択したプロバイダのモデルを選んでください。", 422)
+    if model.startswith(OPENCODE_PREFIX):
+        if not OPENCODE_MODEL_ID.fullmatch(model.removeprefix(OPENCODE_PREFIX)):
+            raise AppError("opencode_model_required", "OpenCodeのOpenAI APIモデルを選択してください。", 422)
+        return
     if model_provider_for_model(model) != OPENAI_API_PROVIDER:
         return
     if not codex_model(model) or codex_model(model).lower().startswith("deepseek-"):
@@ -1011,6 +1021,8 @@ class AppServerRunService:
         if requested_model is not None and requested_model != settings.model:
             settings = replace(settings, model=requested_model, reasoning_effort="")
         _validate_api_model(settings.model)
+        if (handoff_preview or handoff_confirmation is not None) and model_provider_for_model(settings.model) == OPENCODE_PROVIDER:
+            raise AppError("opencode_handoff_not_supported", "OpenCodeでは履歴の置き換えを実行しません。通常送信で会話を引き継げます。", 409)
         run_id = new_id("run")
         handoff = None
         with self.chats.db.transaction():
@@ -1131,10 +1143,10 @@ class AppServerRunService:
         prior_context = ""
         provider_rows_before = self.chats.list_provider_threads(project_id, chat_id)
         last_provider = _latest_provider([row for row in provider_rows_before if row.get("history_initialized")])
-        has_api_history = any(row["provider"] == OPENAI_API_PROVIDER for row in provider_rows_before)
-        if handoff is None and (has_api_history or provider == OPENAI_API_PROVIDER) and last_provider != provider:
+        has_api_history = any(row["provider"] in EXACT_HISTORY_PROVIDERS for row in provider_rows_before)
+        if handoff is None and (has_api_history or provider in EXACT_HISTORY_PROVIDERS) and last_provider != provider:
             prior_context = await self.threads.context_for_auth_switch(project_id, chat_id, provider, (accepted_message or {}).get("id", ""))
-        elif handoff is None and provider != OPENAI_API_PROVIDER:
+        elif handoff is None and provider not in EXACT_HISTORY_PROVIDERS:
             prior_context = await self.threads.context_for_provider(
                 project_id, chat_id, provider, exclude_content=content,
                 exclude_message_id=accepted_message.get("id") if accepted_message else None,
@@ -1272,6 +1284,9 @@ class AppServerRunService:
         remove_deleted_handoff_archive(db, run_id)
 
     async def _start_turn(self, app_server: Any, thread_id: str, project_path: str, input_items: list[dict[str, Any]], settings: AppServerRuntimeSettings) -> dict:
+        if model_provider_for_model(settings.model) == OPENCODE_PROVIDER:
+            await _apply_codex_lite_thread_settings(app_server, thread_id, settings)
+            return await app_server.request("turn/start", {"threadId": thread_id, "cwd": project_path, "input": input_items})
         try:
             await _apply_codex_lite_thread_settings(app_server, thread_id, settings)
         except AppError as exc:
@@ -1671,7 +1686,7 @@ class AppServerRunService:
             return result | {"runId": run_id}
         if previous["status"] not in {"succeeded", "failed", "cancelled"}:
             raise AppError("run_already_active_in_chat", "The previous run is still starting.", 409)
-        if require_explicit_api and requested_model is None and model_provider_for_model(self.threads.settings_for_chat(project_id, chat_id).model) == OPENAI_API_PROVIDER:
+        if require_explicit_api and requested_model is None and model_provider_for_model(self.threads.settings_for_chat(project_id, chat_id).model) in EXACT_HISTORY_PROVIDERS:
             raise AppError("remote_api_model_required", "Webでプロバイダとモデルを確認してから送信してください。", 409)
         accepted = await self.submit_message(project_id, chat_id, content, attachments, request_id, requested_model=requested_model)
         return self.get_run(accepted["runId"]) | accepted
@@ -1698,6 +1713,8 @@ class AppServerRunService:
                 return _run_out(run_id, run) | {"messageId": receipt["message_id"], "createdAt": receipt["created_at"]}
         if run.status != "running":
             raise AppError("steer_run_finished", "Run has already finished.", 409)
+        if run.provider == OPENCODE_PROVIDER:
+            raise AppError("opencode_steer_unsupported", "OpenCodeの実行終了後に次の指示を送信してください。", 409)
         if run.handoff is not None or run.handoff_preview:
             raise AppError("handoff_in_progress", "引き継ぎの処理が終わってから指示を送ってください。", 409)
         if run.overload_retry_waiting:
@@ -2945,7 +2962,7 @@ async def _apply_codex_lite_thread_settings(app_server: AppServerClient, thread_
         "permissions": settings.permission_profile,
     }
     if settings.model:
-        params["model"] = codex_model(settings.model)
+        params["model"] = codex_model(settings.model).removeprefix(OPENCODE_PREFIX)
     if settings.reasoning_effort:
         params["effort"] = settings.reasoning_effort
     await app_server.request("thread/settings/update", params)
