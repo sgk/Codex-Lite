@@ -1,5 +1,14 @@
 type UsagePoint = { x: number; y: number };
 
+export function cumulativeCostChart(hourly: unknown, total: number | undefined): { ceiling: number; line: UsagePoint[] } | undefined {
+  if (total === undefined || !Number.isFinite(total) || total < 0 || !Array.isArray(hourly) || hourly.length < 2
+    || !hourly.every((value) => typeof value === "number" && Number.isFinite(value) && value >= 0)) return undefined;
+  const ceiling = total === 0 ? 1 : Math.ceil(total * 10_000) / 10_000;
+  return { ceiling, line: hourly.map((value, index) => ({
+    x: 100 * index / (hourly.length - 1), y: 100 - 100 * Math.min(1, value / ceiling),
+  })) };
+}
+
 export function usageChart(window: Record<string, unknown>, observedAt: number) {
   const reset = Date.parse(typeof window.resetsAt === "string" ? window.resetsAt : "");
   const minutes = typeof window.windowMinutes === "number" ? window.windowMinutes : 0;

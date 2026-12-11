@@ -1,11 +1,21 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { usageChart } from "./usage-chart.js";
+import { cumulativeCostChart, usageChart } from "./usage-chart.js";
 
 const start = "2026-11-19T10:00:00Z";
 const end = "2026-11-19T15:00:00Z";
 const observed = Date.parse("2026-11-19T12:30:00Z");
 const window = { windowMinutes: 300, resetsAt: end };
+
+test("APIの累積費用を等間隔で描き、不明と0ドルを区別する", () => {
+  assert.deepEqual(cumulativeCostChart([0, 1, 1, 2, 2, 4], 4), {
+    ceiling: 4,
+    line: [{ x: 0, y: 100 }, { x: 20, y: 75 }, { x: 40, y: 75 }, { x: 60, y: 50 }, { x: 80, y: 50 }, { x: 100, y: 0 }],
+  });
+  assert.equal(cumulativeCostChart([], undefined), undefined);
+  assert.deepEqual(cumulativeCostChart([0, 0], 0)?.line.at(-1), { x: 100, y: 100 });
+  assert.equal(cumulativeCostChart([0, 0.00001], 0.00001)?.ceiling, 0.0001);
+});
 
 test("current usage compares against the same diagonal as the graph", () => {
   assert.equal(usageChart({ ...window, remainingPercent: 51 }, observed)?.pace, "above");

@@ -46,11 +46,14 @@ public sealed record UsageBreakdownDto(
     UsageBreakdownWindowDto? Weekly);
 
 public sealed record OpenCodeUsageDto(
-    bool Installed, bool? ApiKeyConfigured, string? SelectedModel, OpenCodeUsageRunDto? LastRun, IReadOnlyList<OpenCodeUsageDayDto> Days);
+    bool Installed, bool? ApiKeyConfigured, string? SelectedModel, OpenCodeUsageRunDto? LastRun, OpenCodeCostWindowsDto? CostWindows);
 
 public sealed record OpenCodeUsageRunDto(string Status, string? Model, string? ObservedAt);
 
-public sealed record OpenCodeUsageDayDto(string Date, long? Tokens, double? EstimatedUsd, bool CostComplete);
+public sealed record OpenCodeCostWindowsDto(OpenCodeCostWindowDto? FiveHour, OpenCodeCostWindowDto? Weekly);
+
+public sealed record OpenCodeCostWindowDto(
+    string StartAt, string EndAt, long? TotalTokens, double? EstimatedUsd, bool CostComplete, IReadOnlyList<double> HourlyCumulativeUsd);
 
 public sealed record UsageBreakdownWindowDto(
     string StartAt,

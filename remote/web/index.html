@@ -55,17 +55,22 @@
                 <div class="usage-heading"><div><h3>使用状況</h3><p id="usage-provider" class="muted">提供元: 未取得</p></div><button id="usage-refresh" type="button" class="secondary">再読み込み</button></div>
                 <div class="usage-grid">
                   <article class="usage-balance"><strong>残りチャージ額</strong><span id="usage-credits">未取得</span></article>
-                  <article id="opencode-usage" class="opencode-usage" hidden>
-                    <div class="usage-card-heading"><strong>OpenCode / OpenAI API</strong><a href="https://platform.openai.com/settings/organization/billing/credit-grants" target="_blank" rel="noopener noreferrer">OpenAI APIのクレジットを確認</a></div>
-                    <p id="opencode-usage-status" class="muted">未取得</p>
-                    <p id="opencode-usage-last-run" class="muted" hidden></p>
-                    <p id="opencode-usage-summary" class="opencode-usage-summary">直近14日：記録なし</p>
-                    <div id="opencode-usage-charts" hidden>
-                      <p>トークン数</p><div id="opencode-usage-tokens" class="opencode-usage-bars"></div>
-                      <p>推定費用（USD）</p><div id="opencode-usage-cost" class="opencode-usage-bars cost"></div>
-                      <p id="opencode-usage-dates" class="muted"></p>
-                    </div>
-                  </article>
+                  <section id="opencode-usage" class="opencode-usage" hidden>
+                    <article>
+                      <div class="usage-card-heading"><strong>OpenCode / OpenAI API</strong><a href="https://platform.openai.com/settings/organization/billing/credit-grants" target="_blank" rel="noopener noreferrer">OpenAI APIのクレジットを確認</a></div>
+                      <p id="opencode-usage-status" class="muted">未取得</p>
+                      <p id="opencode-usage-last-run" class="muted" hidden></p>
+                      <p class="muted">このプロジェクトで記録した応答の推定費用（USD）です。クレジット残高ではありません。</p>
+                    </article>
+                    <article>
+                      <div class="usage-card-heading"><strong>直近5時間の累積費用</strong><span id="opencode-five-total">未取得</span></div>
+                      <div id="opencode-five-chart" class="usage-track usage-cost-track" data-axis-top="USD"></div>
+                    </article>
+                    <article>
+                      <div class="usage-card-heading"><strong>直近1週間の累積費用</strong><span id="opencode-weekly-total">未取得</span></div>
+                      <div id="opencode-weekly-chart" class="usage-track usage-cost-track" data-axis-top="USD"></div>
+                    </article>
+                  </section>
                   <article class="usage-capacity"><div class="usage-card-heading"><strong>5時間容量</strong><span id="usage-five-text">未取得</span></div><div class="usage-track"><span id="usage-five-bar" hidden></span><small id="usage-five-start" class="usage-start"></small><small id="usage-five-end" class="usage-end"></small></div></article>
                   <article class="usage-capacity"><div class="usage-card-heading"><strong>1週間容量</strong><span id="usage-week-text">未取得</span></div><div class="usage-track"><span id="usage-week-bar" hidden></span><small id="usage-week-start" class="usage-start"></small><small id="usage-week-end" class="usage-end"></small></div></article>
                   <article class="usage-breakdown">

@@ -894,7 +894,8 @@
                             </StackPanel>
                         </Grid>
                     </Border>
-                    <Border x:Name="OpenCodeUsageBorder" Grid.Row="3" Visibility="Collapsed" BorderBrush="#D6DCE5" BorderThickness="1" Background="#FAFBFC" Padding="12" Margin="0,0,0,10">
+                    <StackPanel x:Name="OpenCodeUsagePanel" Grid.Row="3" Visibility="Collapsed">
+                    <Border BorderBrush="#D6DCE5" BorderThickness="1" Background="#FAFBFC" Padding="12" Margin="0,0,0,10">
                         <StackPanel>
                             <DockPanel LastChildFill="True">
                                 <TextBlock DockPanel.Dock="Right" VerticalAlignment="Center" Margin="8,0,0,0"><Hyperlink Click="OpenApiCredits_Click">OpenAI APIのクレジットを確認</Hyperlink></TextBlock>
@@ -902,16 +903,28 @@
                             </DockPanel>
                             <TextBlock x:Name="OpenCodeUsageStatus" Text="未取得" Margin="0,3,0,0" Foreground="#475467" TextWrapping="Wrap"/>
                             <TextBlock x:Name="OpenCodeUsageLastRun" Margin="0,2,0,0" Foreground="#475467" TextWrapping="Wrap"/>
-                            <TextBlock x:Name="OpenCodeUsageSummary" Text="直近14日・記録した応答のみ（WSLの日付）" Margin="0,8,0,0" Foreground="#475467" TextWrapping="Wrap"/>
-                            <StackPanel x:Name="OpenCodeUsageCharts" Visibility="Collapsed">
-                                <TextBlock Text="トークン数" Margin="0,4,0,0"/>
-                                <UniformGrid x:Name="OpenCodeTokenBars" Rows="1" Height="38"/>
-                                <TextBlock Text="推定費用（USD）" Margin="0,5,0,0"/>
-                                <UniformGrid x:Name="OpenCodeCostBars" Rows="1" Height="38"/>
-                                <TextBlock x:Name="OpenCodeUsageDates" Foreground="#667085" FontSize="11"/>
-                            </StackPanel>
+                            <TextBlock Text="このプロジェクトで記録した応答の推定費用（USD）です。クレジット残高ではありません。" Margin="0,8,0,0" Foreground="#475467" TextWrapping="Wrap"/>
                         </StackPanel>
                     </Border>
+                    <Border BorderBrush="#D6DCE5" BorderThickness="1" Background="#FAFBFC" Padding="12" Margin="0,0,0,10">
+                        <StackPanel>
+                            <DockPanel LastChildFill="True">
+                                <TextBlock x:Name="OpenCodeFiveHourCostText" DockPanel.Dock="Right" Text="未取得" Foreground="#666" Margin="8,0,0,0"/>
+                                <TextBlock Text="直近5時間の累積費用" Foreground="#333"/>
+                            </DockPanel>
+                            <Canvas x:Name="OpenCodeFiveHourCostGraph" Height="88" Margin="0,8,0,0" SizeChanged="OpenCodeCostGraph_SizeChanged"/>
+                        </StackPanel>
+                    </Border>
+                    <Border BorderBrush="#D6DCE5" BorderThickness="1" Background="#FAFBFC" Padding="12" Margin="0,0,0,10">
+                        <StackPanel>
+                            <DockPanel LastChildFill="True">
+                                <TextBlock x:Name="OpenCodeWeeklyCostText" DockPanel.Dock="Right" Text="未取得" Foreground="#666" Margin="8,0,0,0"/>
+                                <TextBlock Text="直近1週間の累積費用" Foreground="#333"/>
+                            </DockPanel>
+                            <Canvas x:Name="OpenCodeWeeklyCostGraph" Height="88" Margin="0,8,0,0" SizeChanged="OpenCodeCostGraph_SizeChanged"/>
+                        </StackPanel>
+                    </Border>
+                    </StackPanel>
                     <StackPanel x:Name="OpenAiUsagePanel" Grid.Row="4">
                         <Border BorderBrush="#D6DCE5" BorderThickness="1" Background="#FAFBFC" Padding="12" Margin="0,0,0,10">
                             <Grid>

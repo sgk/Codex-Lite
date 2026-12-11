@@ -85,6 +85,50 @@ def test_opencode_usage_is_project_scoped_idempotent_and_distinguishes_unknown_c
     db.close()
 
 
+def test_opencode_cost_windows_aggregate_rolling_hours_and_distinguish_no_price(tmp_path) -> None:
+    db, tracker = create_tracker(tmp_path)
+    try:
+        now = datetime(2026, 9, 21, 12, 30, tzinfo=timezone.utc)
+        tokens = {"input": 10, "output": 2, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+
+        def sample(name, age, cost):
+            return {"id": f"msg_{name}", "completedAtMs": (now - age).timestamp() * 1000,
+                    "tokens": tokens, "cost": cost}
+
+        tracker.record_opencode_usage("chat-a", "ses_a", [
+            sample("older", timedelta(days=7, seconds=1), 10),
+            sample("week_start", timedelta(days=7), 2),
+            sample("hour_start", timedelta(hours=5), 1),
+            sample("midway", timedelta(hours=2, minutes=20), 3),
+            sample("no_price", timedelta(minutes=15), None),
+            sample("now", timedelta(), 4),
+            sample("future", -timedelta(seconds=1), 10),
+        ])
+        tracker.record_opencode_usage("chat-b", "ses_b", [
+            sample("project_b_no_price", timedelta(hours=1), None),
+            sample("project_b_zero", timedelta(hours=6), 0),
+        ])
+        windows = tracker.opencode_project_usage("project-a", now)["costWindows"]
+        five = windows["fiveHour"]
+        assert five["startAt"] == "2026-09-21T07:30:00.000Z"
+        assert five["endAt"] == windows["weekly"]["endAt"] == "2026-09-21T12:30:00.000Z"
+        assert five["hourlyCumulativeUsd"] == [0, 1, 1, 4, 4, 8]
+        assert five["estimatedUsd"] == 8 and five["totalTokens"] == 48 and not five["costComplete"]
+        week = windows["weekly"]
+        assert len(week["hourlyCumulativeUsd"]) == 169
+        assert week["hourlyCumulativeUsd"][:2] == [0, 2]
+        assert week["hourlyCumulativeUsd"][-6:] == [2, 3, 3, 6, 6, 10]
+        assert week["estimatedUsd"] == 10
+
+        other = tracker.opencode_project_usage("project-b", now)["costWindows"]
+        assert other["fiveHour"]["totalTokens"] == 12
+        assert other["fiveHour"]["estimatedUsd"] is None and other["fiveHour"]["hourlyCumulativeUsd"] == []
+        assert other["weekly"]["estimatedUsd"] == 0 and other["weekly"]["hourlyCumulativeUsd"] == [0] * 169
+        assert tracker.opencode_project_usage("project-a", now + timedelta(days=14))["costWindows"]["weekly"]["totalTokens"] is None
+    finally:
+        db.close()
+
+
 def test_usage_samples_are_deduplicated_and_grouped_by_current_windows(tmp_path) -> None:
     db, tracker = create_tracker(tmp_path)
     now = datetime(2026, 9, 21, 12, tzinfo=timezone.utc)

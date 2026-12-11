@@ -107,20 +107,20 @@ input:focus, textarea:focus { border-color: #84adff; box-shadow: 0 0 0 3px #dbea
 .usage-grid article span { color: #666; }
 .usage-balance { display: flex; flex-direction: column; }
 .usage-card-heading { display: flex; align-items: center; justify-content: space-between; }
+.opencode-usage { display: grid; gap: 10px; }
 .opencode-usage .usage-card-heading { flex-wrap: wrap; gap: 4px 12px; }
 .opencode-usage p { margin: 3px 0; overflow-wrap: anywhere; }
-.opencode-usage-summary { padding-top: 5px; }
-.opencode-usage-bars { display: flex; align-items: stretch; gap: 2px; height: 38px; border-bottom: 1px solid #c6ceda; }
-.opencode-usage-bars > div { flex: 1; display: flex; align-items: flex-end; min-width: 0; }
-.opencode-usage-bars > div > i { display: block; width: 100%; background: #356dad; }
-.opencode-usage-bars.cost > div > i { background: #167f66; }
-.usage-track { position: relative; height: 74px; margin: 16px 12px 22px 36px; border-bottom: 1px solid #c6ceda; border-left: 1px solid #c6ceda; }
+.usage-track { position: relative; height: 74px; margin: 16px 12px 22px 58px; border-bottom: 1px solid #c6ceda; border-left: 1px solid #c6ceda; }
 .usage-plot { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; }
 .usage-sample { position: absolute; width: 3px; height: 3px; border-radius: 50%; background: steelblue; transform: translate(-50%, -50%); pointer-events: none; }
 .usage-history-note { position: absolute; top: 0; right: 0; color: #667085; font-size: 10px; pointer-events: none; }
-.usage-track::before, .usage-track::after { position: absolute; left: -36px; color: #667085; font-size: 10px; }
+.usage-track::before, .usage-track::after { position: absolute; left: -58px; color: #667085; font-size: 10px; }
 .usage-track::before { top: -7px; content: "100%"; }
-.usage-track::after { bottom: -7px; left: -24px; content: "0%"; }
+.usage-track::after { bottom: -7px; content: "0%"; }
+.usage-cost-track::before { content: attr(data-axis-top); }
+.usage-cost-track::after { content: "$0"; }
+.usage-cost-track .usage-cost-marker { background: seagreen; }
+.usage-cost-empty { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); color: #667085; white-space: nowrap; }
 .usage-track span { position: absolute; width: 9px; height: 9px; transform: translate(-50%, -50%); border-radius: 50%; background: dodgerblue; }
 .usage-track span[data-pace="above"] { background: forestgreen; }
 .usage-track span[data-pace="below"] { background: firebrick; }

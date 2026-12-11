@@ -257,6 +257,7 @@ public partial class MainWindow : Window
     private UsageWindowDto? _fiveHourUsageWindow;
     private DateTimeOffset? _usageObservedAt;
     private UsageWindowDto? _weeklyUsageWindow;
+    private OpenCodeCostWindowsDto? _openCodeCostWindows;
     private CodexCreditsDto? _codexCredits;
     private DeepSeekBalanceDto? _deepSeekBalance;
     private System.Windows.Point? _projectDragStart;
@@ -3569,33 +3570,19 @@ public partial class MainWindow : Window
             : "";
         OpenCodeUsageLastRun.Visibility = usage?.LastRun is null ? Visibility.Collapsed : Visibility.Visible;
 
-        var days = usage?.Days ?? [];
-        var observed = days.Where(day => day.Tokens.HasValue).ToArray();
-        OpenCodeUsageSummary.Text = observed.Length == 0 ? "直近14日：記録なし" :
-            $"直近14日：{observed.Sum(day => day.Tokens ?? 0):N0} tokens  ｜  推定費用 {FormatOpenCodeCost(observed.Any(day => day.EstimatedUsd.HasValue) ? observed.Sum(day => day.EstimatedUsd ?? 0) : null)}" +
-            (observed.Any(day => !day.CostComplete) ? "（費用未取得分あり）" : "");
-        OpenCodeUsageCharts.Visibility = observed.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
-        OpenCodeTokenBars.Children.Clear();
-        OpenCodeCostBars.Children.Clear();
-        if (observed.Length == 0) return;
-        OpenCodeUsageDates.Text = $"{days[0].Date} ～ {days[^1].Date}（WSLの日付・記録した応答のみ）";
-        DrawOpenCodeUsageBars(OpenCodeTokenBars, days, day => day.Tokens, day => day.Tokens is long count ? $"{count:N0} tokens" : "記録なし", Color.FromRgb(53, 109, 173));
-        DrawOpenCodeUsageBars(OpenCodeCostBars, days, day => day.EstimatedUsd, day => FormatOpenCodeCost(day.EstimatedUsd) + (day.Tokens.HasValue && !day.CostComplete ? "（費用未取得分あり）" : ""), Color.FromRgb(22, 127, 102));
+        _openCodeCostWindows = usage?.CostWindows;
+        OpenCodeFiveHourCostText.Text = FormatOpenCodeCostWindow(_openCodeCostWindows?.FiveHour, emptyStatus);
+        OpenCodeWeeklyCostText.Text = FormatOpenCodeCostWindow(_openCodeCostWindows?.Weekly, emptyStatus);
+        DrawOpenCodeCostGraph(OpenCodeFiveHourCostGraph, _openCodeCostWindows?.FiveHour);
+        DrawOpenCodeCostGraph(OpenCodeWeeklyCostGraph, _openCodeCostWindows?.Weekly);
     }
 
-    private static void DrawOpenCodeUsageBars(System.Windows.Controls.Panel panel, IReadOnlyList<OpenCodeUsageDayDto> days, Func<OpenCodeUsageDayDto, double?> value, Func<OpenCodeUsageDayDto, string> label, Color color)
+    private static string FormatOpenCodeCostWindow(OpenCodeCostWindowDto? window, string emptyStatus)
     {
-        var peak = days.Max(day => value(day) ?? 0);
-        var fill = new SolidColorBrush(color);
-        foreach (var day in days)
-        {
-            var amount = value(day);
-            var slot = new Grid { Background = System.Windows.Media.Brushes.Transparent, ToolTip = $"{day.Date}：{label(day)}" };
-            if (amount.HasValue)
-                slot.Children.Add(new Border { Margin = new Thickness(1, 0, 1, 0), Background = fill, VerticalAlignment = VerticalAlignment.Bottom,
-                    Height = peak > 0 ? Math.Max(1, 36 * amount.Value / peak) : 1 });
-            panel.Children.Add(slot);
-        }
+        if (window is null) return emptyStatus;
+        if (window.TotalTokens is not long tokens) return "記録なし";
+        return $"{FormatOpenCodeCost(window.EstimatedUsd)}  ｜  {tokens:N0} tokens" +
+            (window.EstimatedUsd.HasValue && !window.CostComplete ? "（費用未取得分あり）" : "");
     }
 
     private static string FormatOpenCodeCost(double? value) => value is double cost
@@ -3649,7 +3636,7 @@ public partial class MainWindow : Window
         UsageProviderText.Text = "提供元: 未取得";
         UsageBalanceBorder.Visibility = Visibility.Collapsed;
         OpenAiUsagePanel.Visibility = Visibility.Visible;
-        OpenCodeUsageBorder.Visibility = Visibility.Collapsed;
+        OpenCodeUsagePanel.Visibility = Visibility.Collapsed;
         SetUsageCapacityText("未取得", "未取得");
         SetUsageBalanceText("未取得", "未取得", "");
         ApplyUsageBreakdown(null);
@@ -3751,7 +3738,7 @@ public partial class MainWindow : Window
         Grid.SetColumn(isDeepSeek ? DeepSeekBalancePanel : CodexCreditsPanel, 0);
         Grid.SetColumnSpan(isDeepSeek ? DeepSeekBalancePanel : CodexCreditsPanel, 2);
         OpenAiUsagePanel.Visibility = provider == "openai" ? Visibility.Visible : Visibility.Collapsed;
-        OpenCodeUsageBorder.Visibility = provider == "opencode" ? Visibility.Visible : Visibility.Collapsed;
+        OpenCodeUsagePanel.Visibility = provider == "opencode" ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void SetUsageBalanceText(string codex, string deepSeek, string detail)
@@ -3821,35 +3808,53 @@ public partial class MainWindow : Window
         DrawUsageGraph(WeeklyUsageGraph, _weeklyUsageWindow, _usageObservedAt);
     }
 
-    private static void DrawUsageGraph(Canvas canvas, UsageWindowDto? window, DateTimeOffset? observedAt)
+    private void OpenCodeCostGraph_SizeChanged(object sender, SizeChangedEventArgs e)
     {
-        canvas.Children.Clear();
-        var width = canvas.ActualWidth;
-        var height = canvas.ActualHeight;
-        if (width <= 0 || height <= 0)
+        if (sender is Canvas canvas)
+            DrawOpenCodeCostGraph(canvas, ReferenceEquals(canvas, OpenCodeFiveHourCostGraph)
+                ? _openCodeCostWindows?.FiveHour : _openCodeCostWindows?.Weekly);
+    }
+
+    private static void DrawOpenCodeCostGraph(Canvas canvas, OpenCodeCostWindowDto? window)
+    {
+        var total = window?.EstimatedUsd;
+        var ceiling = total is > 0 ? Math.Ceiling(total.Value * 10_000) / 10_000 : 1;
+        if (DrawUsageAxes(canvas, total.HasValue ? $"${ceiling:0.00##}" : "USD", "$0") is not { } plot)
+            return;
+        var (x0, y0, x1, y1) = plot;
+        if (ParseUsageTime(window?.StartAt) is { } start && ParseUsageTime(window?.EndAt) is { } end)
         {
+            AddText(canvas, FormatUsageAxisTime(start), x0, y0 + 5, "#667085", 10);
+            AddText(canvas, FormatUsageAxisTime(end), Math.Max(x0, x1 - 54), y0 + 5, "#667085", 10);
+        }
+        if (window?.HourlyCumulativeUsd is not { Count: > 1 } points)
+        {
+            var label = window is { TotalTokens: null } ? "記録なし" : "未取得";
+            AddText(canvas, label, (x0 + x1) / 2 - 18, (y0 + y1) / 2 - 8, "#667085", 12);
             return;
         }
+        var line = new System.Windows.Shapes.Polyline { Stroke = System.Windows.Media.Brushes.SeaGreen, StrokeThickness = 1.5 };
+        for (var i = 0; i < points.Count; i++)
+        {
+            var x = x0 + (x1 - x0) * i / (points.Count - 1);
+            var y = y0 - (y0 - y1) * Math.Clamp(points[i] / ceiling, 0, 1);
+            line.Points.Add(new System.Windows.Point(x, y));
+        }
+        canvas.Children.Add(line);
+        var latest = line.Points[^1];
+        AddPoint(canvas, latest.X, latest.Y, System.Windows.Media.Brushes.SeaGreen, 9);
+    }
 
-        const double left = 36;
-        const double rightPadding = 12;
-        const double top = 8;
-        const double bottom = 22;
-        var plotWidth = Math.Max(1, width - left - rightPadding);
-        var plotHeight = Math.Max(1, height - top - bottom);
-        var x0 = left;
-        var y0 = top + plotHeight;
-        var x1 = left + plotWidth;
-        var y1 = top;
-
-        AddLine(canvas, x0, y0, x1, y0, "#C6CEDA", 1);
-        AddLine(canvas, x0, y0, x0, y1, "#C6CEDA", 1);
-        AddText(canvas, "100%", 0, y1 - 7, "#667085", 10);
-        AddText(canvas, "0%", 12, y0 - 7, "#667085", 10);
+    private static void DrawUsageGraph(Canvas canvas, UsageWindowDto? window, DateTimeOffset? observedAt)
+    {
+        if (DrawUsageAxes(canvas, "100%", "0%") is not { } plot) return;
+        var (x0, y0, x1, y1) = plot;
+        var plotWidth = x1 - x0;
+        var plotHeight = y0 - y1;
 
         if (window is null)
         {
-            AddText(canvas, "未取得", left + plotWidth / 2 - 18, top + plotHeight / 2 - 8, "#667085", 12);
+            AddText(canvas, "未取得", x0 + plotWidth / 2 - 18, y1 + plotHeight / 2 - 8, "#667085", 12);
             return;
         }
 
@@ -3859,7 +3864,7 @@ public partial class MainWindow : Window
         var startAt = resetsAt?.AddMinutes(-window.WindowMinutes);
         if (resetsAt is null || startAt is null)
         {
-            AddText(canvas, "時刻なし", left + plotWidth / 2 - 24, top + plotHeight / 2 - 8, "#667085", 12);
+            AddText(canvas, "時刻なし", x0 + plotWidth / 2 - 24, y1 + plotHeight / 2 - 8, "#667085", 12);
             return;
         }
 
@@ -3905,7 +3910,22 @@ public partial class MainWindow : Window
         AddPoint(canvas, currentX, currentY, marker, 9);
 
         AddText(canvas, FormatUsageAxisTime(startAt.Value), x0, y0 + 5, "#667085", 10);
-        AddText(canvas, FormatUsageAxisTime(resetsAt.Value), Math.Max(left, x1 - 54), y0 + 5, "#667085", 10);
+        AddText(canvas, FormatUsageAxisTime(resetsAt.Value), Math.Max(x0, x1 - 54), y0 + 5, "#667085", 10);
+    }
+
+    private static (double X0, double Y0, double X1, double Y1)? DrawUsageAxes(Canvas canvas, string topLabel, string bottomLabel)
+    {
+        canvas.Children.Clear();
+        if (canvas.ActualWidth <= 0 || canvas.ActualHeight <= 0) return null;
+        const double x0 = 58;
+        const double y1 = 8;
+        var x1 = Math.Max(x0 + 1, canvas.ActualWidth - 12);
+        var y0 = Math.Max(y1 + 1, canvas.ActualHeight - 22);
+        AddLine(canvas, x0, y0, x1, y0, "#C6CEDA", 1);
+        AddLine(canvas, x0, y0, x0, y1, "#C6CEDA", 1);
+        AddText(canvas, topLabel, 0, y1 - 7, "#667085", 10);
+        AddText(canvas, bottomLabel, 0, y0 - 7, "#667085", 10);
+        return (x0, y0, x1, y1);
     }
 
     private static DateTimeOffset? ParseUsageTime(string? value)

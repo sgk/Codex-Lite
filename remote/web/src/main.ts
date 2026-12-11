@@ -1,5 +1,5 @@
 import "./style.css";
-import { usageChart } from "./usage-chart.js";
+import { cumulativeCostChart, usageChart } from "./usage-chart.js";
 import { initializeApp } from "firebase/app";
 import { getAuth, GoogleAuthProvider, onAuthStateChanged, signInWithPopup, signOut, type User } from "firebase/auth";
 import {
@@ -71,7 +71,8 @@ const elements = {
   conversationBody: byId<HTMLElement>("conversation-body"), history: byId<HTMLElement>("history"), sendQueue: byId<HTMLElement>("send-queue"), error: byId<HTMLElement>("error"), runProgress: byId<HTMLElement>("run-progress"), runProgressText: byId<HTMLElement>("run-progress-text"), cancelRun: byId<HTMLButtonElement>("cancel-run"), approvalActions: byId<HTMLElement>("approval-actions"), approvalSummary: byId<HTMLElement>("approval-summary"),
   usagePanel: byId<HTMLElement>("usage-panel"), usageRefresh: byId<HTMLButtonElement>("usage-refresh"), usageProvider: byId<HTMLElement>("usage-provider"), usageFiveText: byId<HTMLElement>("usage-five-text"), usageWeekText: byId<HTMLElement>("usage-week-text"), usageCredits: byId<HTMLElement>("usage-credits"), usageFiveBar: byId<HTMLElement>("usage-five-bar"), usageWeekBar: byId<HTMLElement>("usage-week-bar"), usageFiveStart: byId<HTMLElement>("usage-five-start"), usageFiveEnd: byId<HTMLElement>("usage-five-end"), usageWeekStart: byId<HTMLElement>("usage-week-start"), usageWeekEnd: byId<HTMLElement>("usage-week-end"),
   usageFiveTokens: byId<HTMLElement>("usage-five-tokens"), usageWeekTokens: byId<HTMLElement>("usage-week-tokens"), usageFiveProjects: byId<HTMLOListElement>("usage-five-projects"), usageWeekProjects: byId<HTMLOListElement>("usage-week-projects"),
-  openCodeUsage: byId<HTMLElement>("opencode-usage"), openCodeUsageStatus: byId<HTMLElement>("opencode-usage-status"), openCodeUsageLastRun: byId<HTMLElement>("opencode-usage-last-run"), openCodeUsageSummary: byId<HTMLElement>("opencode-usage-summary"), openCodeUsageCharts: byId<HTMLElement>("opencode-usage-charts"), openCodeUsageTokens: byId<HTMLElement>("opencode-usage-tokens"), openCodeUsageCost: byId<HTMLElement>("opencode-usage-cost"), openCodeUsageDates: byId<HTMLElement>("opencode-usage-dates"),
+  openCodeUsage: byId<HTMLElement>("opencode-usage"), openCodeUsageStatus: byId<HTMLElement>("opencode-usage-status"), openCodeUsageLastRun: byId<HTMLElement>("opencode-usage-last-run"),
+  openCodeFiveTotal: byId<HTMLElement>("opencode-five-total"), openCodeFiveChart: byId<HTMLElement>("opencode-five-chart"), openCodeWeeklyTotal: byId<HTMLElement>("opencode-weekly-total"), openCodeWeeklyChart: byId<HTMLElement>("opencode-weekly-chart"),
   sidebar: document.querySelector<HTMLElement>(".sidebar")!, treeMenu: byId<HTMLButtonElement>("tree-menu"), sidebarBackdrop: byId<HTMLButtonElement>("sidebar-backdrop"),
   projectTree: byId<HTMLElement>("project-tree"), treeEmpty: byId<HTMLElement>("tree-empty"), breadcrumb: byId<HTMLElement>("breadcrumb"), conversationTitle: byId<HTMLElement>("conversation-title"), conversationStatus: byId<HTMLElement>("conversation-status"),
   approve: byId<HTMLButtonElement>("approve"), approveAlways: byId<HTMLButtonElement>("approve-always"), decline: byId<HTMLButtonElement>("decline"),
@@ -1903,16 +1904,9 @@ function applyOpenCodeUsage(usage: Record<string, unknown> | undefined, emptySta
   const observedLabel = Number.isFinite(observedAt) ? new Intl.DateTimeFormat("ja-JP", { dateStyle: "short", timeStyle: "short" }).format(observedAt) : "";
   elements.openCodeUsageLastRun.hidden = !last;
   elements.openCodeUsageLastRun.textContent = last ? `最終実行：${states[text(last.status)] ?? "不明"}  ${modelName(text(last.model))}  ${observedLabel}` : "";
-  const days = Array.isArray(usage?.days) ? usage.days.filter(isObject).slice(-14) : [];
-  const observed = days.filter((day) => openCodeMetric(day.tokens) !== undefined);
-  const priced = observed.map((day) => openCodeMetric(day.estimatedUsd)).filter((value): value is number => value !== undefined);
-  elements.openCodeUsageSummary.textContent = observed.length === 0 ? "直近14日：記録なし"
-    : `直近14日：${observed.reduce((sum, day) => sum + (openCodeMetric(day.tokens) ?? 0), 0).toLocaleString("ja-JP")} tokens  ｜  推定費用 ${formatOpenCodeCost(priced.length ? priced.reduce((a, b) => a + b, 0) : undefined)}`
-      + (observed.some((day) => day.costComplete !== true) ? "（費用未取得分あり）" : "");
-  elements.openCodeUsageCharts.hidden = observed.length === 0;
-  elements.openCodeUsageDates.textContent = days.length ? `${text(days[0].date)} ～ ${text(days[days.length - 1].date)}（WSLの日付・記録した応答のみ）` : "";
-  renderOpenCodeBars(elements.openCodeUsageTokens, days, "tokens", (value) => value === undefined ? "記録なし" : `${value.toLocaleString("ja-JP")} tokens`);
-  renderOpenCodeBars(elements.openCodeUsageCost, days, "estimatedUsd", formatOpenCodeCost);
+  const windows = isObject(usage?.costWindows) ? usage.costWindows : undefined;
+  applyOpenCodeCostWindow(elements.openCodeFiveTotal, elements.openCodeFiveChart, windows?.fiveHour, emptyStatus);
+  applyOpenCodeCostWindow(elements.openCodeWeeklyTotal, elements.openCodeWeeklyChart, windows?.weekly, emptyStatus);
 }
 
 function openCodeMetric(value: unknown): number | undefined {
@@ -1924,19 +1918,40 @@ function formatOpenCodeCost(value: number | undefined): string {
     : value.toLocaleString("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 4 });
 }
 
-function renderOpenCodeBars(container: HTMLElement, days: Record<string, unknown>[], key: string, label: (value: number | undefined) => string): void {
-  const peak = Math.max(0, ...days.map((day) => openCodeMetric(day[key]) ?? 0));
-  container.replaceChildren(...days.map((day) => {
-    const slot = document.createElement("div");
-    const value = openCodeMetric(day[key]);
-    slot.title = `${text(day.date)}：${label(value)}` + (key === "estimatedUsd" && openCodeMetric(day.tokens) !== undefined && day.costComplete !== true ? "（費用未取得分あり）" : "");
-    if (value !== undefined) {
-      const bar = document.createElement("i");
-      bar.style.height = peak > 0 ? `max(1px, ${100 * value / peak}%)` : "1px";
-      slot.append(bar);
-    }
-    return slot;
-  }));
+function applyOpenCodeCostWindow(label: HTMLElement, track: HTMLElement, value: unknown, emptyStatus: string): void {
+  track.replaceChildren();
+  track.dataset.axisTop = "USD";
+  const window = isObject(value) ? value : undefined;
+  const tokens = openCodeMetric(window?.totalTokens);
+  const total = openCodeMetric(window?.estimatedUsd);
+  label.textContent = !window ? emptyStatus : tokens === undefined ? "記録なし"
+    : `${formatOpenCodeCost(total)}  ｜  ${tokens.toLocaleString("ja-JP")} tokens`
+      + (total !== undefined && window.costComplete !== true ? "（費用未取得分あり）" : "");
+  for (const [key, css] of [["startAt", "usage-start"], ["endAt", "usage-end"]]) {
+    const tick = document.createElement("small");
+    tick.className = css;
+    tick.textContent = formatUsageTime(new Date(text(window?.[key])));
+    track.append(tick);
+  }
+  const chart = cumulativeCostChart(window?.hourlyCumulativeUsd, total);
+  if (!chart) {
+    const note = document.createElement("div");
+    note.className = "usage-cost-empty";
+    note.textContent = window && tokens === undefined ? "記録なし" : "未取得";
+    track.append(note);
+    return;
+  }
+  track.dataset.axisTop = formatOpenCodeCost(chart.ceiling);
+  const svg = createUsagePlot();
+  appendUsageLine(svg, chart.line.map(({ x, y }) => `${x},${y}`).join(" "), "seagreen", "1.5");
+  track.prepend(svg);
+  const marker = document.createElement("span");
+  const latest = chart.line[chart.line.length - 1];
+  marker.className = "usage-cost-marker";
+  marker.style.left = `${latest.x}%`;
+  marker.style.top = `${latest.y}%`;
+  marker.title = `累積推定費用: ${formatOpenCodeCost(total)}`;
+  track.append(marker);
 }
 
 function applyUsageBreakdownWindow(total: HTMLElement, projects: HTMLOListElement, window: Record<string, unknown> | undefined): void {
@@ -1996,24 +2011,10 @@ function applyUsageWindow(label: HTMLElement, bar: HTMLElement, startLabel: HTML
   label.textContent = `残り ${remaining.toFixed(0)}%（使用 ${used.toFixed(0)}%）${reset ? ` リセット ${formatUsageTime(new Date(reset))}` : ""}`;
   const chart = usageChart(window, observedAt);
   if (!chart) return;
-  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-  svg.classList.add("usage-plot");
-  svg.setAttribute("viewBox", "0 0 100 100");
-  svg.setAttribute("preserveAspectRatio", "none");
-  svg.setAttribute("aria-hidden", "true");
-  const line = (points: string, color: string, width: string) => {
-    const path = document.createElementNS(svg.namespaceURI, "polyline");
-    path.setAttribute("points", points);
-    path.setAttribute("fill", "none");
-    path.setAttribute("stroke", color);
-    path.setAttribute("stroke-width", width);
-    path.setAttribute("vector-effect", "non-scaling-stroke");
-    path.setAttribute("stroke-linecap", "round");
-    svg.append(path);
-  };
-  line("0,0 100,100", "#aab4c3", "1.2");
+  const svg = createUsagePlot();
+  appendUsageLine(svg, "0,0 100,100", "#aab4c3", "1.2");
   if (chart.historyLine.length >= 2) {
-    line(chart.historyLine.map(({ x, y }) => `${x},${y}`).join(" "), "steelblue", "1.5");
+    appendUsageLine(svg, chart.historyLine.map(({ x, y }) => `${x},${y}`).join(" "), "steelblue", "1.5");
   }
   track?.prepend(svg);
   for (const point of chart.history) {
@@ -2036,6 +2037,26 @@ function applyUsageWindow(label: HTMLElement, bar: HTMLElement, startLabel: HTML
   bar.title = `現在: 残り ${remaining.toFixed(0)}%`;
   startLabel.textContent = formatUsageTime(new Date(chart.start));
   endLabel.textContent = formatUsageTime(new Date(chart.reset));
+}
+
+function createUsagePlot(): SVGSVGElement {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.classList.add("usage-plot");
+  svg.setAttribute("viewBox", "0 0 100 100");
+  svg.setAttribute("preserveAspectRatio", "none");
+  svg.setAttribute("aria-hidden", "true");
+  return svg;
+}
+
+function appendUsageLine(svg: SVGSVGElement, points: string, color: string, width: string): void {
+  const path = document.createElementNS(svg.namespaceURI, "polyline");
+  path.setAttribute("points", points);
+  path.setAttribute("fill", "none");
+  path.setAttribute("stroke", color);
+  path.setAttribute("stroke-width", width);
+  path.setAttribute("vector-effect", "non-scaling-stroke");
+  path.setAttribute("stroke-linecap", "round");
+  svg.append(path);
 }
 
 function formatUsageTime(value: Date): string {

@@ -24,6 +24,7 @@ _TOKEN_FIELDS = (
 _RESET_JITTER = timedelta(seconds=5)
 OPENCODE_USAGE_DAYS = 14
 OPENCODE_USAGE_RETENTION_DAYS = 30
+OPENCODE_WEEK_HOURS = 7 * 24
 
 
 class UsageTrackingService:
@@ -61,7 +62,9 @@ class UsageTrackingService:
                 (project_id, thread_id, message_id, recorded_at, total_tokens, estimated_usd) VALUES (?, ?, ?, ?, ?, ?)""", rows)
 
     def opencode_project_usage(self, project_id: str, now: datetime | None = None) -> dict[str, Any]:
-        today = (now or datetime.now(timezone.utc)).astimezone().date()
+        as_of = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(microsecond=0)
+        today = as_of.astimezone().date()
+        # Keep the daily summary for older clients during an independent desktop/Web deployment.
         first_day = today - timedelta(days=OPENCODE_USAGE_DAYS - 1)
         rows = self.db.fetchall("""SELECT date(recorded_at, 'localtime') AS day, SUM(total_tokens) AS tokens,
                 SUM(estimated_usd) AS cost, COUNT(estimated_usd) AS priced, COUNT(*) AS samples
@@ -81,8 +84,40 @@ class UsageTrackingService:
             WHERE c.project_id = ? AND (r.provider = 'opencode' OR r.accepted_model LIKE 'opencode:%')
                 AND COALESCE(r.finished_at, r.started_at) IS NOT NULL
             ORDER BY observed_at DESC, r.rowid DESC LIMIT 1""", (project_id,))
-        return {"days": days, "lastRun": ({"status": recent["status"], "model": recent["accepted_model"],
-            "observedAt": recent["observed_at"]} if recent else None)}
+        return {"days": days, "costWindows": self._opencode_cost_windows(project_id, as_of),
+                "lastRun": ({"status": recent["status"], "model": recent["accepted_model"],
+                             "observedAt": recent["observed_at"]} if recent else None)}
+
+    def _opencode_cost_windows(self, project_id: str, as_of: datetime) -> dict[str, Any]:
+        week_start = as_of - timedelta(hours=OPENCODE_WEEK_HOURS)
+        # Anchor both rolling windows at the same time, including the current observation in the last bin.
+        rows = self.db.fetchall("""SELECT min(?, (unixepoch(recorded_at) - ?) / 3600) AS hour,
+                SUM(total_tokens) AS tokens, SUM(estimated_usd) AS cost, COUNT(estimated_usd) AS priced, COUNT(*) AS samples
+            FROM opencode_usage_samples
+            WHERE project_id = ? AND recorded_at >= ? AND recorded_at <= ?
+            GROUP BY hour""", (OPENCODE_WEEK_HOURS - 1, int(week_start.timestamp()),
+                               project_id, _format_time(week_start), _format_time(as_of)))
+        by_hour = {row["hour"]: row for row in rows}
+        windows = {}
+        for key, hours in (("fiveHour", 5), ("weekly", OPENCODE_WEEK_HOURS)):
+            hourly_cumulative_usd = [0.0]
+            tokens = priced = samples = 0
+            for hour in range(OPENCODE_WEEK_HOURS - hours, OPENCODE_WEEK_HOURS):
+                row = by_hour.get(hour)
+                if row is not None:
+                    tokens += row["tokens"]
+                    priced += row["priced"]
+                    samples += row["samples"]
+                hourly_cumulative_usd.append(hourly_cumulative_usd[-1] + ((row["cost"] or 0) if row is not None else 0))
+            windows[key] = {
+                "startAt": _format_time(as_of - timedelta(hours=hours)),
+                "endAt": _format_time(as_of),
+                "totalTokens": tokens if samples else None,
+                "estimatedUsd": hourly_cumulative_usd[-1] if priced else None,
+                "costComplete": bool(samples and samples == priced),
+                "hourlyCumulativeUsd": hourly_cumulative_usd if priced else [],
+            }
+        return windows
 
     def prune_opencode_usage(self, now: datetime | None = None) -> None:
         cutoff = (now or datetime.now(timezone.utc)) - timedelta(days=OPENCODE_USAGE_RETENTION_DAYS)
