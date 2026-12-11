@@ -1469,7 +1469,7 @@ async def test_remote_gateway_exposes_sanitized_catalog_and_idempotent_send(linu
                                 "title": "Outside",
                                 "status": "idle",
                                 "updatedAt": chat["updatedAt"],
-                                "historyRevision": f"artifact-links-v1|{chat['updatedAt']}|0||0||0",
+                                "historyRevision": f"artifact-links-v2|{chat['updatedAt']}|0||0||0",
                                 "history": [],
                                 "hasAutomation": False,
                                 "hasEnabledAutomation": False,
@@ -1718,6 +1718,7 @@ async def test_remote_artifact_requires_a_link_in_the_chat_and_does_not_follow_s
         references = re.findall(r"codex-artifact:([0-9a-f]{64})", content)
         assert len(references) == 2
         assert str(report) not in content
+        assert f"[Outside](<{outside}>)" in content
         payload = {"projectId": project["id"], "chatId": chat["id"], "messageId": "msg_report"}
         async def fetch_artifact(artifact_id):
             return await client.post("/remote/v1/tasks/artifact-task/execute", json={
@@ -1746,10 +1747,15 @@ def test_remote_history_is_complete_and_redacted() -> None:
         "/home/sgk/project",
     )
     assert [item["id"] for item in history] == ["u1", "w1", "a1"]
-    assert history[0]["content"] == "read <local-project>"
+    assert history[0]["content"] == "read /home/sgk/project"
     assert history[1]["content"] == "調査します"
     assert history[1]["kind"] == "work"
     assert history[2]["content"] == "Authorization=<redacted>"
+
+    content = r"Paths: `/tmp/report.md`, `C:\work\report.md`. [Web](https://example.com/home/sgk/project/docs)"
+    assert _remote_history(
+        [{"role": "assistant", "kind": "conclusion", "content": content}], "/home/sgk/project",
+    )[0]["content"] == content
 
     many = _remote_history([
         {

@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parseMarkdown, parseMarkdownInline } from "./markdown.js";
+import { parseMarkdown, parseMarkdownInline, safeHttpUrl } from "./markdown.js";
+
+test("ローカルファイルのリンク先をWebサイト内のURLとして解釈しない", () => {
+  for (const path of ["/tmp/report.md", "../report.md", "report.md", "C:\\work\\report.md", "file:///tmp/report.md", "//host/share/report.md"]) {
+    assert.equal(safeHttpUrl(path), undefined, path);
+  }
+  assert.equal(safeHttpUrl("https://example.com/tmp/report.md"), "https://example.com/tmp/report.md");
+  assert.equal(safeHttpUrl("http://example.com/report.md"), "http://example.com/report.md");
+});
 
 test("最低限のインラインMarkdownを解析する", () => {
   assert.deepEqual(parseMarkdownInline("**太字** *斜体* `code` [link](https://example.com) ![alt](https://example.com/a.png)"), [

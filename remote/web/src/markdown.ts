@@ -195,9 +195,11 @@ function appendInline(parent: HTMLElement, nodes: MarkdownInline[], openArtifact
   }
 }
 
-function safeHttpUrl(value: string): string | undefined {
+export function safeHttpUrl(value: string): string | undefined {
+  // Relative Markdown destinations refer to local files in this workspace.
+  if (!/^https?:\/\//i.test(value)) return undefined;
   try {
-    const url = new URL(value, document.baseURI);
+    const url = new URL(value);
     return url.protocol === "http:" || url.protocol === "https:" ? url.href : undefined;
   } catch { return undefined; }
 }

@@ -20,8 +20,6 @@ from .util.time import utc_now
 
 REMOTE_OPERATIONS = {"send_message", "create_chat", "steer_run", "cancel_run", "resolve_approval", "get_artifact"}
 _DOCUMENT_LINK_RE = re.compile(r"(?<!!)\[([^\]\r\n]+)\]\((<[^>\r\n]+>|[^()\r\n]+)\)")
-_POSIX_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])/(?:home|mnt|tmp|var|opt|workspace)(?:/[^\s`\"'<>]*)*")
-_WINDOWS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s`\"'<>]*")
 _AUTHORIZATION_RE = re.compile(
     r"(?i)\bauthorization\b\s*[:=]\s*(bearer\s+)?[A-Za-z0-9._~+/=-]{6,}"
 )
@@ -202,7 +200,7 @@ class RemoteGateway:
             (chat_id,),
         )
         return "|".join([
-            "artifact-links-v1",
+            "artifact-links-v2",
             str(updated_at or ""),
             str((event_row or {}).get("event_count") or 0),
             str((event_row or {}).get("latest_event_at") or ""),
@@ -445,7 +443,7 @@ def _remote_history(messages: list[dict[str, Any]], project_path: str) -> list[d
         raw_content = str(message.get("content") or "")
         if role == "assistant":
             raw_content, _ = _artifact_links(raw_content, project_path)
-        content = _without_inline_images(_redact_remote_text(raw_content, project_path)).strip()
+        content = _without_inline_images(_redact_remote_secrets(raw_content)).strip()
         if not content:
             continue
         candidate = {
@@ -489,15 +487,10 @@ def _artifact_links(content: str, project_path: str) -> tuple[str, dict[str, Pat
     return _DOCUMENT_LINK_RE.sub(replace_link, content), references
 
 
-def _redact_remote_text(value: str, project_path: str) -> str:
-    result = value
-    if project_path:
-        result = result.replace(project_path, "<local-project>")
-    result = _AUTHORIZATION_RE.sub("Authorization=<redacted>", result)
+def _redact_remote_secrets(value: str) -> str:
+    result = _AUTHORIZATION_RE.sub("Authorization=<redacted>", value)
     result = _BEARER_RE.sub(r"\1 <redacted>", result)
-    result = _NAMED_SECRET_RE.sub(r"\1=<redacted>", result)
-    result = _POSIX_PATH_RE.sub("<local-path>", result)
-    return _WINDOWS_PATH_RE.sub("<local-path>", result)
+    return _NAMED_SECRET_RE.sub(r"\1=<redacted>", result)
 
 
 def _without_inline_images(value: str) -> str:
