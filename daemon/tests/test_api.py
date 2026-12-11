@@ -1374,6 +1374,24 @@ async def test_chat_automation_run_now_updates_next_run(linux_tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
+async def test_saved_unselected_subscription_model_can_send_with_default(linux_tmp_path: Path) -> None:
+    cfg = make_test_config(linux_tmp_path)
+    cfg.app_data_dir.mkdir(parents=True, exist_ok=True)
+    (cfg.app_data_dir / "settings.json").write_text('{"model":"openai:select"}', encoding="utf-8")
+    app = create_app(cfg)
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            assert (await client.get("/settings")).json()["model"] == ""
+            for body in ({}, {"model": ""}, {"model": "openai:select"}):
+                ready = await client.post("/send/prepare", json=body)
+                assert ready.json() == {"ready": True, "provider": "openai"}
+            assert (await client.post("/send/prepare", json={"model": "opencode:"})).status_code == 422
+            assert (await client.patch("/settings", json={"model": "openai:select"})).json()["model"] == ""
+    finally:
+        app.state.db.close()
+
+
+@pytest.mark.asyncio
 async def test_runtime_settings_endpoint(linux_tmp_path: Path) -> None:
     cfg = make_test_config(linux_tmp_path)
     app = create_app(cfg)

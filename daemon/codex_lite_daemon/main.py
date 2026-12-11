@@ -246,9 +246,9 @@ def create_app(config: Config | None = None) -> Starlette:
     @post("/send/prepare")
     async def prepare_send(body: dict | None = None) -> dict:
         model = _optional_str(body, "model") if body else None
-        selected = (model or "") if body and "model" in body else app_settings.model
+        selected = _normalized_model(model or "") if body and "model" in body else app_settings.model
         provider = model_provider_for_model(selected)
-        if selected in {"openai:select", "openai-api:", "deepseek-", OPENCODE_PREFIX}:
+        if selected in {"openai-api:", "deepseek-", OPENCODE_PREFIX}:
             raise AppError("provider_model_required", "選択したプロバイダのモデルを選んでください。", 422)
         if use_app_server:
             await app_servers.client_for_provider(provider).prepare()
@@ -989,7 +989,7 @@ def _normalized_model(value: str) -> str:
     normalized = value.strip()
     if "\x00" in normalized or len(normalized) > 120:
         raise AppError("validation_error", "Model is invalid.", 400)
-    return normalized
+    return "" if normalized == "openai:select" else normalized
 
 
 def _normalized_reasoning_effort(value: str) -> str:

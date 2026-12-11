@@ -6445,7 +6445,7 @@ public partial class MainWindow : Window
             var providerBox = ReferenceEquals(modelBox, NewChatModelBox) ? NewChatProviderBox : ChatProviderBox;
             providerBox.SelectedValue = ProviderForModel(settings.Model);
             ApplyProviderModels(providerBox, modelBox, settings.Model);
-            UpdateReasoningEffortChoices(reasoningBox, settings.Model);
+            UpdateReasoningEffortChoices(reasoningBox, SelectedModel(modelBox));
             SelectReasoningEffort(reasoningBox, settings.ReasoningEffort);
         }
         finally
@@ -6659,12 +6659,13 @@ public partial class MainWindow : Window
         if (nativeOpenCode && SelectedPermissionMode(permissionBox) == "full-access")
             SelectPermissionMode(permissionBox, "ask-for-approval");
         var choices = _providerModelChoices.Where(choice => ProviderForModel(choice.Model) == provider && !IsUnselectedModel(choice.Model)).ToList();
-        var placeholder = UnselectedModel(provider);
-        choices.Insert(choices.Count(choice => choice.IsRecent), new ModelChoice(placeholder, "", false));
-        if (ProviderForModel(selected) != provider)
+        if (ProviderForModel(selected) != provider || IsUnselectedModel(selected))
         {
             var name = ModelName(selected);
-            selected = choices.FirstOrDefault(choice => !choice.IsRecent && name.Length > 0 && ModelName(choice.Model) == name)?.Model ?? placeholder;
+            selected = provider == "openai" ? "" :
+                choices.FirstOrDefault(choice => !choice.IsRecent && name.Length > 0 && ModelName(choice.Model) == name)?.Model
+                ?? choices.FirstOrDefault(choice => !choice.IsRecent)?.Model
+                ?? UnselectedModel(provider);
         }
         if (!choices.Any(choice => choice.Model == selected))
             choices.Add(new ModelChoice(selected, "", false));
@@ -6680,7 +6681,7 @@ public partial class MainWindow : Window
         for (var index = 0; index < choiceList.Count; index++)
         {
             var choice = choiceList[index];
-            var content = IsUnselectedModel(choice.Model) ? "モデルを選択" : choice.IsRecent
+            var content = IsUnselectedModel(choice.Model) ? "利用可能なモデルなし" : choice.IsRecent
                 ? $"{ModelName(choice.Model)} / {ReasoningEffortLabel(choice.ReasoningEffort)}"
                 : choice.Model.Length == 0 ? "既定" : ModelName(choice.Model);
             comboBox.Items.Add(new ComboBoxItem { Content = content, Tag = choice });
@@ -6697,6 +6698,7 @@ public partial class MainWindow : Window
 
     private void ApplyModelList(ModelListDto modelList)
     {
+        var previousComposerModel = SelectedComposerModel();
         SetProviderAvailability(modelList.OpenAiApiConfigured, modelList.DeepSeekConfigured, modelList.OpenCodeInstalled);
         if (modelList.Dynamic || _discoveredModels.Count == 0)
         {
@@ -6719,7 +6721,10 @@ public partial class MainWindow : Window
             }
         }
         UpdateModelChoices(modelList.AvailableModels);
-        UpdateCommandButtonState();
+        if (SelectedComposerModel() != previousComposerModel)
+            RefreshSendTransportReadiness();
+        else
+            UpdateCommandButtonState();
     }
 
     private async void ModelBox_DropDownOpened(object sender, EventArgs e)

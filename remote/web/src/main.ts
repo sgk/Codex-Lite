@@ -20,7 +20,7 @@ import {
   type Unsubscribe,
 } from "firebase/firestore";
 import type { FirebasePublicConfig, RemoteAttachment, RemoteOperation, RemoteTaskPayload } from "../../shared/src/types.js";
-import { providerForModel } from "../../shared/src/model-provider.js";
+import { isUnselectedModel, modelName, modelSelection, providerForModel } from "../../shared/src/model-provider.js";
 import { activityCountLabel, chatSelectionFromHash, chatSelectionHash, chatTreeIndicator, composerDraftContextKey, composerOperation, createdChatSelectionAction, deepSeekBalanceLabel, historyChunksAreComplete, historyUpdatePosition, isSupportedImageMimeType, loadComposerSendKey, normalizeComposerSendKey, parseHistoryChunk, permissionModeForSettings, permissionSettingsForMode, projectTreeIndicator, remainingChargeLabel, saveComposerSendKey, sidebarSwipeAction, shouldSubmitComposer, sortConversationTimeline, titleFromFirstInstruction, webRunApproval, type ChatSelection, type ComposerSendKey } from "./conversation-behavior.js";
 import { messageReadState } from "../../shared/src/unread.js";
 import { renderMarkdown } from "./markdown.js";
@@ -237,11 +237,8 @@ elements.reasoning.addEventListener("change", () => void runtimeSettingChanged()
 elements.approvalLevel.addEventListener("change", () => void runtimeSettingChanged());
 elements.provider.addEventListener("change", () => {
   if (runtimeApplying || runtimeSaving) return;
-  const model = modelName(elements.model.value);
-  const provider = elements.provider.value;
-  const match = runtimeModels.find((candidate) => !isUnselectedModel(candidate) && model.length > 0 && providerForModel(candidate) === provider && modelName(candidate) === model);
   applyOpenCodeUsage(undefined, "取得中…");
-  setProviderModels(match ?? unselectedModel(provider));
+  setProviderModels(elements.model.value);
   updateReasoningOptions("");
   void runtimeSettingChanged();
 });
@@ -1112,7 +1109,7 @@ async function sendInstruction(): Promise<void> {
   if (!elements.newChat.checked && !elements.chat.value) return showError("チャットを選択してください。");
   const activeRunId = elements.newChat.checked ? "" : selectedActiveRunId();
   if (runtimeSaving || runtimeReadyKey !== runtimeSelectionKey()) return showError("プロバイダ設定を取得中です。");
-  if (!activeRunId && (isUnselectedModel(elements.model.value) || elements.provider.selectedOptions[0]?.disabled !== false)) {
+  if (!activeRunId && (!elements.model.selectedOptions.length || isUnselectedModel(elements.model.value) || elements.provider.selectedOptions[0]?.disabled !== false)) {
     return showError("利用できるプロバイダとモデルを選択してください。");
   }
   const operation: RemoteOperation = composerOperation(elements.newChat.checked, activeRunId);
@@ -1785,11 +1782,7 @@ async function refreshRuntime(force = false): Promise<void> {
 }
 
 function runtimeSelectionKey(): string { return `${elements.device.value}/${elements.project.value}/${elements.chat.value}`; }
-function unselectedModel(provider: string): string { return provider === "opencode" ? "opencode:" : provider === "openai-api" ? "openai-api:" : provider === "deepseek" ? "deepseek-" : "openai:select"; }
-function isUnselectedModel(model: string): boolean { return model === unselectedModel(providerForModel(model)); }
-function modelName(model: string): string { return model.replace(/^(openai-api|opencode):/, ""); }
-
-function setProviderModels(selected: string): void {
+function setProviderModels(current: string): void {
   const provider = elements.provider.value;
   const native = provider === "opencode";
   elements.openCodeUsage.hidden = !native;
@@ -1799,11 +1792,10 @@ function setProviderModels(selected: string): void {
     if (option.value === "full-access") option.disabled = native;
   }
   if (native && elements.approvalLevel.value === "full-access") elements.approvalLevel.value = "ask-for-approval";
-  const options = [...new Set([selected, ...runtimeModels])]
-    .filter((model) => providerForModel(model) === provider && !isUnselectedModel(model))
-    .map((value) => ({ value, label: modelName(value) || "既定" }));
-  options.unshift({ value: unselectedModel(provider), label: "モデルを選択" });
-  replaceSelectOptions(elements.model, options, selected);
+  const { selected, choices } = modelSelection(provider, current, runtimeModels);
+  replaceSelectOptions(elements.model, choices.map((value) => ({
+    value, label: isUnselectedModel(value) ? "利用可能なモデルなし" : modelName(value) || "既定",
+  })), selected);
 }
 
 function applyRuntime(result: Record<string, unknown>): void {
