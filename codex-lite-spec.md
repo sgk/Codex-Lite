@@ -285,7 +285,7 @@ APIはWindowsクライアントおよび同一PC上のRemote Agent用のロー�
 | 分類 | 主なAPI |
 |---|---|
 | 稼働・設定 | `GET /health`、`GET /diagnostics`、`GET/PATCH /settings`、`POST /shutdown` |
-| 使用状況 | `GET /usage/capacity`（OpenAI/Codexの5時間・1週間容量、Codexクレジット、期間内の観測トークン内訳、DeepSeek選択時の残高）、`GET /usage/breakdown`（保存済みウィンドウに対する観測トークン内訳） |
+| 使用状況 | `GET /usage/capacity?provider=<provider>`（OpenAI/Codexの5時間・1週間容量、Codexクレジット、期間内の観測トークン内訳、DeepSeek選択時の残高。画面側は表示対象を明示し、省略時のみ保存済み設定を使用する）、`GET /usage/breakdown`（保存済みウィンドウに対する観測トークン内訳） |
 | プロジェクト | `GET/POST /projects`、`GET/PATCH/DELETE /projects/{id}`、`POST /projects/{id}/relocate`、履歴候補の一覧・取込 |
 | チャット | 一覧、作成、取得、名前変更、アーカイブ、削除、引き継ぎ要約と切り替え、アーカイブ済み履歴の一覧・復元・削除 |
 | メッセージ | 一覧、カーソル付きページ取得、送信 |

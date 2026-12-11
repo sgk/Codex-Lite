@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { providerForModel } from "../../shared/src/model-provider.js";
 import type { AgentConfig } from "./config.js";
 import type { CatalogHistoryItem, CatalogProject } from "./catalog-sync.js";
 
@@ -65,13 +66,14 @@ export class LocalDaemon {
       this.json<Record<string, unknown>>(settingsPath),
       this.json<Record<string, unknown>>("/models"),
     ]);
-    const openCodeUsageTask = !chatId && typeof settings.model === "string" && settings.model.startsWith("opencode:")
+    const provider = providerForModel(typeof settings.model === "string" ? settings.model : "");
+    const openCodeUsageTask = !chatId && provider === "opencode"
       ? this.json<Record<string, unknown>>(
         `/projects/${encodeURIComponent(projectId)}/usage/opencode`, { signal: AbortSignal.timeout(10_000) },
       ).catch(() => null) // Older daemons and local integration failures don't hide the other usage cards.
       : Promise.resolve(null);
     try {
-      const usage = await this.json<Record<string, unknown>>("/usage/capacity", { signal: AbortSignal.timeout(15_000) });
+      const usage = await this.json<Record<string, unknown>>(`/usage/capacity?provider=${encodeURIComponent(provider)}`, { signal: AbortSignal.timeout(15_000) });
       return { settings, models, usage, openCodeUsage: await openCodeUsageTask };
     } catch (error) {
       return { settings, models, openCodeUsage: await openCodeUsageTask, usage: null, usageError: error instanceof Error ? error.message : String(error) };

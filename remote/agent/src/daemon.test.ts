@@ -110,6 +110,14 @@ test("OpenCode使用量はOpenCodeを選んだプロジェクト画面だけで�
   assert.deepEqual(requests.filter((url) => url.endsWith("/usage/opencode")), [
     "/projects/project%20a/usage/opencode", "/projects/old/usage/opencode",
   ]);
+  assert.deepEqual(requests.filter((url) => url.startsWith("/usage/capacity")), [
+    "/usage/capacity?provider=opencode",
+    "/usage/capacity?provider=opencode",
+    "/usage/capacity?provider=opencode",
+    "/usage/capacity?provider=openai",
+    "/usage/capacity?provider=openai-api",
+    "/usage/capacity?provider=deepseek",
+  ]);
 });
 
 test("指示文スナップショットは再生カーソルを進めず元の保存時刻を保持する", () => {

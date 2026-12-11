@@ -2250,6 +2250,35 @@ async def test_app_server_usage_capacity_reads_rate_limits() -> None:
 
 
 @pytest.mark.asyncio
+async def test_usage_capacity_respects_client_provider_over_saved_model(linux_tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = replace(make_test_config(linux_tmp_path), runner_mode="app-server", model="opencode:gpt-6.2-sol")
+    upstream = UsageAppServer()
+
+    async def request(self, method, params=None):
+        assert self.provider == "openai"
+        return await upstream.request(method, params)
+
+    monkeypatch.setattr(AppServerClient, "request", request)
+    app = create_app(cfg)
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            saved = (await client.get("/usage/capacity")).json()
+            assert saved["provider"] == "opencode" and saved["weekly"] is None
+
+            response = await client.get("/usage/capacity", params={"provider": "openai"})
+            assert response.status_code == 200
+            selected = response.json()
+            assert selected["provider"] == "openai"
+            assert selected["weekly"]["remainingPercent"] == 11
+            assert upstream.requests == [("account/rateLimits/read", {})]
+
+            assert (await client.get("/usage/capacity", params={"provider": "invalid"})).status_code == 422
+            assert (await client.get("/settings")).json()["model"] == "opencode:gpt-6.2-sol"
+    finally:
+        app.state.db.close()
+
+
+@pytest.mark.asyncio
 async def test_app_server_usage_capacity_reads_deepseek_balance_without_app_server() -> None:
     async def fake_balance() -> dict:
         return {

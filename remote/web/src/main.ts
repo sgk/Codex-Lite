@@ -20,6 +20,7 @@ import {
   type Unsubscribe,
 } from "firebase/firestore";
 import type { FirebasePublicConfig, RemoteAttachment, RemoteOperation, RemoteTaskPayload } from "../../shared/src/types.js";
+import { providerForModel } from "../../shared/src/model-provider.js";
 import { activityCountLabel, chatSelectionFromHash, chatSelectionHash, chatTreeIndicator, composerDraftContextKey, composerOperation, createdChatSelectionAction, deepSeekBalanceLabel, historyChunksAreComplete, historyUpdatePosition, isSupportedImageMimeType, loadComposerSendKey, normalizeComposerSendKey, parseHistoryChunk, permissionModeForSettings, permissionSettingsForMode, projectTreeIndicator, remainingChargeLabel, saveComposerSendKey, sidebarSwipeAction, shouldSubmitComposer, sortConversationTimeline, titleFromFirstInstruction, webRunApproval, type ChatSelection, type ComposerSendKey } from "./conversation-behavior.js";
 import { messageReadState } from "../../shared/src/unread.js";
 import { renderMarkdown } from "./markdown.js";
@@ -1784,7 +1785,6 @@ async function refreshRuntime(force = false): Promise<void> {
 }
 
 function runtimeSelectionKey(): string { return `${elements.device.value}/${elements.project.value}/${elements.chat.value}`; }
-function providerForModel(model: string): string { return model.startsWith("opencode:") ? "opencode" : model.startsWith("openai-api:") ? "openai-api" : model.toLowerCase().startsWith("deepseek-") ? "deepseek" : "openai"; }
 function unselectedModel(provider: string): string { return provider === "opencode" ? "opencode:" : provider === "openai-api" ? "openai-api:" : provider === "deepseek" ? "deepseek-" : "openai:select"; }
 function isUnselectedModel(model: string): boolean { return model === unselectedModel(providerForModel(model)); }
 function modelName(model: string): string { return model.replace(/^(openai-api|opencode):/, ""); }

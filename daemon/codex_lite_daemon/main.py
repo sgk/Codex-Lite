@@ -257,12 +257,15 @@ def create_app(config: Config | None = None) -> Starlette:
         return {"ready": True, "provider": provider}
 
     @get("/usage/capacity")
-    async def usage_capacity() -> dict:
+    async def usage_capacity(provider: str | None = None) -> dict:
         if not use_app_server:
             raise AppError("usage_unavailable", "Codex usage capacity requires app-server mode.", 503)
-        capacity = await app_usage.read_capacity(model_provider_for_model(app_settings.model))
-        capacity["provider"] = model_provider_for_model(app_settings.model)
-        return capacity
+        if provider is None:
+            provider = model_provider_for_model(app_settings.model)
+        elif provider not in {"openai", OPENAI_API_PROVIDER, DEEPSEEK_PROVIDER, OPENCODE_PROVIDER}:
+            raise _validation_error("Unknown usage provider.", {"field": "provider"})
+        capacity = await app_usage.read_capacity(provider)
+        return capacity | {"provider": provider}
 
     @get("/usage/breakdown")
     async def usage_breakdown() -> dict:

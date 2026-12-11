@@ -3441,7 +3441,7 @@ public partial class MainWindow : Window
             "");
         try
         {
-            var usage = await _client.GetUsageCapacityAsync(cts.Token);
+            var usage = await _client.GetUsageCapacityAsync(provider, cts.Token);
             if (cts.IsCancellationRequested
                 || _selectedProject?.Id != projectId
                 || _selectedChat is not null
