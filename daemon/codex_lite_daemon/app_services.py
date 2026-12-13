@@ -340,7 +340,15 @@ class AppServerThreadService:
                     result = await client.request("thread/read", {"threadId": thread_id, "includeTurns": False})
                     status = ((result.get("thread") or {}).get("status") or {}).get("type")
                     if status in {"idle", "notLoaded"}:
-                        terminals = await client.request("thread/backgroundTerminals/list", {"threadId": thread_id, "limit": 1})
+                        try:
+                            terminals = await client.request("thread/backgroundTerminals/list", {"threadId": thread_id, "limit": 1})
+                        except AppError as exc:
+                            # The terminal registry only contains loaded threads. The same
+                            # ID was just found in history, so this does not mean it is missing.
+                            if (status == "notLoaded" and exc.code == "app_server_error"
+                                    and exc.message.strip() == f"thread not found: {thread_id}"):
+                                continue
+                            raise
                         if terminals.get("data") == [] and not terminals.get("nextCursor"):
                             continue
                     raise AppError("archive_busy", "子スレッドの処理が終了したことを確認できません。", 409)

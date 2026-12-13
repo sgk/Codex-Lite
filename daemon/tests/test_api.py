@@ -6391,14 +6391,17 @@ async def test_parent_history_operations_include_only_confirmed_descendants(linu
     importer.archived_sessions = lambda *_: []
     calls = []
     child_busy = True
+    child_status = "notLoaded"
+    unknown_terminal_error = False
 
     class Server:
         async def request(self, method, params, **_):
             thread_id = params["threadId"]
             if method == "thread/read":
-                return {"thread": {"status": {"type": "active" if child_busy and thread_id == "child" else "notLoaded"}}}
+                return {"thread": {"status": {"type": ("active" if child_busy else child_status) if thread_id == "child" else "notLoaded"}}}
             if method == "thread/backgroundTerminals/list":
-                return {"data": []}
+                missing = "other" if unknown_terminal_error and thread_id == "child" else thread_id
+                raise AppError("app_server_error", f"thread not found: {missing}", 502)
             calls.append((method, thread_id))
             return {}
 
@@ -6419,6 +6422,16 @@ async def test_parent_history_operations_include_only_confirmed_descendants(linu
     assert exc.value.code == "subagent_history_unconfirmed"
     assert calls == []
     metadata_visible = True
+    child_status = "idle"
+    with pytest.raises(AppError, match="thread not found: child"):
+        await change(project_id, "parent")
+    assert calls == []
+    child_status = "notLoaded"
+    unknown_terminal_error = True
+    with pytest.raises(AppError, match="thread not found: other"):
+        await change(project_id, "parent")
+    assert calls == []
+    unknown_terminal_error = False
     result = await change(project_id, "parent")
     assert calls == [(method, "grandchild"), (method, "child"), (method, "parent")]
     if operation == "archive":
