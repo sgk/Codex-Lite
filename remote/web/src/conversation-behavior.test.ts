@@ -1,7 +1,21 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { groupChatTree, retryComposerTarget, webRunApproval } from "./conversation-behavior.js";
+import { canSubmitComposer, groupChatTree, retryComposerTarget, webRunApproval } from "./conversation-behavior.js";
 
+test("送信できる入力と実行設定がそろった場合だけ送信を有効にする", () => {
+  const ready = {
+    hasTarget: true, content: "指示", hasAttachments: false, runtimeReady: true,
+    writingTask: false, hasActiveRun: false, hasUsableModel: true,
+  };
+  assert.equal(canSubmitComposer(ready), true);
+  assert.equal(canSubmitComposer({ ...ready, content: " \n " }), false);
+  assert.equal(canSubmitComposer({ ...ready, content: "", hasAttachments: true }), true);
+  assert.equal(canSubmitComposer({ ...ready, hasTarget: false }), false);
+  assert.equal(canSubmitComposer({ ...ready, runtimeReady: false }), false);
+  assert.equal(canSubmitComposer({ ...ready, writingTask: true }), false);
+  assert.equal(canSubmitComposer({ ...ready, hasUsableModel: false }), false);
+  assert.equal(canSubmitComposer({ ...ready, hasUsableModel: false, hasActiveRun: true }), true);
+});
 test("ウェブでも現在の実行の承認だけを操作できる", () => {
   const desktop = { requestId: "a", reason: "確認", command: "git status", availableDecisions: ["decline"] };
   assert.deepEqual(webRunApproval("run", "waiting_for_approval", desktop), {

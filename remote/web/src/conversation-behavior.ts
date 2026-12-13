@@ -1,5 +1,18 @@
 import type { RemoteTaskPayload } from "../../shared/src/types.js";
 
+export function canSubmitComposer(state: {
+  hasTarget: boolean;
+  content: string;
+  hasAttachments: boolean;
+  runtimeReady: boolean;
+  writingTask: boolean;
+  hasActiveRun: boolean;
+  hasUsableModel: boolean;
+}): boolean {
+  return state.hasTarget && (state.content.trim().length > 0 || state.hasAttachments)
+    && state.runtimeReady && !state.writingTask && (state.hasActiveRun || state.hasUsableModel);
+}
+
 export function groupChatTree<T extends { id: string }>(chats: readonly T[], parentId: (chat: T) => string): Array<{ chat: T; nested: boolean }> {
   const ids = new Set(chats.map((chat) => chat.id));
   const children = new Map<string, T[]>();

@@ -24,7 +24,7 @@ import { isUnselectedModel, modelName, modelSelection, providerForModel } from "
 import { activityCountLabel, chatSelectionFromHash, chatSelectionHash, chatTreeIndicator, composerDraftContextKey, composerOperation, createdChatSelectionAction, deepSeekBalanceLabel, historyChunksAreComplete, historyUpdatePosition, isSupportedImageMimeType, loadComposerSendKey, normalizeComposerSendKey, parseHistoryChunk, permissionModeForSettings, permissionSettingsForMode, projectTreeIndicator, remainingChargeLabel, saveComposerSendKey, sidebarSwipeAction, shouldSubmitComposer, sortConversationTimeline, titleFromFirstInstruction, webRunApproval, type ChatSelection, type ComposerSendKey } from "./conversation-behavior.js";
 import { messageReadState } from "../../shared/src/unread.js";
 import { renderMarkdown } from "./markdown.js";
-import { groupChatTree, retryComposerTarget } from "./conversation-behavior.js";
+import { canSubmitComposer, groupChatTree, retryComposerTarget } from "./conversation-behavior.js";
 
 const buildInfoElements = document.querySelectorAll<HTMLElement>("#build-info, #settings-build-info");
 if (buildInfoElements.length) {
@@ -126,6 +126,7 @@ interface OptimisticInstruction {
 }
 let optimisticInstructions: OptimisticInstruction[] = [];
 let pendingAttachments: Array<RemoteAttachment & { previewUrl?: string }> = [];
+let writingComposerTask = false;
 let composerFileDragDepth = 0;
 let runtimeKey = "";
 let runtimeReadyKey = "";
@@ -183,7 +184,7 @@ elements.logout.addEventListener("click", () => void signOut(auth));
 elements.device.addEventListener("change", subscribeDeviceContents);
 elements.send.addEventListener("click", () => void sendInstruction());
 elements.content.addEventListener("keydown", (event) => {
-  if (composerSendKey === null) return;
+  if (composerSendKey === null || elements.send.disabled) return;
   if (!shouldSubmitComposer(
     event.key,
     event.ctrlKey,
@@ -196,7 +197,10 @@ elements.content.addEventListener("keydown", (event) => {
   event.preventDefault();
   void sendInstruction();
 });
-elements.content.addEventListener("input", saveCurrentComposerDraft);
+elements.content.addEventListener("input", () => {
+  updateComposerSendButton();
+  saveCurrentComposerDraft();
+});
 elements.content.addEventListener("paste", (event) => {
   const files = clipboardImageFiles(event.clipboardData);
   if (!files.length) return;
@@ -940,7 +944,7 @@ function renderConversationHeader(): void {
   elements.conversationTitle.textContent = chat ? chatName : project ? "新しいチャット" : "会話";
   elements.conversationStatus.textContent = chat ? (text(chat.data().status) || "待機中") : "待機中";
   elements.send.textContent = chat ? "送信" : "新規チャットを作成";
-  elements.send.disabled = !project;
+  updateComposerSendButton();
   elements.content.disabled = !project;
   elements.model.disabled = !project;
   elements.provider.disabled = !project || runtimeReadyKey !== runtimeSelectionKey() || runtimeSaving;
@@ -1102,17 +1106,29 @@ function scheduleHistoryEndFollow(): void {
   });
 }
 
+function canSendInstruction(activeRunId: string): boolean {
+  const projectId = elements.project.value;
+  return canSubmitComposer({
+    hasTarget: Boolean(user && elements.device.value && selectedProjects().some((project) => project.id === projectId)
+      && (elements.newChat.checked || selectedChats(projectId).some((chat) => chat.id === elements.chat.value))),
+    content: elements.content.value,
+    hasAttachments: pendingAttachments.length > 0,
+    runtimeReady: !runtimeSaving && elements.runtimeLoading.hidden && runtimeReadyKey === runtimeSelectionKey(),
+    writingTask: writingComposerTask,
+    hasActiveRun: Boolean(activeRunId),
+    hasUsableModel: elements.model.selectedOptions.length > 0 && !isUnselectedModel(elements.model.value)
+      && elements.provider.selectedOptions[0]?.disabled === false,
+  });
+}
+
+function updateComposerSendButton(): void {
+  elements.send.disabled = !canSendInstruction(elements.newChat.checked ? "" : selectedActiveRunId());
+}
+
 async function sendInstruction(): Promise<void> {
-  if (!user || !elements.device.value || !elements.project.value) return;
-  let content = elements.content.value.trim();
-  if (!content && pendingAttachments.length) content = "添付ファイルを確認してください。";
-  if (!content) return showError("指示を入力してください。");
-  if (!elements.newChat.checked && !elements.chat.value) return showError("チャットを選択してください。");
   const activeRunId = elements.newChat.checked ? "" : selectedActiveRunId();
-  if (runtimeSaving || runtimeReadyKey !== runtimeSelectionKey()) return showError("プロバイダ設定を取得中です。");
-  if (!activeRunId && (!elements.model.selectedOptions.length || isUnselectedModel(elements.model.value) || elements.provider.selectedOptions[0]?.disabled !== false)) {
-    return showError("利用できるプロバイダとモデルを選択してください。");
-  }
+  if (!canSendInstruction(activeRunId)) return;
+  const content = elements.content.value.trim() || "添付ファイルを確認してください。";
   const operation: RemoteOperation = composerOperation(elements.newChat.checked, activeRunId);
   const deviceId = elements.device.value;
   const projectId = elements.project.value;
@@ -1139,13 +1155,13 @@ async function sendInstruction(): Promise<void> {
     operation,
     payload,
   };
+  writingComposerTask = true;
   optimisticInstructions.push(optimistic);
   elements.content.value = "";
   saveCurrentComposerDraft();
   clearPendingAttachments();
   renderedConversationSignature = "";
   renderConversationHeader();
-  elements.send.disabled = true;
   clearError();
   try {
     const taskId = await createTask(operation, payload);
@@ -1169,7 +1185,10 @@ async function sendInstruction(): Promise<void> {
     renderConversationHeader();
     showError(error);
   }
-  finally { elements.send.disabled = false; }
+  finally {
+    writingComposerTask = false;
+    updateComposerSendButton();
+  }
 }
 
 async function retryOptimisticInstruction(item: OptimisticInstruction): Promise<void> {
@@ -1356,8 +1375,8 @@ async function addFiles(files: File[]): Promise<void> {
         ...(image ? { previewUrl: dataUrl } : {}),
       });
     }
-    renderPendingAttachments();
   } catch (error) { showError(error); }
+  finally { renderPendingAttachments(); }
 }
 
 function readFileDataUrl(file: File): Promise<string> {
@@ -1370,6 +1389,7 @@ function readFileDataUrl(file: File): Promise<string> {
 }
 
 function renderPendingAttachments(): void {
+  updateComposerSendButton();
   elements.attachments.replaceChildren(...pendingAttachments.map((item, index) => {
     const wrapper = div("attachment");
     if (item.previewUrl) {
@@ -1671,6 +1691,7 @@ function stopSubscriptions(): void {
   pendingCancelTaskId = "";
   optimisticInstructions = [];
   runtimeKey = "";
+  runtimeReadyKey = "";
   reasoningByModel = {};
   clearPendingAttachments();
   setMobileSidebarOpen(false);
@@ -1694,6 +1715,7 @@ function stopSubscriptions(): void {
   historyScrollVersion += 1;
   composerDraftContext = "";
   elements.content.value = "";
+  updateComposerSendButton();
   elements.history.innerHTML = '<p class="empty muted">左のツリーからチャットを選択してください。</p>';
   setHistoryLoading(false);
   elements.runtimeLoading.hidden = true;
@@ -1749,6 +1771,7 @@ async function refreshRuntime(force = false): Promise<void> {
   if (runtimeReadyKey !== key) elements.openCodeUsage.hidden = true;
   applyOpenCodeUsage(undefined, "取得中…");
   elements.runtimeLoading.hidden = false;
+  updateComposerSendButton();
   elements.usageRefresh.disabled = true;
   elements.model.disabled = true;
   elements.provider.disabled = true;
@@ -1772,6 +1795,7 @@ async function refreshRuntime(force = false): Promise<void> {
     }
   } finally {
     if (runtimeKey === key || !runtimeKey) elements.runtimeLoading.hidden = true;
+    updateComposerSendButton();
     elements.usageRefresh.disabled = false;
     if (runtimeKey === key && elements.project.value) {
       elements.model.disabled = false;
@@ -1847,6 +1871,7 @@ async function runtimeSettingChanged(): Promise<void> {
   elements.model.disabled = true;
   elements.provider.disabled = true;
   runtimeSaving = true;
+  updateComposerSendButton();
   elements.reasoning.disabled = true;
   elements.approvalLevel.disabled = true;
   try {
@@ -1866,6 +1891,7 @@ async function runtimeSettingChanged(): Promise<void> {
   }
   finally {
     runtimeSaving = false;
+    updateComposerSendButton();
     elements.model.disabled = !elements.project.value;
     elements.provider.disabled = !elements.project.value;
     elements.reasoning.disabled = !elements.project.value;
