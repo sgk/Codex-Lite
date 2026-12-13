@@ -169,7 +169,7 @@ OpenAIとDeepSeekの切り替えは、チャットごとのモデル選択に応
 - 自動で承認: `permissions=:workspace`、`approvalPolicy=on-request`、`approvalsReviewer=auto_review`
 - フルアクセス: `permissions=:danger-full-access`、`approvalPolicy=never`、`approvalsReviewer=user`
 
-承認モードはサンドボックス境界と承認要求の扱いを一体として切り替える。別のアクセスポリシーを診断画面から変更する経路は設けない。思考レベルはモデル一覧が返す `supportedReasoningEfforts` を使い、モデルごとの候補をチャット入力欄に表示する。候補を取得できない場合は「既定」「低」「中」「高」「最大」を表示し、選択値はapp-serverの `thread/settings/update` の `effort` に渡す。
+承認モードはサンドボックス境界と承認要求の扱いを一体として切り替える。別のアクセスポリシーを診断画面から変更する経路は設けない。思考レベルはモデル一覧が返す `supportedReasoningEfforts` を使い、モデルごとの候補をチャット入力欄に表示する。デスクトップとWebともに、空の選択値だけを「既定」と表示し、それ以外は `low`・`medium`・`high`・`xhigh` などの識別子をそのまま表示する。選択値はapp-serverの `thread/settings/update` の `effort` に渡す。
 
 app-serverから `item/commandExecution/requestApproval` または `item/fileChange/requestApproval` のサーバー要求を受けた場合は、通常のクライアント要求への応答と区別してチャットのRunへ関連付ける。Windowsクライアントは選択中のチャットの入力欄の上に承認要求を表示する。他のチャットへの移動や、実行全体の停止を妨げない。ユーザーが選んだ承認・拒否・要求の中止だけを元の要求IDへ返し、チャットを離れたり戻ったりしたことで判断を送らない。承認された要求やRun終了済みの要求を再表示しない。未対応のサーバー要求を黙って破棄してRunを待機させない。
 

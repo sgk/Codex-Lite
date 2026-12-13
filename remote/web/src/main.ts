@@ -1857,8 +1857,7 @@ function applyRuntime(result: Record<string, unknown>): void {
 function updateReasoningOptions(selected = ""): void {
   const fallback = providerForModel(elements.model.value) === "opencode" ? [""] : ["", "low", "medium", "high", "xhigh", "max"];
   const efforts = [...new Set(["", ...(reasoningByModel[elements.model.value] ?? fallback)])];
-  const labels: Record<string, string> = { "": "既定", minimal: "最小", low: "低", medium: "中", high: "高", xhigh: "最大", max: "最大+", ultra: "超高" };
-  replaceSelectOptions(elements.reasoning, efforts.map((value) => ({ value, label: labels[value] || value })), selected);
+  replaceSelectOptions(elements.reasoning, efforts.map((value) => ({ value, label: value || "既定" })), selected);
 }
 
 async function runtimeSettingChanged(): Promise<void> {

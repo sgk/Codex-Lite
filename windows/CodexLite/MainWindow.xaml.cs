@@ -6784,21 +6784,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private static string ReasoningEffortLabel(string effort)
-    {
-        return effort switch
-        {
-            "" => "既定",
-            "minimal" => "最小",
-            "low" => "低",
-            "medium" => "中",
-            "high" => "高",
-            "xhigh" => "最大",
-            "max" => "最大+",
-            "ultra" => "超高",
-            _ => effort
-        };
-    }
+    private static string ReasoningEffortLabel(string effort) => effort.Length == 0 ? "既定" : effort;
 
     private static void SelectPermissionMode(ComboBox comboBox, string mode)
     {
