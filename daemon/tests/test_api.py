@@ -6334,6 +6334,10 @@ async def test_subagent_archive_scheduling_only_uses_explicit_terminal_states(li
     db.migrate()
     projects = ProjectService(db, cfg)
     chats = ChatService(db, projects)
+    folder = linux_tmp_path / "project"
+    folder.mkdir()
+    project = projects.create_project(str(folder))
+    chats.upsert_chat_index(project["id"], "chat", "parent", "parent", utc_now(), utc_now())
     messages = MessageService(db, chats)
     importer = TranscriptImportService(cfg, projects, chats)
     server = TurnStartAppServer()
@@ -6352,6 +6356,134 @@ async def test_subagent_archive_scheduling_only_uses_explicit_terminal_states(li
     assert scheduled == ["done"]
     runs._schedule_finished_subagents("run", server, run, item | {"senderThreadId": "other"})
     assert scheduled == ["done"]
+    assert [row["thread_id"] for row in db.fetchall("SELECT thread_id FROM subagent_archive_queue")] == ["done"]
+    db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["archive", "delete", "delete_archived"])
+async def test_parent_history_operations_include_only_confirmed_descendants(linux_tmp_path: Path, operation: str) -> None:
+    cfg = make_test_config(linux_tmp_path)
+    folder = linux_tmp_path / "project"
+    folder.mkdir()
+    db = Database(cfg.database_path)
+    db.migrate()
+    projects = ProjectService(db, cfg)
+    chats = ChatService(db, projects)
+    project = projects.create_project(str(folder))
+    project_id = project["id"]
+    for key in ("parent", "child", "unrelated"):
+        chats.upsert_chat_index(project_id, key, key, key, utc_now(), utc_now())
+    db.execute("UPDATE chats SET parent_thread_id='parent' WHERE id='child'")
+    # Include a native child which has not yet been imported into Lite, and an unrelated thread.
+    importer = TranscriptImportService(cfg, projects, chats)
+    metadata_visible = True
+    importer.codex_state = SimpleNamespace(
+        list_threads=lambda: [
+            SimpleNamespace(id=thread, parent_thread_id=parent, path=path, hidden=hidden, archived=False, transcript_path=None)
+            for thread, parent, path, hidden in [
+                ("child", "parent", folder, False), ("grandchild", "child", folder, False),
+                ("guardian", "parent", folder, True), ("foreign", "parent", linux_tmp_path, False),
+                ("unrelated", None, folder, False),
+            ]
+        ] if metadata_visible else [],
+    )
+    importer.archived_sessions = lambda *_: []
+    calls = []
+    child_busy = True
+
+    class Server:
+        async def request(self, method, params, **_):
+            thread_id = params["threadId"]
+            if method == "thread/read":
+                return {"thread": {"status": {"type": "active" if child_busy and thread_id == "child" else "notLoaded"}}}
+            if method == "thread/backgroundTerminals/list":
+                return {"data": []}
+            calls.append((method, thread_id))
+            return {}
+
+    threads = AppServerThreadService(projects, chats, MessageService(db, chats), importer, Server(), make_runtime_settings())
+    if operation == "delete_archived":
+        chats.archive_chat(project_id, "parent")
+    change = {"archive": threads.archive_chat, "delete": threads.delete_chat_permanently,
+              "delete_archived": threads.delete_archived_history}[operation]
+    method = "thread/archive" if operation == "archive" else "thread/delete"
+    with pytest.raises(AppError) as exc:
+        await change(project_id, "parent")
+    assert exc.value.code == "archive_busy"
+    assert calls == []
+    child_busy = False
+    metadata_visible = False
+    with pytest.raises(AppError) as exc:
+        await change(project_id, "parent")
+    assert exc.value.code == "subagent_history_unconfirmed"
+    assert calls == []
+    metadata_visible = True
+    result = await change(project_id, "parent")
+    assert calls == [(method, "grandchild"), (method, "child"), (method, "parent")]
+    if operation == "archive":
+        assert result["archivedChildIds"] == ["grandchild", "child"]
+        assert chats.get_chat_row(project_id, "child")["archived_at"]
+    else:
+        assert result["deletedChildIds"] == ["grandchild", "child"]
+        assert db.fetchone("SELECT id FROM chats WHERE id='child'") is None
+    assert [chat["id"] for chat in chats.list_chats(project_id)] == ["unrelated"]
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_subagent_recovery_uses_saved_completion_and_retries_after_restart(linux_tmp_path: Path) -> None:
+    cfg = make_test_config(linux_tmp_path)
+    folder = linux_tmp_path / "project"
+    folder.mkdir()
+    db = Database(cfg.database_path)
+    db.migrate()
+    projects = ProjectService(db, cfg)
+    chats = ChatService(db, projects)
+    project_id = projects.create_project(str(folder))["id"]
+    for chat_id in ("parent", "child", "unknown"):
+        chats.upsert_chat_index(project_id, chat_id, chat_id, chat_id, utc_now(), utc_now())
+    db.execute("UPDATE chats SET parent_thread_id='parent' WHERE id IN ('child', 'unknown')")
+    db.execute("INSERT INTO runs(id,chat_id,status,provider,thread_id) VALUES ('run','parent','succeeded','openai','parent')")
+    item = {"type": "collabAgentToolCall", "senderThreadId": "parent", "receiverThreadIds": ["child", "unknown"],
+            "agentsStates": {"child": {"status": "completed"}, "unknown": {"status": "running"}}}
+    event = {"method": "item/completed", "details": json.dumps({"item": item})}
+    db.execute("INSERT INTO run_events VALUES ('run',1,'progress',?,?)", (json.dumps(event), utc_now()))
+    importer = TranscriptImportService(cfg, projects, chats)
+    importer.codex_state = SimpleNamespace(list_threads=lambda: [
+        SimpleNamespace(id="child", parent_thread_id="parent", path=folder, archived=False, hidden=False),
+    ])
+
+    class Server:
+        is_running = True
+        status = "notLoaded"
+        async def request_if_running(self, method, params):
+            assert params["threadId"] == "child"
+            if method == "thread/read":
+                return {"thread": {"status": {"type": self.status}}}
+            if method == "thread/backgroundTerminals/list":
+                return {"data": []}
+            assert method == "thread/archive"
+            return {}
+
+    server = Server()
+    messages = MessageService(db, chats)
+    threads = AppServerThreadService(projects, chats, messages, importer, server, make_runtime_settings())
+    first = AppServerRunService(projects, threads, messages, server, 1, make_runtime_settings())
+    first._recover_subagent_archive_queue()
+    await first.reconcile_subagent_archives()
+    await asyncio.gather(*list(first._subagent_archive_tasks.values()))
+    assert [row["thread_id"] for row in db.fetchall("SELECT thread_id FROM subagent_archive_queue WHERE done=0")] == ["child"]
+    assert not chats.get_chat_row(project_id, "child")["archived_at"]
+
+    db.execute("UPDATE subagent_archive_queue SET next_check_at=0")
+    server.status = "idle"
+    restarted = AppServerRunService(projects, threads, messages, server, 1, make_runtime_settings())
+    await restarted.reconcile_subagent_archives()
+    await asyncio.gather(*list(restarted._subagent_archive_tasks.values()))
+    assert chats.get_chat_row(project_id, "child")["archived_at"]
+    assert not chats.get_chat_row(project_id, "unknown")["archived_at"]
+    assert db.fetchone("SELECT done FROM subagent_archive_queue")["done"] == 1
     db.close()
 
 

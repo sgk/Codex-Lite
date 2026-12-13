@@ -144,6 +144,16 @@ CREATE TABLE IF NOT EXISTS runs (
   revision INTEGER NOT NULL DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS subagent_archive_queue (
+  thread_id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  parent_thread_id TEXT NOT NULL,
+  parent_chat_id TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  next_check_at INTEGER NOT NULL DEFAULT 0,
+  done INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS run_events (
   run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
   sequence INTEGER NOT NULL,
@@ -243,6 +253,7 @@ CREATE INDEX IF NOT EXISTS idx_opencode_steer_attempts_run ON opencode_steer_att
 CREATE INDEX IF NOT EXISTS idx_chat_provider_threads_thread ON chat_provider_threads(provider, thread_id);
 CREATE INDEX IF NOT EXISTS idx_model_reasoning_history_used ON model_reasoning_history(used_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_runs_chat_started ON runs(chat_id, started_at);
+CREATE INDEX IF NOT EXISTS idx_subagent_archive_due ON subagent_archive_queue(done, next_check_at);
 CREATE INDEX IF NOT EXISTS idx_run_events_run_sequence ON run_events(run_id, sequence);
 CREATE INDEX IF NOT EXISTS idx_run_events_run_event ON run_events(run_id, event);
 CREATE INDEX IF NOT EXISTS idx_token_usage_samples_recorded ON token_usage_samples(provider, recorded_at);

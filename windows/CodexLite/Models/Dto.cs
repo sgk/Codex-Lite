@@ -116,12 +116,14 @@ public sealed record ChatDto(
     bool HasEnabledAutomation = false,
     string LatestMessageVersion = "",
     string? ParentThreadId = null,
-    string? MissingHistoryProvider = null);
+    string? MissingHistoryProvider = null,
+    IReadOnlyList<string>? ArchivedChildIds = null);
 
 public sealed record HandoffPreviewDto(string RunId, string Summary);
 public sealed record HistoryFileSizeDto(string Provider, long Bytes);
 public sealed record ChatHistorySizeDto(long TotalBytes, List<HistoryFileSizeDto> Files);
 public sealed record ArchivedHistoryDto(string Id, string Title, string? ArchivedAt, long TotalBytes, List<HistoryFileSizeDto> Files);
+public sealed record DeletedHistoryDto(bool Deleted, IReadOnlyList<string>? DeletedChildIds);
 
 public sealed record AutomationDto(
     string Id,

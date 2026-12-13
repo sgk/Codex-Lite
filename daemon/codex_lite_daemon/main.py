@@ -90,6 +90,7 @@ def create_app(config: Config | None = None) -> Starlette:
     messages.set_insert_listener(remote_gateway.mark_catalog_changed)
     runs.events.set_lifecycle_listener(remote_gateway.mark_catalog_changed)
     app_runs.events.set_lifecycle_listener(remote_gateway.mark_catalog_changed)
+    app_runs.subagent_archive_listener = remote_gateway.mark_catalog_changed
 
     @asynccontextmanager
     async def lifespan(_: Starlette):
@@ -97,18 +98,23 @@ def create_app(config: Config | None = None) -> Starlette:
         scheduler_task: asyncio.Task | None = None
         maintenance_task: asyncio.Task | None = None
         capacity_task: asyncio.Task | None = None
+        subagent_task: asyncio.Task | None = None
         try:
             if use_app_server:
                 await asyncio.to_thread(app_threads.reconcile_handoff_delete_timeouts)
             scheduler_task = asyncio.create_task(run_automation_scheduler(automations, automation_runner, scheduler_stop))
             maintenance_task = asyncio.create_task(run_history_maintenance(db, scheduler_stop))
             if use_app_server:
+                subagent_task = asyncio.create_task(app_runs.retry_subagent_archives())
                 capacity_task = asyncio.create_task(
                     run_hourly_capacity_sampler(lambda: app_usage.read_capacity(sample_only=True))
                 )
             yield
         finally:
             scheduler_stop.set()
+            if subagent_task is not None:
+                subagent_task.cancel()
+                await asyncio.gather(subagent_task, return_exceptions=True)
             if capacity_task is not None:
                 capacity_task.cancel()
                 await asyncio.gather(capacity_task, return_exceptions=True)
@@ -119,8 +125,8 @@ def create_app(config: Config | None = None) -> Starlette:
                 except asyncio.CancelledError:
                     pass
             await app_runs.close_submissions()
-            await app_servers.close()
             await app_runs.close_watchers()
+            await app_servers.close()
             await app_runs.flush_events()
             await runs.flush_events()
             if maintenance_task is not None:
@@ -395,7 +401,10 @@ def create_app(config: Config | None = None) -> Starlette:
     async def delete_archived_history(project_id: str, chat_id: str) -> dict:
         if not use_app_server:
             raise AppError("archive_delete_unsupported", "履歴の削除にはapp-serverモードが必要です。", 409)
-        return await app_threads.delete_archived_history(project_id, chat_id)
+        try:
+            return await app_threads.delete_archived_history(project_id, chat_id)
+        finally:
+            remote_gateway.mark_catalog_changed()
 
     @post("/projects/{project_id}/archived-histories/{chat_id}/restore")
     async def restore_archived_history(project_id: str, chat_id: str) -> dict:
@@ -413,9 +422,10 @@ def create_app(config: Config | None = None) -> Starlette:
     async def delete_chat_permanently(project_id: str, chat_id: str) -> dict:
         if not use_app_server:
             raise AppError("chat_delete_unsupported", "履歴の削除にはapp-serverモードが必要です。", 409)
-        result = await app_runs.delete_chat_permanently(project_id, chat_id)
-        remote_gateway.mark_catalog_changed()
-        return result
+        try:
+            return await app_runs.delete_chat_permanently(project_id, chat_id)
+        finally:
+            remote_gateway.mark_catalog_changed()
 
     @get("/projects/{project_id}/chats/{chat_id}")
     async def get_chat(project_id: str, chat_id: str) -> dict:
@@ -434,12 +444,12 @@ def create_app(config: Config | None = None) -> Starlette:
 
     @post("/projects/{project_id}/chats/{chat_id}/archive")
     async def archive_chat(project_id: str, chat_id: str) -> dict:
-        if use_app_server:
-            chat = await app_threads.archive_chat(project_id, chat_id)
-        else:
-            chat = chats.archive_chat(project_id, chat_id)
-        remote_gateway.mark_catalog_changed()
-        return chat
+        try:
+            if use_app_server:
+                return await app_threads.archive_chat(project_id, chat_id)
+            return chats.archive_chat(project_id, chat_id)
+        finally:
+            remote_gateway.mark_catalog_changed()
 
     @get("/projects/{project_id}/chats/{chat_id}/settings")
     async def get_chat_settings(project_id: str, chat_id: str) -> dict:

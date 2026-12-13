@@ -67,7 +67,7 @@ public partial class ArchivedHistoriesDialog : Window
 
         var totalSize = MainWindow.FormatHistoryBytes(selected.Sum(row => row.Bytes));
         var target = selected.Length == 1 ? $"「{selected[0].Title}」" : $"選択した {selected.Length:N0} 件";
-        if (MessageBox.Show(this, $"{target}（合計 {totalSize}）の履歴ファイルと、各アーカイブに紐づく設定を完全に削除します。よろしいですか？",
+        if (MessageBox.Show(this, $"{target}（選択分 {totalSize}）と、紐づくサブエージェントの履歴・設定を完全に削除します。よろしいですか？",
                 "アーカイブ済み履歴の削除", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes)
         {
             return;
@@ -87,12 +87,22 @@ public partial class ArchivedHistoriesDialog : Window
             {
                 if (_stopDeletionRequested)
                     break;
+                if (!_rows.Contains(row))
+                {
+                    DeleteProgressBar.Value = ++deleted;
+                    continue;
+                }
 
                 StopDeletionButton.IsEnabled = deleted + 1 < selected.Length;
                 StatusLabel.Text = $"削除中 {deleted:N0} / {selected.Length:N0} 件完了 — {row.Title}";
                 try
                 {
-                    await _client.DeleteArchivedHistoryAsync(_project.Id, row.Id);
+                    var result = await _client.DeleteArchivedHistoryAsync(_project.Id, row.Id);
+                    if (result?.DeletedChildIds is { Count: > 0 } childIds)
+                    {
+                        foreach (var child in _rows.Where(candidate => childIds.Contains(candidate.Id)).ToArray())
+                            _rows.Remove(child);
+                    }
                 }
                 catch (Exception ex)
                 {

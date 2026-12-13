@@ -564,20 +564,20 @@ public sealed class DaemonClient
     public Task<List<ArchivedHistoryDto>?> ListArchivedHistoriesAsync(string projectId, CancellationToken cancellationToken = default) =>
         _http.GetFromJsonAsync<List<ArchivedHistoryDto>>($"/projects/{projectId}/archived-histories", JsonOptions, cancellationToken);
 
-    public Task DeleteArchivedHistoryAsync(string projectId, string chatId, CancellationToken cancellationToken = default) =>
-        ChangeStoredHistoryAsync($"/projects/{projectId}/archived-histories/{chatId}/delete", cancellationToken);
+    public Task<DeletedHistoryDto?> DeleteArchivedHistoryAsync(string projectId, string chatId, CancellationToken cancellationToken = default) =>
+        ChangeStoredHistoryAsync<DeletedHistoryDto>($"/projects/{projectId}/archived-histories/{chatId}/delete", cancellationToken);
 
     public Task RestoreArchivedHistoryAsync(string projectId, string chatId, CancellationToken cancellationToken = default) =>
-        ChangeStoredHistoryAsync($"/projects/{projectId}/archived-histories/{chatId}/restore", cancellationToken);
+        ChangeStoredHistoryAsync<ChatDto>($"/projects/{projectId}/archived-histories/{chatId}/restore", cancellationToken);
 
-    public Task DeleteChatPermanentlyAsync(string projectId, string chatId, CancellationToken cancellationToken = default) =>
-        ChangeStoredHistoryAsync($"/projects/{projectId}/chats/{chatId}/permanent-delete", cancellationToken);
+    public Task<DeletedHistoryDto?> DeleteChatPermanentlyAsync(string projectId, string chatId, CancellationToken cancellationToken = default) =>
+        ChangeStoredHistoryAsync<DeletedHistoryDto>($"/projects/{projectId}/chats/{chatId}/permanent-delete", cancellationToken);
 
-    private async Task ChangeStoredHistoryAsync(string path, CancellationToken cancellationToken)
+    private async Task<T?> ChangeStoredHistoryAsync<T>(string path, CancellationToken cancellationToken)
     {
         // One chat may contain several native threads, each with its own delete deadline.
         using var client = new HttpClient { BaseAddress = _http.BaseAddress, Timeout = TimeSpan.FromMinutes(8) };
-        await PostAsync<object>(path, new { }, cancellationToken, client);
+        return await PostAsync<T>(path, new { }, cancellationToken, client);
     }
 
     public Task<AppSettingsDto?> GetChatSettingsAsync(string projectId, string chatId, CancellationToken cancellationToken = default) =>

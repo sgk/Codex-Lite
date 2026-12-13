@@ -7345,15 +7345,19 @@ public partial class MainWindow : Window
         BeginActivity($"Archiving chat... | {item.Title}");
         try
         {
-            await _client.ArchiveChatAsync(item.Project.Id, item.Chat.Id);
+            var archived = await _client.ArchiveChatAsync(item.Project.Id, item.Chat.Id);
+            InvalidateProjectChatLoads(item.Project.Id);
+            await RemoveChatFromTreeAsync(item.Project.Id, item.Chat.Id, archived?.ArchivedChildIds);
         }
         catch (Exception ex)
         {
+            if (FindProjectItem(item.Project.Id) is { } projectItem)
+                await LoadProjectChatsAsync(projectItem);
             StatusText.Text = $"archive chat warning | {ShortError(ex)}";
         }
         finally
         {
-            await RemoveChatFromTreeAsync(item.Project.Id, item.Chat.Id);
+            item.IsArchiving = false;
             EndActivity();
         }
     }
@@ -7370,7 +7374,7 @@ public partial class MainWindow : Window
             return;
         }
         if (System.Windows.MessageBox.Show(this,
-                $"「{item.Title}」のチャット履歴と、このチャットに紐づくオートメーションを完全に削除します。よろしいですか？",
+                $"「{item.Title}」と、紐づくサブエージェントのチャット履歴・オートメーションを完全に削除します。よろしいですか？",
                 "チャットの削除", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes)
             return;
 
@@ -7379,13 +7383,15 @@ public partial class MainWindow : Window
         UpdateCommandButtonState();
         try
         {
-            await _client.DeleteChatPermanentlyAsync(projectId, chatId);
+            var deleted = await _client.DeleteChatPermanentlyAsync(projectId, chatId);
             InvalidateProjectChatLoads(projectId);
-            await RemoveChatFromTreeAsync(projectId, chatId);
+            await RemoveChatFromTreeAsync(projectId, chatId, deleted?.DeletedChildIds);
             StatusText.Text = $"チャットを削除しました | {item.Title}";
         }
         catch (Exception ex)
         {
+            if (FindProjectItem(projectId) is { } projectItem)
+                await LoadProjectChatsAsync(projectItem);
             StatusText.Text = $"チャットの削除を完了できませんでした | {ShortError(ex)}";
         }
         finally
@@ -7415,7 +7421,7 @@ public partial class MainWindow : Window
         return message.Length > 220 ? message[..217] + "..." : message;
     }
 
-    private async Task RemoveChatFromTreeAsync(string projectId, string chatId)
+    private async Task RemoveChatFromTreeAsync(string projectId, string chatId, IReadOnlyList<string>? childIds = null)
     {
         var projectItem = _projectTree.FirstOrDefault(item => item.Project.Id == projectId);
         if (projectItem is null)
@@ -7423,25 +7429,27 @@ public partial class MainWindow : Window
             return;
         }
 
-        var removedIndex = projectItem.Chats.ToList().FindIndex(item => item.Chat.Id == chatId);
+        var removedIds = new HashSet<string>(childIds ?? [], StringComparer.Ordinal) { chatId };
+        var removedIndex = projectItem.Chats.ToList().FindIndex(item => removedIds.Contains(item.Chat.Id));
         if (removedIndex < 0)
         {
             return;
         }
 
-        var nextItem = removedIndex + 1 < projectItem.Chats.Count
-            ? projectItem.Chats[removedIndex + 1]
-            : removedIndex - 1 >= 0
-                ? projectItem.Chats[removedIndex - 1]
-                : null;
-        var removedWasSelected = _selectedChat?.Id == chatId;
+        var nextItem = projectItem.Chats.Skip(removedIndex).FirstOrDefault(item => !removedIds.Contains(item.Chat.Id))
+            ?? projectItem.Chats.Take(removedIndex).LastOrDefault();
+        var removedWasSelected = _selectedChat is not null && removedIds.Contains(_selectedChat.Id);
         if (removedWasSelected)
         {
             RememberSelectedChatHistory();
         }
-        projectItem.Chats.RemoveAt(removedIndex);
-        _composerDraftsByChat.Remove(chatId);
-        RemoveChatHistoryCache(ChatHistoryCacheKey(projectItem.Project.Id, chatId));
+        foreach (var removed in projectItem.Chats.Where(item => removedIds.Contains(item.Chat.Id)).ToArray())
+            projectItem.Chats.Remove(removed);
+        foreach (var removedId in removedIds)
+        {
+            _composerDraftsByChat.Remove(removedId);
+            RemoveChatHistoryCache(ChatHistoryCacheKey(projectItem.Project.Id, removedId));
+        }
 
         if (!removedWasSelected)
         {

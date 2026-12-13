@@ -12,6 +12,7 @@ import shlex
 import sqlite3
 import time
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -73,6 +74,7 @@ class AppServerThreadService:
         self.dynamic_tools = dynamic_tools
         self.history = HistoryStore(messages.db)
         self._archive_operation_lock = asyncio.Lock()
+        self.history_operation_chats: set[str] = set()
 
     async def list_chats(self, project_id: str, sync: bool = False) -> list[dict]:
         project = self.projects.get_project_row(project_id)
@@ -197,6 +199,23 @@ class AppServerThreadService:
         return updated
 
     async def archive_chat(self, project_id: str, chat_id: str) -> dict:
+        async with self._archive_operation_lock:
+            root = self.chats.get_chat_row(project_id, chat_id)
+            children = await self._subagent_histories(project_id, self._history_sources(project_id, root))
+            async with self._guard_family(chat_id, children, deleting=False):
+                for child, sources, native_archived in children:
+                    for provider, thread_id, _ in sources:
+                        if native_archived and thread_id == child.get("codex_session_id"):
+                            continue
+                        client = _app_server_for_provider(self.app_server, provider)
+                        await client.request("thread/archive", {"threadId": thread_id})
+                    if self.chats.db.fetchone("SELECT 1 FROM chats WHERE id=? AND project_id=?", (child["id"], project_id)):
+                        self.chats.archive_chat(project_id, child["id"])
+                    self.chats.db.execute("UPDATE subagent_archive_queue SET done=1 WHERE thread_id=?", (child["codex_session_id"],))
+                archived = await self._archive_one_chat(project_id, chat_id, strict=bool(children))
+                return archived | ({"archivedChildIds": [child["id"] for child, _, _ in children]} if children else {})
+
+    async def _archive_one_chat(self, project_id: str, chat_id: str, *, strict: bool = False) -> dict:
         chat = self.chats.get_chat_row(project_id, chat_id)
         provider_threads = self.chats.list_provider_threads(project_id, chat_id)
         if provider_threads:
@@ -209,6 +228,8 @@ class AppServerThreadService:
             try:
                 await app_server.request("thread/archive", {"threadId": candidate_thread_id})
             except AppError:
+                if strict:
+                    raise
                 # Codex Lite hides the row locally when app-server cannot
                 # archive it. A later metadata sync may restore it if needed.
                 continue
@@ -234,8 +255,13 @@ class AppServerThreadService:
         # Codex app surfaces archive as the normal way to remove a thread from
         # active lists. Keep this endpoint local-only instead of invoking
         # app-server's permanent delete operation.
-        self.chats.get_chat_row(project_id, chat_id)
-        self.chats.delete_chat(project_id, chat_id)
+        async with self._archive_operation_lock:
+            root = self.chats.get_chat_row(project_id, chat_id)
+            children = await self._subagent_histories(project_id, self._history_sources(project_id, root))
+            with self.chats.db.transaction():
+                for row in [*(child for child, _, _ in children), root]:
+                    self._ensure_history_not_busy(row["id"])
+                    self.chats.db.execute("DELETE FROM chats WHERE project_id=? AND id=?", (project_id, row["id"]))
 
     def _history_sources(self, project_id: str, chat: dict) -> list[tuple[str, str, str | None]]:
         chat_id = chat["id"]
@@ -248,6 +274,85 @@ class AppServerThreadService:
         if primary and not any(thread_id == primary for _, thread_id, _ in sources):
             sources.append(("openai", primary, chat.get("transcript_path")))
         return sorted(sources, key=lambda source: (source[1] != primary, source[0] != "openai"))
+
+    async def _subagent_histories(self, project_id: str, sources: list[tuple[str, str, str | None]]) -> list[tuple[dict, list[tuple[str, str, str | None]], bool]]:
+        # Only the subscription state DB is indexed here; never infer provider or parent from a title.
+        state = self.transcripts.codex_state
+        roots = {thread_id for provider, thread_id, _ in sources if provider == "openai"}
+        if state is None or not roots:
+            return []
+        project_path = Path(self.projects.get_project_row(project_id)["path"]).resolve()
+        metadata = await asyncio.to_thread(state.list_threads)
+        hidden_ids = {thread.id for thread in metadata if thread.hidden}
+        by_parent = {}
+        for thread in metadata:
+            if thread.parent_thread_id and thread.path == project_path and not thread.hidden:
+                by_parent.setdefault(thread.parent_thread_id, []).append(thread)
+        seen = set(roots)
+        pending = list(sorted(roots))
+        ordered = []
+        while pending:
+            for thread in by_parent.get(pending.pop(), []):
+                if thread.id not in seen:
+                    seen.add(thread.id)
+                    pending.append(thread.id)
+                    ordered.append(thread)
+        # Do not silently apply just the parent operation if the native index
+        # cannot confirm a descendant previously imported into this project.
+        known = self.chats.db.fetchall(
+            "SELECT codex_session_id, parent_thread_id FROM chats WHERE project_id=? AND parent_thread_id IS NOT NULL",
+            (project_id,),
+        )
+        confirmed = seen | hidden_ids
+        if any(row["parent_thread_id"] in seen and row["codex_session_id"] not in confirmed for row in known):
+            raise AppError("subagent_history_unconfirmed", "子スレッドの履歴を確認できません。履歴を再確認してください。", 409)
+        result = []
+        for thread in reversed(ordered):
+            db = self.chats.db
+            owners = db.fetchall("SELECT * FROM chats WHERE codex_session_id=? OR id=?", (thread.id, thread.id))
+            if len(owners) > 1 or (owners and (owners[0]["project_id"] != project_id or owners[0]["codex_session_id"] != thread.id)):
+                raise AppError("subagent_history_shared", "子スレッドの所属を一意に確認できません。", 409)
+            child = owners[0] if owners else {"id": thread.id, "codex_session_id": thread.id}
+            sources = self._history_sources(project_id, child) if owners else [
+                ("openai", thread.id, str(thread.transcript_path) if thread.transcript_path else None)
+            ]
+            if not any(provider == "openai" and thread_id == thread.id for provider, thread_id, _ in sources):
+                raise AppError("subagent_history_shared", "子スレッドの実行環境を確認できません。", 409)
+            result.append((child, sources, thread.archived))
+        return result
+
+    def _ensure_history_not_busy(self, chat_id: str) -> None:
+        if self.chats.db.fetchone("SELECT 1 FROM runs WHERE chat_id=? AND status IN ('queued', 'running') LIMIT 1", (chat_id,)):
+            raise AppError("archive_busy", "親または子スレッドが実行中です。完了してからやり直してください。", 409)
+
+    @asynccontextmanager
+    async def _guard_family(self, chat_id, children, *, deleting: bool):
+        ids = {chat_id, *(child["id"] for child, _, _ in children)}
+        with self._hold_history_chats(ids):
+            for target in ids:
+                self._ensure_history_not_busy(target)
+            for child, sources, native_archived in children:
+                for provider, thread_id, _ in sources:
+                    ensure_unshared_history(self.chats.db, child["id"], thread_id, active_only=False)
+                    if native_archived and thread_id == child.get("codex_session_id") and not deleting:
+                        continue
+                    client = _app_server_for_provider(self.app_server, provider)
+                    result = await client.request("thread/read", {"threadId": thread_id, "includeTurns": False})
+                    status = ((result.get("thread") or {}).get("status") or {}).get("type")
+                    if status in {"idle", "notLoaded"}:
+                        terminals = await client.request("thread/backgroundTerminals/list", {"threadId": thread_id, "limit": 1})
+                        if terminals.get("data") == [] and not terminals.get("nextCursor"):
+                            continue
+                    raise AppError("archive_busy", "子スレッドの処理が終了したことを確認できません。", 409)
+            yield
+
+    @contextmanager
+    def _hold_history_chats(self, ids: set[str]):
+        self.history_operation_chats.update(ids)
+        try:
+            yield
+        finally:
+            self.history_operation_chats.difference_update(ids)
 
     def _measure_history(self, project_path: str, sources: list[tuple[str, str, str | None]], archived: bool = False) -> dict:
         files = []
@@ -310,16 +415,26 @@ class AppServerThreadService:
             entry = (await asyncio.to_thread(self._archived_histories, project_id, project_path)).get(chat_id)
             if entry is None:
                 raise AppError("archive_not_found", "アーカイブ済み履歴が見つかりません。", 404)
-            await self._delete_history(project_id, chat_id, entry[1], archived_only=True)
-        return {"deleted": True}
+            children = await self._delete_family(project_id, chat_id, entry[1], archived_only=True)
+        return {"deleted": True, **({"deletedChildIds": children} if children else {})}
 
     async def delete_chat_permanently(self, project_id: str, chat_id: str) -> dict:
         async with self._archive_operation_lock:
             chat = self.chats.get_chat_row(project_id, chat_id)
             if chat["archived_at"] is not None:
                 raise AppError("chat_archived", "アーカイブ済み履歴の一覧から削除してください。", 409)
-            await self._delete_history(project_id, chat_id, self._history_sources(project_id, chat))
-        return {"deleted": True}
+            children = await self._delete_family(project_id, chat_id, self._history_sources(project_id, chat))
+        return {"deleted": True, **({"deletedChildIds": children} if children else {})}
+
+    async def _delete_family(self, project_id: str, chat_id: str, sources, *, archived_only: bool = False) -> list[str]:
+        children = await self._subagent_histories(project_id, sources)
+        async with self._guard_family(chat_id, children, deleting=True):
+            for _, thread_id, _ in sources:
+                ensure_unshared_history(self.chats.db, chat_id, thread_id, active_only=False)
+            for child, child_sources, _ in children:
+                await self._delete_history(project_id, child["id"], child_sources)
+            await self._delete_history(project_id, chat_id, sources, archived_only=archived_only)
+        return [child["id"] for child, _, _ in children]
 
     async def restore_archived_history(self, project_id: str, chat_id: str) -> dict:
         project_path = self.projects.get_project_row(project_id)["path"]
@@ -397,6 +512,8 @@ class AppServerThreadService:
         for provider, thread_id, saved_path in sources:
             await self.delete_native_history(provider, thread_id, (saved_path,))
         with db.transaction():
+            db.executemany("UPDATE subagent_archive_queue SET done=1 WHERE thread_id=?",
+                           [(thread_id,) for _, thread_id, _ in sources])
             db.executemany("INSERT OR IGNORE INTO handoff_hidden_threads(thread_id) VALUES (?)",
                            [(thread_id,) for _, thread_id, _ in sources])
             db.execute(
@@ -916,27 +1033,82 @@ class AppServerRunService:
         self._cancel_requested_submissions: set[str] = set()
         self._untracked_threads: dict[str, dict[str, Any]] = {}
         self._subagent_archive_tasks: dict[str, asyncio.Task] = {}
+        self.subagent_archive_listener = None
 
     def _schedule_finished_subagents(self, run_id: str, app_server: Any, run: AppServerActiveRun, item: dict[str, Any]) -> None:
-        if item.get("type") != "collabAgentToolCall" or item.get("senderThreadId") != run.thread_id:
+        completed = _finished_subagents(item, run.thread_id)
+        if not completed or run.provider != "openai":
             return
-        states = item.get("agentsStates")
-        if not isinstance(states, dict):
-            return
-        receivers = item.get("receiverThreadIds")
-        if not isinstance(receivers, list):
-            return
-        for thread_id in receivers:
-            state = states.get(thread_id) if isinstance(thread_id, str) else None
-            if not isinstance(state, dict) or state.get("status") not in {"completed", "errored", "interrupted", "shutdown"}:
+        chat = self.chats.get_chat_row_by_id(run.chat_id)
+        for thread_id in completed:
+            inserted = self.chats.db.execute(
+                """INSERT OR IGNORE INTO subagent_archive_queue
+                   (thread_id, project_id, parent_thread_id, parent_chat_id, provider) VALUES (?, ?, ?, ?, ?)""",
+                (thread_id, chat["project_id"], run.thread_id, run.chat_id, run.provider),
+            )
+            if not inserted.rowcount or thread_id in self._subagent_archive_tasks:
                 continue
-            if thread_id in self._subagent_archive_tasks:
+            self._start_subagent_archive(app_server, run, thread_id, run_id)
+
+    def _start_subagent_archive(self, app_server: Any, run: AppServerActiveRun, thread_id: str, run_id: str = "") -> None:
+        task = asyncio.create_task(self._archive_finished_subagent(app_server, run, thread_id, run_id))
+        self._subagent_archive_tasks[thread_id] = task
+        task.add_done_callback(lambda _task, key=thread_id: self._subagent_archive_tasks.pop(key, None))
+
+    def _recover_subagent_archive_queue(self) -> None:
+        # Old explicit completion events may still be available in the local event store.
+        db = self.chats.db
+        rows = db.fetchall("""SELECT DISTINCT r.chat_id, r.thread_id, parent.project_id, child.codex_session_id AS child_id, e.data_json
+            FROM chats child JOIN chats parent ON parent.project_id=child.project_id
+            JOIN runs r ON r.chat_id=parent.id AND r.thread_id=child.parent_thread_id AND r.provider='openai'
+            JOIN run_events e ON e.run_id=r.id AND e.event='progress'
+            WHERE child.archived_at IS NULL AND child.parent_thread_id IS NOT NULL
+              AND e.data_json LIKE '%collabAgentToolCall%'
+              AND CASE WHEN json_valid(e.data_json) THEN json_extract(e.data_json, '$.method') END='item/completed'
+              AND NOT EXISTS (SELECT 1 FROM subagent_archive_queue q WHERE q.thread_id=child.codex_session_id)
+            ORDER BY e.created_at DESC LIMIT 2000""")
+        for row in rows:
+            try:
+                item = json.loads(json.loads(row["data_json"])["details"])["item"]
+            except (TypeError, KeyError, ValueError):
                 continue
-            task = asyncio.create_task(self._archive_finished_subagent(app_server, run, thread_id, run_id))
-            self._subagent_archive_tasks[thread_id] = task
-            task.add_done_callback(lambda _task, key=thread_id: self._subagent_archive_tasks.pop(key, None))
+            if row["child_id"] in _finished_subagents(item, row["thread_id"]):
+                db.execute("INSERT OR IGNORE INTO subagent_archive_queue (thread_id, project_id, parent_thread_id, parent_chat_id, provider) VALUES (?, ?, ?, ?, 'openai')",
+                           (row["child_id"], row["project_id"], row["thread_id"], row["chat_id"]))
+
+    async def reconcile_subagent_archives(self) -> None:
+        db = self.chats.db
+        client = _app_server_for_provider(self.app_server, "openai")
+        if not client.is_running:
+            return
+        rows = db.fetchall("""SELECT * FROM subagent_archive_queue WHERE done=0 AND provider='openai'
+            AND next_check_at<=? ORDER BY next_check_at, thread_id LIMIT 8""", (int(time.time()),))
+        for row in rows:
+            if row["thread_id"] not in self._subagent_archive_tasks:
+                run = AppServerActiveRun(row["parent_thread_id"], "", row["parent_chat_id"], provider=row["provider"])
+                self._start_subagent_archive(client, run, row["thread_id"])
+
+    async def retry_subagent_archives(self) -> None:
+        try:
+            recovery = asyncio.create_task(asyncio.to_thread(self._recover_subagent_archive_queue))
+            try:
+                await asyncio.shield(recovery)
+            except asyncio.CancelledError:
+                # Let the local DB read finish before lifespan closes the database.
+                await asyncio.gather(recovery, return_exceptions=True)
+                raise
+        except Exception:
+            logging.getLogger(__name__).exception("Could not recover completed subagents")
+        while True:
+            await self.reconcile_subagent_archives()
+            await asyncio.sleep(30)
 
     async def _archive_finished_subagent(self, app_server: Any, run: AppServerActiveRun, thread_id: str, run_id: str = "") -> None:
+        db = self.chats.db
+        queued = db.fetchone("SELECT * FROM subagent_archive_queue WHERE thread_id=?", (thread_id,))
+        if queued and queued["done"]:
+            return
+        db.execute("UPDATE subagent_archive_queue SET next_check_at=? WHERE thread_id=?", (int(time.time()) + 120, thread_id))
         _acquire_run_lease(app_server)
         try:
             state_service = self.threads.transcripts.codex_state
@@ -944,29 +1116,47 @@ class AppServerRunService:
                 return
             metadata = await asyncio.to_thread(state_service.list_threads)
             child = next((thread for thread in metadata if thread.id == thread_id), None)
-            if child is None or child.parent_thread_id != run.thread_id or child.archived:
+            if child is None or child.parent_thread_id != run.thread_id or getattr(child, "hidden", False):
                 return
-            chat = self.chats.get_chat_row_by_id(run.chat_id)
-            project_id = str(chat["project_id"])
+            project_id = queued["project_id"] if queued else str(self.chats.get_chat_row_by_id(run.chat_id)["project_id"])
             project = self.projects.get_project_row(project_id)
             if child.path != Path(project["path"]).resolve():
                 return
-            async with self._provider_turn_start_locks.setdefault(run.provider, asyncio.Lock()):
-                if any(other.thread_id == thread_id and other.status == "running" for other in self.runs.values()):
+            async with self.threads._archive_operation_lock, self._provider_turn_start_locks.setdefault(run.provider, asyncio.Lock()):
+                if db.fetchone("SELECT 1 FROM handoff_hidden_threads WHERE thread_id=?", (thread_id,)):
+                    db.execute("UPDATE subagent_archive_queue SET done=1 WHERE thread_id=?", (thread_id,))
                     return
-                result = await app_server.request_if_running("thread/read", {"threadId": thread_id, "includeTurns": False})
-                status = (result.get("thread") or {}).get("status") or {}
-                if status.get("type") != "idle":
+                if any(other.thread_id == thread_id and other.status in {"queued", "running"} for other in self.runs.values()) or db.fetchone(
+                    """SELECT 1 FROM runs r JOIN chats c ON r.chat_id=c.id
+                       WHERE r.status IN ('queued', 'running') AND (c.codex_session_id=? OR r.thread_id=?)""", (thread_id, thread_id),
+                ):
                     return
-                terminals = await app_server.request_if_running("thread/backgroundTerminals/list", {"threadId": thread_id, "limit": 1})
-                if terminals.get("data") != [] or terminals.get("nextCursor"):
+                owners = db.fetchall("SELECT id, project_id FROM chats WHERE codex_session_id=? OR id=?", (thread_id, thread_id))
+                if len(owners) > 1 or (owners and owners[0]["project_id"] != project_id):
                     return
-                await app_server.request_if_running("thread/archive", {"threadId": thread_id})
-            self.chats.archive_confirmed_imported_chats(project_id, {thread_id})
+                owner = owners[0]["id"] if owners else thread_id
+                ensure_unshared_history(db, owner, thread_id, active_only=False)
+                with self.threads._hold_history_chats({owner}):
+                    if not child.archived:
+                        result = await app_server.request_if_running("thread/read", {"threadId": thread_id, "includeTurns": False})
+                        status = (result.get("thread") or {}).get("status") or {}
+                        if status.get("type") != "idle":
+                            return
+                        terminals = await app_server.request_if_running("thread/backgroundTerminals/list", {"threadId": thread_id, "limit": 1})
+                        if terminals.get("data") != [] or terminals.get("nextCursor"):
+                            return
+                        await app_server.request_if_running("thread/archive", {"threadId": thread_id})
+                    self.chats.archive_confirmed_imported_chats(project_id, {thread_id})
+                    db.execute("UPDATE subagent_archive_queue SET done=1 WHERE thread_id=?", (thread_id,))
+                    if self.subagent_archive_listener is not None:
+                        self.subagent_archive_listener()
         except Exception as exc:
-            await self.events.publish(run_id, "progress", {
-                "method": "subagent/archive_failed", "summary": f"サブエージェントのアーカイブに失敗しました: {exc}",
-            })
+            if run_id:
+                await self.events.publish(run_id, "progress", {
+                    "method": "subagent/archive_failed", "summary": f"サブエージェントのアーカイブに失敗しました: {exc}",
+                })
+            else:
+                logging.getLogger(__name__).warning("Pending subagent archive failed: %s", exc)
         finally:
             await _release_run_lease(app_server)
 
@@ -1016,7 +1206,7 @@ class AppServerRunService:
                 if receipt["payload_hash"] != payload_hash:
                     raise AppError("request_id_conflict", "Request ID was already used for different content.", 409)
                 return {"messageId": receipt["message_id"], "runId": receipt["run_id"], "createdAt": receipt["created_at"], "status": self.get_run(str(receipt["run_id"]))["status"], "eventSequence": 0}
-        if chat_id in self._deleting_chats:
+        if chat_id in self._deleting_chats or chat_id in self.threads.history_operation_chats:
             raise AppError("chat_deleting", "チャットを削除中です。", 409)
         if chat.get("archived_at") is not None or not bool(chat.get("can_continue", 1)):
             raise AppError("chat_read_only", str(chat.get("continue_disabled_reason") or "This chat is read-only."), 409)
@@ -1093,7 +1283,7 @@ class AppServerRunService:
             self._cancel_requested_submissions.discard(run_id)
 
     async def close_watchers(self) -> None:
-        tasks = list(self._watcher_tasks)
+        tasks = [*self._watcher_tasks, *self._subagent_archive_tasks.values()]
         for task in tasks:
             task.cancel()
         if tasks:
@@ -1108,7 +1298,7 @@ class AppServerRunService:
         project = self.projects.get_project_row(project_id)
         async with self._runtime_reconcile_locks.setdefault(chat_id, asyncio.Lock()):
             chat = self.chats.get_chat_row(project_id, chat_id)
-            if chat_id in self._deleting_chats:
+            if chat_id in self._deleting_chats or chat_id in self.threads.history_operation_chats:
                 raise AppError("chat_deleting", "チャットを削除中です。", 409)
             if not bool(chat.get("can_continue", 1)):
                 raise AppError("chat_read_only", str(chat.get("continue_disabled_reason") or "This imported Codex history cannot be continued by Codex Lite."), 409)
@@ -1407,7 +1597,7 @@ class AppServerRunService:
         async with self._runtime_reconcile_locks.setdefault(chat_id, asyncio.Lock()):
             self.projects.get_project_row(project_id)
             self.chats.get_chat_row(project_id, chat_id)
-            if chat_id in self._starting_chats or chat_id in self._deleting_chats:
+            if chat_id in self._starting_chats or chat_id in self._deleting_chats or chat_id in self.threads.history_operation_chats:
                 return
             for provider_thread in self.chats.list_provider_threads(project_id, chat_id):
                 provider = str(provider_thread["provider"])
@@ -2566,6 +2756,17 @@ def _raw_agent_message_text(item: dict[str, Any]) -> str:
         if isinstance(text, str):
             parts.append(text)
     return "".join(parts)
+
+
+def _finished_subagents(item: Any, parent_thread_id: str) -> list[str]:
+    if not isinstance(item, dict) or item.get("type") != "collabAgentToolCall" or item.get("senderThreadId") != parent_thread_id:
+        return []
+    states, receivers = item.get("agentsStates"), item.get("receiverThreadIds")
+    if not isinstance(states, dict) or not isinstance(receivers, list):
+        return []
+    return [thread_id for thread_id in receivers
+            if isinstance(thread_id, str) and thread_id != parent_thread_id and isinstance(states.get(thread_id), dict)
+            and states[thread_id].get("status") in {"completed", "errored", "interrupted", "shutdown"}]
 
 
 def _notification_matches(notification: AppServerNotification, run: AppServerActiveRun) -> bool:
