@@ -124,8 +124,8 @@ public sealed record HistoryFileSizeDto(string Provider, long Bytes);
 public sealed record ChatHistorySizeDto(long TotalBytes, List<HistoryFileSizeDto> Files);
 public sealed record ArchivedHistoryDto(string Id, string Title, string? ArchivedAt, long TotalBytes, List<HistoryFileSizeDto> Files);
 public sealed record DeletedHistoryDto(bool Deleted, IReadOnlyList<string>? DeletedChildIds);
-public sealed record ProjectSubagentTargetsDto(IReadOnlyList<string> ArchivableIds, IReadOnlyList<string> DeletableIds);
-public sealed record ProjectSubagentChangeDto(IReadOnlyList<string> ChangedIds);
+public sealed record ChatSubagentTargetsDto(IReadOnlyList<string> ArchivableIds, IReadOnlyList<string> DeletableIds);
+public sealed record ChatSubagentChangeDto(IReadOnlyList<string> ChangedIds);
 
 public sealed record AutomationDto(
     string Id,

@@ -6454,7 +6454,7 @@ async def test_parent_history_operations_include_only_confirmed_descendants(linu
 
 
 @pytest.mark.asyncio
-async def test_project_subagent_menu_previews_and_changes_only_confirmed_targets(linux_tmp_path: Path, monkeypatch) -> None:
+async def test_chat_subagent_menu_previews_and_changes_only_descendants(linux_tmp_path: Path, monkeypatch) -> None:
     cfg = replace(make_test_config(linux_tmp_path), runner_mode="app-server")
     folder = linux_tmp_path / "project"
     folder.mkdir()
@@ -6464,9 +6464,11 @@ async def test_project_subagent_menu_previews_and_changes_only_confirmed_targets
             ("parent", None, folder, False, False),
             ("child", "parent", folder, False, False),
             ("grandchild", "child", folder, False, False),
+            ("old_child", "parent", folder, False, True),
             ("orphan", "missing_parent", folder, False, True),
             ("guardian", "parent", folder, True, False),
             ("unrelated", None, folder, False, False),
+            ("other_child", "unrelated", folder, False, False),
             ("foreign", "parent", linux_tmp_path, False, False),
         ]
     }
@@ -6476,7 +6478,7 @@ async def test_project_subagent_menu_previews_and_changes_only_confirmed_targets
 
     async def request(self, method, params, **_):
         thread_id = params["threadId"]
-        assert thread_id in {"child", "grandchild", "orphan"}
+        assert thread_id in {"child", "grandchild", "old_child"}
         if method == "thread/read":
             return {"thread": {"status": {"type": "active" if busy and thread_id == "child" else "notLoaded"}}}
         if method == "thread/backgroundTerminals/list":
@@ -6498,14 +6500,18 @@ async def test_project_subagent_menu_previews_and_changes_only_confirmed_targets
     project_id = projects.create_project(str(folder))["id"]
     for key in ("parent", "child", "unrelated"):
         chats.upsert_chat_index(project_id, key, key, key, utc_now(), utc_now())
-    endpoint = f"/projects/{project_id}/subagents"
+    project_endpoint = f"/projects/{project_id}"
+    endpoint = project_endpoint + "/chats/parent/subagents"
     try:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             preview = (await client.get(endpoint)).json()
-            assert preview == {"archivableIds": ["grandchild", "child"], "deletableIds": ["grandchild", "child", "orphan"]}
+            assert preview == {"archivableIds": ["grandchild", "child"], "deletableIds": ["grandchild", "old_child", "child"]}
+            assert (await client.get(project_endpoint + "/chats/unrelated/subagents")).json()["deletableIds"] == ["other_child"]
+            assert (await client.get(project_endpoint + "/chats/absent/subagents")).status_code == 404
+            assert (await client.post(project_endpoint + "/subagents/delete", json={"expectedIds": preview["deletableIds"]})).status_code == 404
             blocked = await client.post(endpoint + "/archive", json={"expectedIds": preview["archivableIds"]})
             assert blocked.status_code == 409 and blocked.json()["error"]["code"] == "archive_busy"
-            stale = await client.post(endpoint + "/delete", json={"expectedIds": ["child", "parent"]})
+            stale = await client.post(endpoint + "/delete", json={"expectedIds": preview["deletableIds"] + ["parent", "other_child"]})
             assert stale.status_code == 409 and stale.json()["error"]["code"] == "subagent_targets_changed"
             assert calls == []
 
@@ -6518,7 +6524,7 @@ async def test_project_subagent_menu_previews_and_changes_only_confirmed_targets
             assert deleted.json() == {"changedIds": preview["deletableIds"]}
             assert calls[2:] == [("thread/delete", key) for key in preview["deletableIds"]]
             assert (await client.get(endpoint)).json() == {"archivableIds": [], "deletableIds": []}
-            assert set(native) == {"parent", "guardian", "unrelated", "foreign"}
+            assert set(native) == {"parent", "orphan", "guardian", "unrelated", "other_child", "foreign"}
             assert {chat["id"] for chat in chats.list_chats(project_id)} == {"parent", "unrelated"}
     finally:
         db.close()

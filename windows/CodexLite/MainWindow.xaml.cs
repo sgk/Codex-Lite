@@ -7768,25 +7768,25 @@ public partial class MainWindow : Window
         OpenContextMenu(sender, e);
     }
 
-    private readonly HashSet<string> _projectSubagentOperations = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _chatSubagentOperations = new(StringComparer.Ordinal);
 
-    private async void ProjectContextMenu_Opened(object sender, RoutedEventArgs e)
+    private async void ChatContextMenu_Opened(object sender, RoutedEventArgs e)
     {
         if (sender is not ContextMenu menu)
             return;
-        var archive = menu.Items.OfType<MenuItem>().FirstOrDefault(item => item.Uid == "ArchiveProjectSubagents");
-        var delete = menu.Items.OfType<MenuItem>().FirstOrDefault(item => item.Uid == "DeleteProjectSubagents");
+        var archive = menu.Items.OfType<MenuItem>().FirstOrDefault(item => item.Uid == "ArchiveChatSubagents");
+        var delete = menu.Items.OfType<MenuItem>().FirstOrDefault(item => item.Uid == "DeleteChatSubagents");
         if (archive is null || delete is null)
             return;
         archive.IsEnabled = delete.IsEnabled = false;
         var request = new object();
         menu.Tag = request;
-        if (menu.PlacementTarget is not FrameworkElement { Tag: ProjectTreeItem project }
-            || !project.IsAvailable || _projectSubagentOperations.Contains(project.Project.Id))
+        if (menu.PlacementTarget is not FrameworkElement { Tag: ChatTreeItem chat }
+            || !chat.IsAvailable || _chatSubagentOperations.Contains(chat.Chat.Id))
             return;
         try
         {
-            var targets = await _client.GetProjectSubagentTargetsAsync(project.Project.Id);
+            var targets = await _client.GetChatSubagentTargetsAsync(chat.Project.Id, chat.Chat.Id);
             if (!menu.IsOpen || !ReferenceEquals(menu.Tag, request) || targets is null)
                 return;
             menu.Tag = targets;
@@ -7800,37 +7800,40 @@ public partial class MainWindow : Window
         }
     }
 
-    private async void ChangeProjectSubagentsMenu_Click(object sender, RoutedEventArgs e)
+    private async void ChangeChatSubagentsMenu_Click(object sender, RoutedEventArgs e)
     {
         if (sender is not MenuItem entry
             || ItemsControl.ItemsControlFromItemContainer(entry) is not ContextMenu
-                { PlacementTarget: FrameworkElement { Tag: ProjectTreeItem project }, Tag: ProjectSubagentTargetsDto targets })
+                { PlacementTarget: FrameworkElement { Tag: ChatTreeItem chat }, Tag: ChatSubagentTargetsDto targets })
             return;
-        var deleting = entry.Uid == "DeleteProjectSubagents";
+        var deleting = entry.Uid == "DeleteChatSubagents";
+        var projectId = chat.Project.Id;
+        var chatId = chat.Chat.Id;
         var ids = deleting ? targets.DeletableIds : targets.ArchivableIds;
-        if (ids.Count == 0 || !_projectSubagentOperations.Add(project.Project.Id))
+        if (ids.Count == 0 || !_chatSubagentOperations.Add(chatId))
             return;
         try
         {
             if (deleting && System.Windows.MessageBox.Show(this,
-                    $"「{project.Project.Name}」のサブエージェント {ids.Count} 件を、アーカイブ済みも含めて完全に削除します。通常のスレッドは削除しません。よろしいですか？",
+                    $"「{chat.Title}」配下のサブエージェント {ids.Count} 件を、アーカイブ済みも含めて完全に削除します。親チャットや別のチャットの配下は削除しません。よろしいですか？",
                     "サブエージェントの完全削除", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes)
                 return;
             var action = deleting ? "削除" : "アーカイブ";
-            BeginActivity($"サブエージェントを{action}中… | {project.Project.Name}");
+            BeginActivity($"サブエージェントを{action}中… | {chat.Title}");
             try
             {
-                var result = await _client.ChangeProjectSubagentsAsync(project.Project.Id, deleting, ids);
+                var result = await _client.ChangeChatSubagentsAsync(projectId, chatId, deleting, ids);
                 if (result is null)
                     throw new InvalidOperationException("処理結果を確認できませんでした。");
-                InvalidateProjectChatLoads(project.Project.Id);
+                InvalidateProjectChatLoads(projectId);
                 if (result.ChangedIds.FirstOrDefault() is { } first)
-                    await RemoveChatFromTreeAsync(project.Project.Id, first, result.ChangedIds);
+                    await RemoveChatFromTreeAsync(projectId, first, result.ChangedIds);
                 StatusText.Text = $"サブエージェント {result.ChangedIds.Count} 件を{action}しました。";
             }
             catch (Exception ex)
             {
-                await LoadProjectChatsAsync(project);
+                if (FindProjectItem(projectId) is { } project)
+                    await LoadProjectChatsAsync(project);
                 StatusText.Text = $"サブエージェントの{action}を完了できませんでした | {ShortError(ex)}";
             }
             finally
@@ -7840,7 +7843,7 @@ public partial class MainWindow : Window
         }
         finally
         {
-            _projectSubagentOperations.Remove(project.Project.Id);
+            _chatSubagentOperations.Remove(chatId);
         }
     }
 

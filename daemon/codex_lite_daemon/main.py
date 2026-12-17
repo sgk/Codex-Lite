@@ -397,15 +397,15 @@ def create_app(config: Config | None = None) -> Starlette:
     async def list_archived_histories(project_id: str) -> list[dict]:
         return await asyncio.to_thread(app_threads.list_archived_histories, project_id)
 
-    @get("/projects/{project_id}/subagents")
-    async def list_project_subagent_targets(project_id: str) -> dict:
-        projects.get_project_row(project_id)
+    @get("/projects/{project_id}/chats/{chat_id}/subagents")
+    async def list_chat_subagent_targets(project_id: str, chat_id: str) -> dict:
         if not use_app_server:
+            chats.get_chat_row(project_id, chat_id)
             return {"archivableIds": [], "deletableIds": []}
-        return await app_threads.project_subagent_targets(project_id)
+        return await app_threads.chat_subagent_targets(project_id, chat_id)
 
-    @post("/projects/{project_id}/subagents/{action}")
-    async def change_project_subagents(project_id: str, action: str, body: dict) -> dict:
+    @post("/projects/{project_id}/chats/{chat_id}/subagents/{action}")
+    async def change_chat_subagents(project_id: str, chat_id: str, action: str, body: dict) -> dict:
         if not use_app_server:
             raise AppError("subagent_operation_unsupported", "サブエージェントの整理にはapp-serverモードが必要です。", 409)
         if action not in {"archive", "delete"}:
@@ -414,7 +414,7 @@ def create_app(config: Config | None = None) -> Starlette:
         if not isinstance(expected_ids, list) or not expected_ids or any(not isinstance(item, str) or not item for item in expected_ids):
             raise _validation_error("A nonempty list of confirmed subagent IDs is required.", {"field": "expectedIds"})
         try:
-            return await app_threads.change_project_subagents(project_id, deleting=action == "delete", expected_ids=set(expected_ids))
+            return await app_threads.change_chat_subagents(project_id, chat_id, deleting=action == "delete", expected_ids=set(expected_ids))
         finally:
             remote_gateway.mark_catalog_changed()
 

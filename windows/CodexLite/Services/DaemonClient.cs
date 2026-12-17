@@ -573,12 +573,12 @@ public sealed class DaemonClient
     public Task<DeletedHistoryDto?> DeleteChatPermanentlyAsync(string projectId, string chatId, CancellationToken cancellationToken = default) =>
         ChangeStoredHistoryAsync<DeletedHistoryDto>($"/projects/{projectId}/chats/{chatId}/permanent-delete", cancellationToken);
 
-    public Task<ProjectSubagentTargetsDto?> GetProjectSubagentTargetsAsync(string projectId, CancellationToken cancellationToken = default) =>
-        _http.GetFromJsonAsync<ProjectSubagentTargetsDto>($"/projects/{Uri.EscapeDataString(projectId)}/subagents", JsonOptions, cancellationToken);
+    public Task<ChatSubagentTargetsDto?> GetChatSubagentTargetsAsync(string projectId, string chatId, CancellationToken cancellationToken = default) =>
+        _http.GetFromJsonAsync<ChatSubagentTargetsDto>($"/projects/{Uri.EscapeDataString(projectId)}/chats/{Uri.EscapeDataString(chatId)}/subagents", JsonOptions, cancellationToken);
 
-    public Task<ProjectSubagentChangeDto?> ChangeProjectSubagentsAsync(string projectId, bool delete, IReadOnlyList<string> expectedIds, CancellationToken cancellationToken = default) =>
-        ChangeStoredHistoryAsync<ProjectSubagentChangeDto>(
-            $"/projects/{Uri.EscapeDataString(projectId)}/subagents/{(delete ? "delete" : "archive")}", cancellationToken, new { expectedIds });
+    public Task<ChatSubagentChangeDto?> ChangeChatSubagentsAsync(string projectId, string chatId, bool delete, IReadOnlyList<string> expectedIds, CancellationToken cancellationToken = default) =>
+        ChangeStoredHistoryAsync<ChatSubagentChangeDto>(
+            $"/projects/{Uri.EscapeDataString(projectId)}/chats/{Uri.EscapeDataString(chatId)}/subagents/{(delete ? "delete" : "archive")}", cancellationToken, new { expectedIds });
 
     private async Task<T?> ChangeStoredHistoryAsync<T>(string path, CancellationToken cancellationToken, object? body = null)
     {

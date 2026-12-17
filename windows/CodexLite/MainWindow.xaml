@@ -466,15 +466,11 @@
                                 </Style>
                             </Grid.Style>
                             <Grid.ContextMenu>
-                                <ContextMenu Opened="ProjectContextMenu_Opened">
+                                <ContextMenu>
                                     <MenuItem Header="プロジェクト名の変更" Click="RenameProjectMenu_Click"
                                               Tag="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource AncestorType={x:Type ContextMenu}}}"/>
                                     <MenuItem Header="ディレクトリの移動・名前変更" Click="RelocateProjectMenu_Click"
                                               Tag="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource AncestorType={x:Type ContextMenu}}}"/>
-                                    <Separator/>
-                                    <MenuItem Uid="ArchiveProjectSubagents" Header="サブエージェントをすべてアーカイブ" IsEnabled="False" Click="ChangeProjectSubagentsMenu_Click"/>
-                                    <MenuItem Uid="DeleteProjectSubagents" Header="サブエージェントをすべて削除" IsEnabled="False" Click="ChangeProjectSubagentsMenu_Click"/>
-                                    <Separator/>
                                     <MenuItem Header="プロジェクト登録解除" Click="DeleteProjectMenu_Click"
                                               Tag="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource AncestorType={x:Type ContextMenu}}}"/>
                                 </ContextMenu>
@@ -574,15 +570,11 @@
                             </Viewbox>
                             <Button Grid.Column="2" Content="..." Style="{StaticResource TreeInlineIconButton}" Click="ProjectMenu_Click" Tag="{Binding}" IsEnabled="{Binding IsAvailable}">
                                 <Button.ContextMenu>
-                                    <ContextMenu Opened="ProjectContextMenu_Opened">
+                                    <ContextMenu>
                                         <MenuItem Header="プロジェクト名の変更" Click="RenameProjectMenu_Click"
                                                   Tag="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource AncestorType={x:Type ContextMenu}}}"/>
                                         <MenuItem Header="ディレクトリの移動・名前変更" Click="RelocateProjectMenu_Click"
                                                   Tag="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource AncestorType={x:Type ContextMenu}}}"/>
-                                        <Separator/>
-                                        <MenuItem Uid="ArchiveProjectSubagents" Header="サブエージェントをすべてアーカイブ" IsEnabled="False" Click="ChangeProjectSubagentsMenu_Click"/>
-                                        <MenuItem Uid="DeleteProjectSubagents" Header="サブエージェントをすべて削除" IsEnabled="False" Click="ChangeProjectSubagentsMenu_Click"/>
-                                        <Separator/>
                                         <MenuItem Header="プロジェクト登録解除" Click="DeleteProjectMenu_Click"
                                                   Tag="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource AncestorType={x:Type ContextMenu}}}"/>
                                     </ContextMenu>
@@ -615,13 +607,16 @@
                                 </Style>
                             </Grid.Style>
                             <Grid.ContextMenu>
-                                <ContextMenu>
+                                <ContextMenu Opened="ChatContextMenu_Opened">
                                     <MenuItem Header="変更 (F2)" Click="RenameChatMenu_Click"
                                               Tag="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource AncestorType={x:Type ContextMenu}}}"/>
                                     <MenuItem Header="アーカイブ" Click="ArchiveChatMenu_Click"
                                               Tag="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource AncestorType={x:Type ContextMenu}}}"/>
                                     <MenuItem Header="削除…" Click="DeleteChatMenu_Click"
                                               Tag="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource AncestorType={x:Type ContextMenu}}}"/>
+                                    <Separator/>
+                                    <MenuItem Uid="ArchiveChatSubagents" Header="サブエージェントをすべてアーカイブ" IsEnabled="False" Click="ChangeChatSubagentsMenu_Click"/>
+                                    <MenuItem Uid="DeleteChatSubagents" Header="サブエージェントをすべて削除" IsEnabled="False" Click="ChangeChatSubagentsMenu_Click"/>
                                 </ContextMenu>
                             </Grid.ContextMenu>
                             <Grid.ColumnDefinitions>
@@ -786,13 +781,16 @@
                             </Button>
                             <Button Grid.Column="4" Content="..." Style="{StaticResource TreeInlineIconButton}" Click="ChatMenu_Click" Tag="{Binding}" IsEnabled="{Binding IsAvailable}">
                                 <Button.ContextMenu>
-                                    <ContextMenu>
+                                    <ContextMenu Opened="ChatContextMenu_Opened">
                                         <MenuItem Header="変更 (F2)" Click="RenameChatMenu_Click"
                                                   Tag="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource AncestorType={x:Type ContextMenu}}}"/>
                                         <MenuItem Header="アーカイブ" Click="ArchiveChatMenu_Click"
                                                   Tag="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource AncestorType={x:Type ContextMenu}}}"/>
                                         <MenuItem Header="削除…" Click="DeleteChatMenu_Click"
                                                   Tag="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource AncestorType={x:Type ContextMenu}}}"/>
+                                        <Separator/>
+                                        <MenuItem Uid="ArchiveChatSubagents" Header="サブエージェントをすべてアーカイブ" IsEnabled="False" Click="ChangeChatSubagentsMenu_Click"/>
+                                        <MenuItem Uid="DeleteChatSubagents" Header="サブエージェントをすべて削除" IsEnabled="False" Click="ChangeChatSubagentsMenu_Click"/>
                                     </ContextMenu>
                                 </Button.ContextMenu>
                             </Button>
