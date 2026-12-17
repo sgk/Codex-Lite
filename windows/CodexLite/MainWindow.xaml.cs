@@ -7723,6 +7723,82 @@ public partial class MainWindow : Window
         OpenContextMenu(sender, e);
     }
 
+    private readonly HashSet<string> _projectSubagentOperations = new(StringComparer.Ordinal);
+
+    private async void ProjectContextMenu_Opened(object sender, RoutedEventArgs e)
+    {
+        if (sender is not ContextMenu menu)
+            return;
+        var archive = menu.Items.OfType<MenuItem>().FirstOrDefault(item => item.Uid == "ArchiveProjectSubagents");
+        var delete = menu.Items.OfType<MenuItem>().FirstOrDefault(item => item.Uid == "DeleteProjectSubagents");
+        if (archive is null || delete is null)
+            return;
+        archive.IsEnabled = delete.IsEnabled = false;
+        var request = new object();
+        menu.Tag = request;
+        if (menu.PlacementTarget is not FrameworkElement { Tag: ProjectTreeItem project }
+            || !project.IsAvailable || _projectSubagentOperations.Contains(project.Project.Id))
+            return;
+        try
+        {
+            var targets = await _client.GetProjectSubagentTargetsAsync(project.Project.Id);
+            if (!menu.IsOpen || !ReferenceEquals(menu.Tag, request) || targets is null)
+                return;
+            menu.Tag = targets;
+            archive.IsEnabled = targets.ArchivableIds.Count > 0;
+            delete.IsEnabled = targets.DeletableIds.Count > 0;
+        }
+        catch (Exception ex)
+        {
+            if (menu.IsOpen && ReferenceEquals(menu.Tag, request))
+                StatusText.Text = $"サブエージェントの一覧を確認できませんでした | {ShortError(ex)}";
+        }
+    }
+
+    private async void ChangeProjectSubagentsMenu_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not MenuItem entry
+            || ItemsControl.ItemsControlFromItemContainer(entry) is not ContextMenu
+                { PlacementTarget: FrameworkElement { Tag: ProjectTreeItem project }, Tag: ProjectSubagentTargetsDto targets })
+            return;
+        var deleting = entry.Uid == "DeleteProjectSubagents";
+        var ids = deleting ? targets.DeletableIds : targets.ArchivableIds;
+        if (ids.Count == 0 || !_projectSubagentOperations.Add(project.Project.Id))
+            return;
+        try
+        {
+            if (deleting && System.Windows.MessageBox.Show(this,
+                    $"「{project.Project.Name}」のサブエージェント {ids.Count} 件を、アーカイブ済みも含めて完全に削除します。通常のスレッドは削除しません。よろしいですか？",
+                    "サブエージェントの完全削除", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes)
+                return;
+            var action = deleting ? "削除" : "アーカイブ";
+            BeginActivity($"サブエージェントを{action}中… | {project.Project.Name}");
+            try
+            {
+                var result = await _client.ChangeProjectSubagentsAsync(project.Project.Id, deleting, ids);
+                if (result is null)
+                    throw new InvalidOperationException("処理結果を確認できませんでした。");
+                InvalidateProjectChatLoads(project.Project.Id);
+                if (result.ChangedIds.FirstOrDefault() is { } first)
+                    await RemoveChatFromTreeAsync(project.Project.Id, first, result.ChangedIds);
+                StatusText.Text = $"サブエージェント {result.ChangedIds.Count} 件を{action}しました。";
+            }
+            catch (Exception ex)
+            {
+                await LoadProjectChatsAsync(project);
+                StatusText.Text = $"サブエージェントの{action}を完了できませんでした | {ShortError(ex)}";
+            }
+            finally
+            {
+                EndActivity();
+            }
+        }
+        finally
+        {
+            _projectSubagentOperations.Remove(project.Project.Id);
+        }
+    }
+
     private void ChatMenu_Click(object sender, RoutedEventArgs e)
     {
         OpenContextMenu(sender, e);

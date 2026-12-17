@@ -6445,6 +6445,77 @@ async def test_parent_history_operations_include_only_confirmed_descendants(linu
 
 
 @pytest.mark.asyncio
+async def test_project_subagent_menu_previews_and_changes_only_confirmed_targets(linux_tmp_path: Path, monkeypatch) -> None:
+    cfg = replace(make_test_config(linux_tmp_path), runner_mode="app-server")
+    folder = linux_tmp_path / "project"
+    folder.mkdir()
+    native = {
+        key: SimpleNamespace(id=key, parent_thread_id=parent, path=path, hidden=hidden, archived=archived, transcript_path=None)
+        for key, parent, path, hidden, archived in [
+            ("parent", None, folder, False, False),
+            ("child", "parent", folder, False, False),
+            ("grandchild", "child", folder, False, False),
+            ("orphan", "missing_parent", folder, False, True),
+            ("guardian", "parent", folder, True, False),
+            ("unrelated", None, folder, False, False),
+            ("foreign", "parent", linux_tmp_path, False, False),
+        ]
+    }
+    monkeypatch.setattr(CodexStateService, "list_threads", lambda self: list(native.values()))
+    calls = []
+    busy = True
+
+    async def request(self, method, params, **_):
+        thread_id = params["threadId"]
+        assert thread_id in {"child", "grandchild", "orphan"}
+        if method == "thread/read":
+            return {"thread": {"status": {"type": "active" if busy and thread_id == "child" else "notLoaded"}}}
+        if method == "thread/backgroundTerminals/list":
+            raise AppError("app_server_error", f"thread not found: {thread_id}", 502)
+        calls.append((method, thread_id))
+        if method == "thread/archive":
+            native[thread_id].archived = True
+        elif method == "thread/delete":
+            native.pop(thread_id)
+        else:
+            raise AssertionError(method)
+        return {}
+
+    monkeypatch.setattr(AppServerClient, "request", request)
+    app = create_app(cfg)
+    db = app.state.db
+    projects = ProjectService(db, cfg)
+    chats = ChatService(db, projects)
+    project_id = projects.create_project(str(folder))["id"]
+    for key in ("parent", "child", "unrelated"):
+        chats.upsert_chat_index(project_id, key, key, key, utc_now(), utc_now())
+    endpoint = f"/projects/{project_id}/subagents"
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            preview = (await client.get(endpoint)).json()
+            assert preview == {"archivableIds": ["grandchild", "child"], "deletableIds": ["grandchild", "child", "orphan"]}
+            blocked = await client.post(endpoint + "/archive", json={"expectedIds": preview["archivableIds"]})
+            assert blocked.status_code == 409 and blocked.json()["error"]["code"] == "archive_busy"
+            stale = await client.post(endpoint + "/delete", json={"expectedIds": ["child", "parent"]})
+            assert stale.status_code == 409 and stale.json()["error"]["code"] == "subagent_targets_changed"
+            assert calls == []
+
+            busy = False
+            archived = await client.post(endpoint + "/archive", json={"expectedIds": preview["archivableIds"]})
+            assert archived.json() == {"changedIds": ["grandchild", "child"]}
+            assert calls == [("thread/archive", "grandchild"), ("thread/archive", "child")]
+            assert (await client.get(endpoint)).json() == {"archivableIds": [], "deletableIds": preview["deletableIds"]}
+            deleted = await client.post(endpoint + "/delete", json={"expectedIds": preview["deletableIds"]})
+            assert deleted.json() == {"changedIds": preview["deletableIds"]}
+            assert calls[2:] == [("thread/delete", key) for key in preview["deletableIds"]]
+            assert (await client.get(endpoint)).json() == {"archivableIds": [], "deletableIds": []}
+            assert set(native) == {"parent", "guardian", "unrelated", "foreign"}
+            assert {chat["id"] for chat in chats.list_chats(project_id)} == {"parent", "unrelated"}
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
 async def test_subagent_recovery_uses_saved_completion_and_retries_after_restart(linux_tmp_path: Path) -> None:
     cfg = make_test_config(linux_tmp_path)
     folder = linux_tmp_path / "project"

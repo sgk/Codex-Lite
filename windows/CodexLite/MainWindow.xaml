@@ -457,11 +457,15 @@
                                 </Style>
                             </Grid.Style>
                             <Grid.ContextMenu>
-                                <ContextMenu>
+                                <ContextMenu Opened="ProjectContextMenu_Opened">
                                     <MenuItem Header="プロジェクト名の変更" Click="RenameProjectMenu_Click"
                                               Tag="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource AncestorType={x:Type ContextMenu}}}"/>
                                     <MenuItem Header="ディレクトリの移動・名前変更" Click="RelocateProjectMenu_Click"
                                               Tag="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource AncestorType={x:Type ContextMenu}}}"/>
+                                    <Separator/>
+                                    <MenuItem Uid="ArchiveProjectSubagents" Header="サブエージェントをすべてアーカイブ" IsEnabled="False" Click="ChangeProjectSubagentsMenu_Click"/>
+                                    <MenuItem Uid="DeleteProjectSubagents" Header="サブエージェントをすべて削除" IsEnabled="False" Click="ChangeProjectSubagentsMenu_Click"/>
+                                    <Separator/>
                                     <MenuItem Header="プロジェクト登録解除" Click="DeleteProjectMenu_Click"
                                               Tag="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource AncestorType={x:Type ContextMenu}}}"/>
                                 </ContextMenu>
@@ -561,11 +565,15 @@
                             </Viewbox>
                             <Button Grid.Column="2" Content="..." Style="{StaticResource TreeInlineIconButton}" Click="ProjectMenu_Click" Tag="{Binding}" IsEnabled="{Binding IsAvailable}">
                                 <Button.ContextMenu>
-                                    <ContextMenu>
+                                    <ContextMenu Opened="ProjectContextMenu_Opened">
                                         <MenuItem Header="プロジェクト名の変更" Click="RenameProjectMenu_Click"
                                                   Tag="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource AncestorType={x:Type ContextMenu}}}"/>
                                         <MenuItem Header="ディレクトリの移動・名前変更" Click="RelocateProjectMenu_Click"
                                                   Tag="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource AncestorType={x:Type ContextMenu}}}"/>
+                                        <Separator/>
+                                        <MenuItem Uid="ArchiveProjectSubagents" Header="サブエージェントをすべてアーカイブ" IsEnabled="False" Click="ChangeProjectSubagentsMenu_Click"/>
+                                        <MenuItem Uid="DeleteProjectSubagents" Header="サブエージェントをすべて削除" IsEnabled="False" Click="ChangeProjectSubagentsMenu_Click"/>
+                                        <Separator/>
                                         <MenuItem Header="プロジェクト登録解除" Click="DeleteProjectMenu_Click"
                                                   Tag="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource AncestorType={x:Type ContextMenu}}}"/>
                                     </ContextMenu>

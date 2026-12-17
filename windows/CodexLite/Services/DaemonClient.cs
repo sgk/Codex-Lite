@@ -573,11 +573,18 @@ public sealed class DaemonClient
     public Task<DeletedHistoryDto?> DeleteChatPermanentlyAsync(string projectId, string chatId, CancellationToken cancellationToken = default) =>
         ChangeStoredHistoryAsync<DeletedHistoryDto>($"/projects/{projectId}/chats/{chatId}/permanent-delete", cancellationToken);
 
-    private async Task<T?> ChangeStoredHistoryAsync<T>(string path, CancellationToken cancellationToken)
+    public Task<ProjectSubagentTargetsDto?> GetProjectSubagentTargetsAsync(string projectId, CancellationToken cancellationToken = default) =>
+        _http.GetFromJsonAsync<ProjectSubagentTargetsDto>($"/projects/{Uri.EscapeDataString(projectId)}/subagents", JsonOptions, cancellationToken);
+
+    public Task<ProjectSubagentChangeDto?> ChangeProjectSubagentsAsync(string projectId, bool delete, IReadOnlyList<string> expectedIds, CancellationToken cancellationToken = default) =>
+        ChangeStoredHistoryAsync<ProjectSubagentChangeDto>(
+            $"/projects/{Uri.EscapeDataString(projectId)}/subagents/{(delete ? "delete" : "archive")}", cancellationToken, new { expectedIds });
+
+    private async Task<T?> ChangeStoredHistoryAsync<T>(string path, CancellationToken cancellationToken, object? body = null)
     {
         // One chat may contain several native threads, each with its own delete deadline.
         using var client = new HttpClient { BaseAddress = _http.BaseAddress, Timeout = TimeSpan.FromMinutes(8) };
-        return await PostAsync<T>(path, new { }, cancellationToken, client);
+        return await PostAsync<T>(path, body ?? new { }, cancellationToken, client);
     }
 
     public Task<AppSettingsDto?> GetChatSettingsAsync(string projectId, string chatId, CancellationToken cancellationToken = default) =>

@@ -203,17 +203,74 @@ class AppServerThreadService:
             root = self.chats.get_chat_row(project_id, chat_id)
             children = await self._subagent_histories(project_id, self._history_sources(project_id, root))
             async with self._guard_family(chat_id, children, deleting=False):
-                for child, sources, native_archived in children:
-                    for provider, thread_id, _ in sources:
-                        if native_archived and thread_id == child.get("codex_session_id"):
-                            continue
-                        client = _app_server_for_provider(self.app_server, provider)
-                        await client.request("thread/archive", {"threadId": thread_id})
-                    if self.chats.db.fetchone("SELECT 1 FROM chats WHERE id=? AND project_id=?", (child["id"], project_id)):
-                        self.chats.archive_chat(project_id, child["id"])
-                    self.chats.db.execute("UPDATE subagent_archive_queue SET done=1 WHERE thread_id=?", (child["codex_session_id"],))
+                await self._archive_subagents(project_id, children)
                 archived = await self._archive_one_chat(project_id, chat_id, strict=bool(children))
                 return archived | ({"archivedChildIds": [child["id"] for child, _, _ in children]} if children else {})
+
+    async def _archive_subagents(self, project_id, children) -> None:
+        for child, sources, native_archived in children:
+            for provider, thread_id, _ in sources:
+                if native_archived and thread_id == child.get("codex_session_id"):
+                    continue
+                client = _app_server_for_provider(self.app_server, provider)
+                await client.request("thread/archive", {"threadId": thread_id})
+            if self.chats.db.fetchone("SELECT 1 FROM chats WHERE id=? AND project_id=?", (child["id"], project_id)):
+                self.chats.archive_chat(project_id, child["id"])
+            self.chats.db.execute("UPDATE subagent_archive_queue SET done=1 WHERE thread_id=?", (child["codex_session_id"],))
+
+    async def project_subagent_targets(self, project_id: str) -> dict:
+        histories = await self._project_subagent_histories(project_id)
+        return {
+            "archivableIds": [child["id"] for child, _, archived in histories if self._subagent_can_archive(child, archived)],
+            "deletableIds": [child["id"] for child, _, _ in histories],
+        }
+
+    @staticmethod
+    def _subagent_can_archive(child: dict, native_archived: bool) -> bool:
+        return not native_archived or ("archived_at" in child and child["archived_at"] is None)
+
+    async def change_project_subagents(self, project_id: str, *, deleting: bool, expected_ids: set[str]) -> dict:
+        async with self._archive_operation_lock:
+            histories = await self._project_subagent_histories(project_id)
+            if not deleting:
+                histories = [entry for entry in histories if self._subagent_can_archive(entry[0], entry[2])]
+            ids = [child["id"] for child, _, _ in histories]
+            if set(ids) != expected_ids:
+                raise AppError("subagent_targets_changed", "対象のサブエージェントが変わりました。メニューを開き直してください。", 409)
+            async with self._guard_family(None, histories, deleting=deleting):
+                if deleting:
+                    for child, sources, _ in histories:
+                        await self._delete_history(project_id, child["id"], sources)
+                else:
+                    await self._archive_subagents(project_id, histories)
+            return {"changedIds": ids}
+
+    async def _project_subagent_histories(self, project_id: str):
+        project_path = Path(self.projects.get_project_row(project_id)["path"]).resolve()
+        state = self.transcripts.codex_state
+        if state is None:
+            return []
+        metadata = await asyncio.to_thread(state.list_threads)
+        tombstones = {row["thread_id"] for row in self.chats.db.fetchall("SELECT thread_id FROM handoff_hidden_threads")}
+        children = {thread.id: thread for thread in metadata if thread.parent_thread_id and not thread.hidden
+                    and thread.path == project_path and thread.id != thread.parent_thread_id and thread.id not in tombstones}
+        # Sort deepest first without issuing a second cascade for a child already in this batch.
+        depths: dict[str, int] = {}
+        for thread_id in children:
+            ancestors: list[str] = []
+            seen: set[str] = set()
+            current = thread_id
+            while current in children and current not in depths:
+                if current in seen:
+                    raise AppError("subagent_history_unconfirmed", "サブエージェントの親子関係を確認できません。", 409)
+                seen.add(current)
+                ancestors.append(current)
+                current = children[current].parent_thread_id
+            depth = depths.get(current, 0)
+            for ancestor in reversed(ancestors):
+                depth += 1
+                depths[ancestor] = depth
+        return self._resolve_subagent_histories(project_id, (children[key] for key in sorted(children, key=lambda key: (-depths[key], key))))
 
     async def _archive_one_chat(self, project_id: str, chat_id: str, *, strict: bool = False) -> dict:
         chat = self.chats.get_chat_row(project_id, chat_id)
@@ -306,8 +363,11 @@ class AppServerThreadService:
         confirmed = seen | hidden_ids
         if any(row["parent_thread_id"] in seen and row["codex_session_id"] not in confirmed for row in known):
             raise AppError("subagent_history_unconfirmed", "子スレッドの履歴を確認できません。履歴を再確認してください。", 409)
+        return self._resolve_subagent_histories(project_id, reversed(ordered))
+
+    def _resolve_subagent_histories(self, project_id, threads):
         result = []
-        for thread in reversed(ordered):
+        for thread in threads:
             db = self.chats.db
             owners = db.fetchall("SELECT * FROM chats WHERE codex_session_id=? OR id=?", (thread.id, thread.id))
             if len(owners) > 1 or (owners and (owners[0]["project_id"] != project_id or owners[0]["codex_session_id"] != thread.id)):
@@ -327,7 +387,9 @@ class AppServerThreadService:
 
     @asynccontextmanager
     async def _guard_family(self, chat_id, children, *, deleting: bool):
-        ids = {chat_id, *(child["id"] for child, _, _ in children)}
+        ids = {child["id"] for child, _, _ in children}
+        if chat_id is not None:
+            ids.add(chat_id)
         with self._hold_history_chats(ids):
             for target in ids:
                 self._ensure_history_not_busy(target)
