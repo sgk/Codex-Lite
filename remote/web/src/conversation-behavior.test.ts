@@ -42,6 +42,32 @@ test("サブエージェントを明示された親の下に表示し、親が�
   ]);
 });
 
+test("親を折りたたむと孫まで隠し、再展開しても子自身の折りたたみは保つ", () => {
+  const chats = [
+    { id: "grandchild", parent: "child" }, { id: "other", parent: "" },
+    { id: "parent", parent: "" }, { id: "child", parent: "parent" },
+    { id: "orphan", parent: "absent" },
+  ];
+  const collapsed = new Set(["parent", "child"]);
+  const rows = () => groupChatTree(chats, (chat) => chat.parent, (chat) => collapsed.has(chat.id));
+  assert.deepEqual(rows().map(({ chat, depth, hidden, hasChildren }) => [chat.id, depth, hidden, hasChildren]), [
+    ["other", 0, false, false], ["parent", 0, false, true], ["child", 1, true, true],
+    ["grandchild", 2, true, false], ["orphan", 0, false, false],
+  ]);
+  collapsed.delete("parent");
+  assert.deepEqual(rows().filter((row) => !row.hidden).map((row) => row.chat.id), ["other", "parent", "child", "orphan"]);
+  collapsed.delete("child");
+  assert.equal(rows().every((row) => !row.hidden), true);
+});
+
+test("親子関係に循環があっても折りたたんだ子をルートに再表示しない", () => {
+  const cycle = [{ id: "first", parent: "second" }, { id: "second", parent: "first" }];
+  assert.deepEqual(groupChatTree(cycle, (chat) => chat.parent, (chat) => chat.id === "first")
+    .map(({ chat, hidden, hasChildren }) => [chat.id, hidden, hasChildren]), [
+    ["first", false, true], ["second", true, false],
+  ]);
+});
+
 test("終了後の再送は古いRunを外し同じチャットへ通常送信する", () => {
   const original = { projectId: "p", chatId: "c", runId: "old", content: "continue", attachments: [] };
   const retry = retryComposerTarget("steer_run", original, "");

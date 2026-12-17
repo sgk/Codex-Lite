@@ -184,19 +184,51 @@ public sealed class ChatTreeItem : INotifyPropertyChanged
 
     public string Title => DisplayTitle(Chat.Title);
 
-    private bool _isSubAgent;
-    public bool IsSubAgent
+    public string? SubagentParentChatId { get; set; }
+
+    private int _subagentDepth;
+    public int SubagentDepth
     {
-        get => _isSubAgent;
+        get => _subagentDepth;
         set
         {
-            if (_isSubAgent == value) return;
-            _isSubAgent = value;
+            if (_subagentDepth == value) return;
+            _subagentDepth = value;
             OnPropertyChanged();
             OnPropertyChanged(nameof(TitleMargin));
+            OnPropertyChanged(nameof(SubagentToggleMargin));
         }
     }
-    public System.Windows.Thickness TitleMargin => new(IsSubAgent ? 34 : 16, 0, 6, 0);
+    public System.Windows.Thickness TitleMargin => new(18 + 18 * Math.Min(SubagentDepth, 6), 0, 6, 0);
+    public System.Windows.Thickness SubagentToggleMargin => new(18 * Math.Min(SubagentDepth, 6), 0, 0, 0);
+
+    private bool _hasSubagents;
+    public bool HasSubagents
+    {
+        get => _hasSubagents;
+        set { if (_hasSubagents == value) return; _hasSubagents = value; OnPropertyChanged(); }
+    }
+
+    private bool _areSubagentsExpanded = true;
+    public bool AreSubagentsExpanded
+    {
+        get => _areSubagentsExpanded;
+        set
+        {
+            if (_areSubagentsExpanded == value) return;
+            _areSubagentsExpanded = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(SubagentToggleLabel));
+        }
+    }
+    public string SubagentToggleLabel => AreSubagentsExpanded ? "サブエージェントを折りたたむ" : "サブエージェントを展開する";
+
+    private bool _isHiddenBySubagentCollapse;
+    public bool IsHiddenBySubagentCollapse
+    {
+        get => _isHiddenBySubagentCollapse;
+        set { if (_isHiddenBySubagentCollapse == value) return; _isHiddenBySubagentCollapse = value; OnPropertyChanged(); }
+    }
 
     public string EditTitle { get; set; }
 

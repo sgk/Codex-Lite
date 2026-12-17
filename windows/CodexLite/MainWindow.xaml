@@ -433,6 +433,15 @@
                     <TreeView.Resources>
                     <Style TargetType="{x:Type TreeViewItem}" BasedOn="{StaticResource ProjectTreeItemContainer}"/>
                     <HierarchicalDataTemplate DataType="{x:Type viewModels:ProjectTreeItem}" ItemsSource="{Binding Chats}">
+                        <HierarchicalDataTemplate.ItemContainerStyle>
+                            <Style TargetType="{x:Type TreeViewItem}" BasedOn="{StaticResource ProjectTreeItemContainer}">
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding IsHiddenBySubagentCollapse}" Value="True">
+                                        <Setter Property="Visibility" Value="Collapsed"/>
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </HierarchicalDataTemplate.ItemContainerStyle>
                         <Grid Tag="{Binding}"
                               MinWidth="0"
                               MinHeight="30"
@@ -634,6 +643,12 @@
                                     Panel.ZIndex="2"
                                     Grid.ColumnSpan="5"
                                     Visibility="{Binding ShowDropAfter, Converter={StaticResource BooleanToVisibilityConverter}}"/>
+                            <ToggleButton Grid.Column="0" Style="{StaticResource ProjectTreeExpander}"
+                                          Margin="{Binding SubagentToggleMargin}" HorizontalAlignment="Left" VerticalAlignment="Center"
+                                          IsChecked="{Binding AreSubagentsExpanded, Mode=OneWay}" Tag="{Binding}"
+                                          Visibility="{Binding HasSubagents, Converter={StaticResource BooleanToVisibilityConverter}}"
+                                          ToolTip="{Binding SubagentToggleLabel}" AutomationProperties.Name="{Binding SubagentToggleLabel}"
+                                          Click="ToggleSubagents_Click"/>
                             <TextBlock Grid.Column="0" Text="{Binding Title}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" MinWidth="0" Margin="{Binding TitleMargin}">
                                 <TextBlock.Style>
                                     <Style TargetType="{x:Type TextBlock}">
@@ -650,7 +665,7 @@
                                      Grid.Column="0"
                                      VerticalAlignment="Center"
                                      MinWidth="0"
-                                     Margin="16,0,6,0"
+                                     Margin="{Binding TitleMargin}"
                                      KeyDown="ChatTitleEdit_KeyDown"
                                      LostKeyboardFocus="ChatTitleEdit_LostKeyboardFocus">
                                 <TextBox.Style>

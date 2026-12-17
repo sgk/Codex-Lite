@@ -230,6 +230,7 @@ public partial class MainWindow : Window
     private readonly CancellationTokenSource _remoteRunWatchCts = new();
     private readonly CancellationTokenSource _runStreamShutdownCts = new();
     private readonly HashSet<string> _persistedExpandedProjectIds = new();
+    private readonly HashSet<string> _collapsedSubagentParentIds = new(StringComparer.Ordinal);
     private readonly HashSet<(string ProjectId, string ChatId)> _chatsWithUnloadedHistory = new();
     private readonly Dictionary<string, string> _latestMessageVersionsByChat = new(StringComparer.Ordinal);
     private readonly List<string> _persistedProjectOrderIds = new();
@@ -2257,24 +2258,24 @@ public partial class MainWindow : Window
             .GroupBy(chat => parentByThread[chat.ParentThreadId!])
             .ToDictionary(group => group.Key, group => group.ToList(), StringComparer.Ordinal);
         var nestedIds = children.SelectMany(group => group.Value).Select(chat => chat.Id).ToHashSet(StringComparer.Ordinal);
-        var groupedChats = new List<ChatDto>();
+        var groupedChats = new List<(ChatDto Chat, string? ParentId, int Depth)>();
         var visited = new HashSet<string>(StringComparer.Ordinal);
-        void AddWithChildren(ChatDto chat)
+        void AddWithChildren(ChatDto chat, string? parentId, int depth)
         {
             if (!visited.Add(chat.Id)) return;
-            groupedChats.Add(chat);
+            groupedChats.Add((chat, parentId, depth));
             if (children.TryGetValue(chat.Id, out var nested))
-                foreach (var child in nested) AddWithChildren(child);
+                foreach (var child in nested) AddWithChildren(child, chat.Id, depth + 1);
         }
-        foreach (var chat in visibleChats.Where(chat => !nestedIds.Contains(chat.Id))) AddWithChildren(chat);
-        foreach (var chat in visibleChats) AddWithChildren(chat);
+        foreach (var chat in visibleChats.Where(chat => !nestedIds.Contains(chat.Id))) AddWithChildren(chat, null, 0);
+        foreach (var chat in visibleChats) AddWithChildren(chat, null, 0);
         var existingById = projectItem.Chats
             .GroupBy(item => item.Chat.Id)
             .ToDictionary(group => group.Key, group => group.First());
         var targetItems = new HashSet<ChatTreeItem>();
         var targetIndex = 0;
 
-        foreach (var chat in groupedChats)
+        foreach (var (chat, parentId, depth) in groupedChats)
         {
             if (!ChatMatchesFilter(chat))
             {
@@ -2321,7 +2322,8 @@ public partial class MainWindow : Window
                 }
             }
             chatItem.HasUnloadedHistory = _chatsWithUnloadedHistory.Contains((projectItem.Project.Id, chat.Id));
-            chatItem.IsSubAgent = nestedIds.Contains(chat.Id);
+            chatItem.SubagentParentChatId = parentId;
+            chatItem.SubagentDepth = depth;
             chatItem.IsRunning = IsChatRunning(chat.Id);
             if (markUpdatedChats
                 && previousMessageVersion is not null
@@ -2352,11 +2354,41 @@ public partial class MainWindow : Window
                 projectItem.Chats.RemoveAt(index);
             }
         }
+        UpdateSubagentVisibility(projectItem);
         projectItem.IsRunning = IsProjectRunning(projectItem.Project.Id);
         if (!previousChatIds.SequenceEqual(projectItem.Chats.Select(item => item.Chat.Id), StringComparer.Ordinal))
         {
             ScheduleRemotePrioritySync();
         }
+    }
+
+    private void UpdateSubagentVisibility(ProjectTreeItem project)
+    {
+        var ids = project.Chats.Select(item => item.Chat.Id).ToHashSet(StringComparer.Ordinal);
+        var parents = project.Chats.Select(item => item.SubagentParentChatId).OfType<string>().ToHashSet(StringComparer.Ordinal);
+        var hidden = new Dictionary<string, bool>(StringComparer.Ordinal);
+        // The display graph is acyclic; depth order also works just after drag/drop.
+        foreach (var item in project.Chats.OrderBy(item => item.SubagentDepth))
+        {
+            item.HasSubagents = parents.Contains(item.Chat.Id);
+            item.AreSubagentsExpanded = !_collapsedSubagentParentIds.Contains(item.Chat.Id);
+            item.IsHiddenBySubagentCollapse = item.SubagentParentChatId is { } parentId
+                && ids.Contains(parentId)
+                && (_collapsedSubagentParentIds.Contains(parentId) || hidden.GetValueOrDefault(parentId));
+            hidden[item.Chat.Id] = item.IsHiddenBySubagentCollapse;
+        }
+    }
+
+    private void ToggleSubagents_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not System.Windows.Controls.Primitives.ToggleButton { Tag: ChatTreeItem item }
+            || !item.HasSubagents || FindProjectItem(item.Project.Id) is not { } project)
+            return;
+        if (!_collapsedSubagentParentIds.Add(item.Chat.Id))
+            _collapsedSubagentParentIds.Remove(item.Chat.Id);
+        UpdateSubagentVisibility(project);
+        SaveUiState();
+        e.Handled = true;
     }
 
     private async Task LoadProjectChatsForTreeAsync(string? preferredChatId, string? skipProjectId = null, bool sync = false, bool markUpdatedChats = false)
@@ -2665,6 +2697,8 @@ public partial class MainWindow : Window
             {
                 _persistedExpandedProjectIds.Add(projectId);
             }
+            _collapsedSubagentParentIds.Clear();
+            _collapsedSubagentParentIds.UnionWith(state?.CollapsedSubagentParentIds ?? []);
             _persistedProjectOrderIds.Clear();
             foreach (var projectId in state?.ProjectOrderIds ?? [])
             {
@@ -2725,6 +2759,7 @@ public partial class MainWindow : Window
         {
             WritePerformanceLog("ui-state-load-error", $"type={LogText(ex.GetType().Name)} message={LogText(ex.Message)}");
             _persistedExpandedProjectIds.Clear();
+            _collapsedSubagentParentIds.Clear();
             _persistedProjectOrderIds.Clear();
             _persistedChatOrderIdsByProject.Clear();
             _textSizeSetting = "small";
@@ -2795,7 +2830,8 @@ public partial class MainWindow : Window
             _newChatComposerDraftsByProject.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal),
             _remoteSyncEnabled,
             RemoteSyncFeature.IsEnabled ? RemoteSyncFeature.Configuration!.Identity : null,
-            _composerSendKey);
+            _composerSendKey,
+            _collapsedSubagentParentIds.OrderBy(id => id, StringComparer.Ordinal).ToList());
         File.WriteAllText(_uiStatePath, JsonSerializer.Serialize(state, _json));
     }
 
@@ -4282,6 +4318,14 @@ public partial class MainWindow : Window
 
     private void ProjectTree_PreviewMouseDown(object sender, MouseButtonEventArgs e)
     {
+        if (e.ChangedButton == MouseButton.Left && e.OriginalSource is DependencyObject toggleSource
+            && FindVisualAncestor<System.Windows.Controls.Primitives.ToggleButton>(toggleSource) is { Tag: ChatTreeItem })
+        {
+            _projectDragStart = null;
+            _projectDragItem = null;
+            _chatDragItem = null;
+            return;
+        }
         _projectDragStart = e.GetPosition(ProjectTree);
         _projectDragItem = ProjectItemFromOriginalSource(e.OriginalSource);
         _chatDragItem = ChatItemFromOriginalSource(e.OriginalSource);
@@ -7436,8 +7480,8 @@ public partial class MainWindow : Window
             return;
         }
 
-        var nextItem = projectItem.Chats.Skip(removedIndex).FirstOrDefault(item => !removedIds.Contains(item.Chat.Id))
-            ?? projectItem.Chats.Take(removedIndex).LastOrDefault();
+        var nextItem = projectItem.Chats.Skip(removedIndex).FirstOrDefault(item => !item.IsHiddenBySubagentCollapse && !removedIds.Contains(item.Chat.Id))
+            ?? projectItem.Chats.Take(removedIndex).LastOrDefault(item => !item.IsHiddenBySubagentCollapse);
         var removedWasSelected = _selectedChat is not null && removedIds.Contains(_selectedChat.Id);
         if (removedWasSelected)
         {
@@ -7445,6 +7489,7 @@ public partial class MainWindow : Window
         }
         foreach (var removed in projectItem.Chats.Where(item => removedIds.Contains(item.Chat.Id)).ToArray())
             projectItem.Chats.Remove(removed);
+        UpdateSubagentVisibility(projectItem);
         foreach (var removedId in removedIds)
         {
             _composerDraftsByChat.Remove(removedId);
@@ -11584,7 +11629,8 @@ public sealed record UiState(
     Dictionary<string, string>? NewChatComposerDraftsByProject = null,
     bool CloudSyncEnabled = false,
     string? CloudSyncIdentity = null,
-    string? ComposerSendKey = null);
+    string? ComposerSendKey = null,
+    IReadOnlyList<string>? CollapsedSubagentParentIds = null);
 
 public sealed record WindowPlacementState(
     double Left,

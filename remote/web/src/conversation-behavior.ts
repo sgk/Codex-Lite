@@ -13,7 +13,9 @@ export function canSubmitComposer(state: {
     && state.runtimeReady && !state.writingTask && (state.hasActiveRun || state.hasUsableModel);
 }
 
-export function groupChatTree<T extends { id: string }>(chats: readonly T[], parentId: (chat: T) => string): Array<{ chat: T; nested: boolean }> {
+export function groupChatTree<T extends { id: string }>(
+  chats: readonly T[], parentId: (chat: T) => string, isCollapsed: (chat: T) => boolean = () => false,
+): Array<{ chat: T; nested: boolean; depth: number; hidden: boolean; hasChildren: boolean }> {
   const ids = new Set(chats.map((chat) => chat.id));
   const children = new Map<string, T[]>();
   const nestedIds = new Set<string>();
@@ -26,17 +28,21 @@ export function groupChatTree<T extends { id: string }>(chats: readonly T[], par
     nestedIds.add(chat.id);
   }
 
-  const rows: Array<{ chat: T; nested: boolean }> = [];
+  const rows: Array<{ chat: T; nested: boolean; depth: number; hidden: boolean; hasChildren: boolean }> = [];
   const visited = new Set<string>();
-  function append(chat: T, nested: boolean): void {
-    if (visited.has(chat.id)) return;
+  function append(chat: T, depth: number, hidden: boolean): boolean {
+    if (visited.has(chat.id)) return false;
     visited.add(chat.id);
-    rows.push({ chat, nested });
-    for (const child of children.get(chat.id) ?? []) append(child, true);
+    const row = { chat, nested: depth > 0, depth, hidden, hasChildren: false };
+    rows.push(row);
+    for (const child of children.get(chat.id) ?? []) {
+      if (append(child, depth + 1, hidden || isCollapsed(chat))) row.hasChildren = true;
+    }
+    return true;
   }
-  for (const chat of chats) if (!nestedIds.has(chat.id)) append(chat, false);
+  for (const chat of chats) if (!nestedIds.has(chat.id)) append(chat, 0, false);
   // Keep chats with a cyclic parent relationship selectable as well.
-  for (const chat of chats) append(chat, false);
+  for (const chat of chats) append(chat, 0, false);
   return rows;
 }
 

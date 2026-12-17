@@ -89,6 +89,7 @@ let projectsByDevice = new Map<string, Array<QueryDocumentSnapshot<DocumentData>
 let chatsByDeviceProject = new Map<string, Array<QueryDocumentSnapshot<DocumentData>>>();
 const expandedDeviceIds = new Set<string>();
 const expandedProjectIds = new Set<string>();
+const collapsedSubagentParents = new Set<string>();
 let treeRenderFrame: number | undefined;
 let subscribedDeviceId = "";
 let renderedDeviceSignature = "";
@@ -333,6 +334,7 @@ onAuthStateChanged(auth, (current) => {
   elements.logout.hidden = !current;
   clearError();
   stopSubscriptions();
+  loadSubagentCollapse(current?.uid);
   if (current) subscribeDevices();
 });
 
@@ -548,13 +550,36 @@ function renderTree(): void {
         projectGroup.append(projectRow);
         if (projectExpanded) {
           const projectChildren = div("tree-children");
-          for (const { chat, nested } of groupChatTree(projectChats, (chat) => text(chat.data().parentChatId))) {
-            const chatRow = div(`tree-row chat-row${nested ? " subagent-row" : ""}`);
+          const collapseKey = (chatId: string) => JSON.stringify([device.id, project.id, chatId]);
+          for (const { chat, depth, hidden, hasChildren } of groupChatTree(
+            projectChats, (chat) => text(chat.data().parentChatId), (chat) => collapsedSubagentParents.has(collapseKey(chat.id)),
+          )) {
+            if (hidden) continue;
+            const chatRow = div("tree-row chat-row");
+            chatRow.style.paddingInlineStart = `${Math.min(depth, 6) * 18}px`;
+            const key = collapseKey(chat.id);
+            const expanded = !collapsedSubagentParents.has(key);
+            const toggle = hasChildren
+              ? treeToggle(expanded, expanded ? "サブエージェントを折りたたむ" : "サブエージェントを展開する")
+              : treeSpacer();
+            if (hasChildren) {
+              toggle.dataset.subagentToggle = key;
+              toggle.addEventListener("click", (event) => {
+                event.stopPropagation();
+                const restoreFocus = document.activeElement === toggle;
+                if (collapsedSubagentParents.has(key)) collapsedSubagentParents.delete(key);
+                else collapsedSubagentParents.add(key);
+                saveSubagentCollapse();
+                renderTree();
+                if (restoreFocus)
+                  elements.projectTree.querySelector<HTMLButtonElement>(`[data-subagent-toggle="${CSS.escape(key)}"]`)?.focus();
+              });
+            }
             const chatButton = treeButton("●", text(chat.data().title) || "New Chat", "chat", device.id === elements.device.value && project.id === elements.project.value && chat.id === elements.chat.value);
             if (chat.data().hasAutomation === true) appendAutomationIndicator(chatButton, chat.data().hasEnabledAutomation === true);
             appendTreeIndicator(chatButton, chatIndicatorForDocument(device.id, chat), false);
             chatButton.addEventListener("click", () => selectChat(device.id, project.id, chat.id));
-            chatRow.append(treeSpacer(), chatButton);
+            chatRow.append(toggle, chatButton);
             projectChildren.append(chatRow);
           }
           projectGroup.append(projectChildren);
@@ -578,7 +603,7 @@ function treeSignature(): string {
       return `${chat.id}:${text(chat.data().parentChatId)}:${text(chat.data().title)}:${chat.data().hasAutomation === true}:${chat.data().hasEnabledAutomation === true}:${chatTreeIndicator(activeRunStatus, unread)}`;
     }).join(",")}`;
   }).join("|")).join("|");
-  return `${elements.device.value}:${elements.project.value}:${elements.chat.value}:${[...expandedDeviceIds].join(",")}:${devicesSignature}:${projectsSignature}`;
+  return `${elements.device.value}:${elements.project.value}:${elements.chat.value}:${[...expandedDeviceIds].join(",")}:${JSON.stringify([...collapsedSubagentParents])}:${devicesSignature}:${projectsSignature}`;
 }
 
 function treeButton(icon: string, label: string, kind: "pc" | "project" | "chat", selected: boolean): HTMLButtonElement {
@@ -732,6 +757,28 @@ function setChatSelectionHash(selection: ChatSelection, push: boolean): void {
 
 function selectionStorageKey(uid: string): string {
   return `codex-lite-remote:last-chat:${uid}`;
+}
+
+function subagentCollapseStorageKey(uid: string): string {
+  return `codex-lite-remote:collapsed-subagents:${uid}`;
+}
+
+function loadSubagentCollapse(uid?: string): void {
+  collapsedSubagentParents.clear();
+  if (!uid) return;
+  try {
+    const stored: unknown = JSON.parse(localStorage.getItem(subagentCollapseStorageKey(uid)) ?? "[]");
+    if (Array.isArray(stored)) {
+      for (const key of stored) if (typeof key === "string") collapsedSubagentParents.add(key);
+    }
+  } catch { /* The tree remains usable if browser storage is unavailable. */ }
+}
+
+function saveSubagentCollapse(): void {
+  if (!user) return;
+  try {
+    localStorage.setItem(subagentCollapseStorageKey(user.uid), JSON.stringify([...collapsedSubagentParents]));
+  } catch { /* Keep the current in-memory view if browser storage is unavailable. */ }
 }
 
 function loadStoredSelection(uid: string): WorkspaceSelection | undefined {
