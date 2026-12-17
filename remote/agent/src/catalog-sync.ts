@@ -16,6 +16,7 @@ export interface CatalogChat {
   status: string;
   updatedAt?: string;
   historyRevision?: string;
+  latestMessageVersion?: string;
   activeRunId?: string;
   activeRunEventSequence?: number;
   historyChunkHashes?: string[];
@@ -45,6 +46,7 @@ export interface CloudCatalogChatRecord {
   syncOrder: number;
   updatedAt?: string;
   historyRevision?: string;
+  latestMessageVersion?: string;
   historyChunkHashes?: string[];
   historyGeneration?: string;
   activeRunId?: string;
@@ -154,6 +156,7 @@ export function cloudCatalogSnapshot(
       status: record.status,
       ...(record.updatedAt ? { updatedAt: record.updatedAt } : {}),
       ...(record.historyGeneration && record.historyRevision ? { historyRevision: record.historyRevision } : {}),
+      ...(record.latestMessageVersion !== undefined ? { latestMessageVersion: record.latestMessageVersion } : {}),
       ...(record.historyGeneration && record.historyChunkHashes ? { historyChunkHashes: record.historyChunkHashes } : {}),
       ...(record.historyGeneration ? { historyGeneration: record.historyGeneration } : {}),
       ...(record.activeRunId ? { activeRunId: record.activeRunId } : {}),
@@ -218,6 +221,7 @@ function chatFingerprint(chat: CatalogChat, syncOrder: number): string {
     syncOrder,
     updatedAt: chat.updatedAt ?? null,
     historyRevision: chat.historyRevision ?? "",
+    latestMessageVersion: chat.latestMessageVersion ?? null,
     activeRunId: chat.activeRunId ?? null,
     activeRunEventSequence: chat.activeRunEventSequence ?? 0,
     hasAutomation: chat.hasAutomation ?? false,

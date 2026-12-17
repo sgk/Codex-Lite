@@ -26,6 +26,20 @@ test("サブエージェントの親の追加・解除だけでも差分同期�
   assert.deepEqual(diffCatalog(ungrouped, cloud).changedChats.map(({ chat }) => chat.id), ["chat-2"]);
 });
 
+test("保存済みメッセージ版だけが変わった場合もチャットを同期する", () => {
+  const cloud = cloudCatalogSnapshot([{ id: "project-1", name: "One", syncOrder: 0 }], [
+    { id: "chat-1", projectId: "project-1", title: "First", status: "idle", syncOrder: 0, historyRevision: "r1", historyGeneration: "g1" },
+  ]);
+  const current = structuredClone(cloud);
+  current[0].chats[0].latestMessageVersion = "";
+  assert.equal(diffCatalog(cloud, current).changedChats.length, 1);
+  assert.equal(current[0].chats[0].historyRevision, cloud[0].chats[0].historyRevision);
+  const next = structuredClone(current);
+  next[0].chats[0].latestMessageVersion = "2026-12-17T00:00:00.000Z\nmessage-1";
+  assert.equal(diffCatalog(current, next).changedChats.length, 1);
+  assert.equal(diffCatalog(next, next).changedChats.length, 0);
+});
+
 test("差分同期は変更されたレコードだけを抽出する", () => {
   const current = structuredClone(first);
   current[0].chats[0].historyRevision = "r2";

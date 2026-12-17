@@ -30,7 +30,6 @@ import { firebaseGoogleAccessToken } from "./credentials.js";
 import { LocalDaemon } from "./daemon.js";
 import { isCountableProgressEvent, RunApprovalProjection, shouldRelayAcceptedRun } from "./progress-sync.js";
 import { historyChunks } from "./history-chunks.js";
-import { latestMessageVersion } from "../../shared/src/unread.js";
 import { ConnectionHealth } from "./connection-health.js";
 import { watchParentInput } from "./parent-lifetime.js";
 import { SingleFlight } from "./single-flight.js";
@@ -477,6 +476,7 @@ async function syncCatalogOnce(): Promise<void> {
         syncOrder: change.syncOrder,
         lastUpdatedAt: change.chat.updatedAt || null,
         historyRevision: change.chat.historyRevision || "",
+        storedMessageVersion: change.chat.latestMessageVersion ?? deleteField(),
         hasAutomation: change.chat.hasAutomation === true,
         hasEnabledAutomation: change.chat.hasEnabledAutomation === true,
         history: deleteField(),
@@ -497,7 +497,6 @@ async function syncCatalogOnce(): Promise<void> {
         recordsTotal += historySync.writes;
         recordsWritten += historySync.writes;
         data.historyItemCount = history.length;
-        data.latestMessageVersion = latestMessageVersion(history);
         data.historyChunkHashes = historySync.hashes;
         data.historyChunkIds = historySync.chunkIds;
         data.historyGeneration = historySync.generation;
@@ -622,7 +621,8 @@ async function loadCloudCatalogSnapshot(): Promise<CatalogProject[]> {
       status: textField(chat.data(), "status"),
       syncOrder: numberField(chat.data(), "syncOrder"),
       updatedAt: textField(chat.data(), "lastUpdatedAt") || undefined,
-      historyRevision: typeof chat.data().latestMessageVersion === "string" ? textField(chat.data(), "historyRevision") || undefined : undefined,
+      historyRevision: textField(chat.data(), "historyRevision") || undefined,
+      latestMessageVersion: typeof chat.data().storedMessageVersion === "string" ? chat.data().storedMessageVersion : undefined,
       hasAutomation: chat.data().hasAutomation === true,
       hasEnabledAutomation: chat.data().hasEnabledAutomation === true,
       historyChunkHashes: stringArrayField(chat.data(), "historyChunkHashes"),

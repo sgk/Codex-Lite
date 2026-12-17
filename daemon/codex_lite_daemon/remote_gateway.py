@@ -173,6 +173,7 @@ class RemoteGateway:
             "hasAutomation": bool(chat.get("hasAutomation")),
             "hasEnabledAutomation": bool(chat.get("hasEnabledAutomation")),
             "updatedAt": chat.get("updatedAt"),
+            "latestMessageVersion": chat["latestMessageVersion"],
             "historyRevision": self._history_revision(chat_id, chat.get("updatedAt")),
         }
         if active_run:

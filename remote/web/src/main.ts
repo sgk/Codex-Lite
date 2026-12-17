@@ -843,7 +843,7 @@ function saveComposerDraft(context: string, content: string): void {
 }
 
 function chatReadStorageKey(uid: string): string {
-  return `codex-lite-remote-chat-read-v3:${uid}`;
+  return `codex-lite-remote-chat-read-v4:${uid}`;
 }
 
 function chatReadKey(deviceId: string, chatId: string): string {
@@ -880,7 +880,7 @@ function updateChatReadStates(deviceId: string, chats: Array<QueryDocumentSnapsh
   }
   for (const chat of chats) {
     const key = chatReadKey(deviceId, chat.id);
-    const version = chat.data().latestMessageVersion;
+    const version = chat.data().storedMessageVersion;
     if (typeof version !== "string") continue;
     const previous = chatReadStates.get(key);
     const visible = document.visibilityState === "visible" && deviceId === elements.device.value && chat.id === elements.chat.value;

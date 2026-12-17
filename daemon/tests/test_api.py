@@ -1470,6 +1470,7 @@ async def test_remote_gateway_exposes_sanitized_catalog_and_idempotent_send(linu
                                 "status": "idle",
                                 "updatedAt": chat["updatedAt"],
                                 "historyRevision": f"artifact-links-v2|{chat['updatedAt']}|0||0||0",
+                                "latestMessageVersion": "",
                                 "history": [],
                                 "hasAutomation": False,
                                 "hasEnabledAutomation": False,
@@ -1497,6 +1498,14 @@ async def test_remote_gateway_exposes_sanitized_catalog_and_idempotent_send(linu
         )
         changed_metadata = (await client.get("/remote/v1/catalog?includeHistory=false")).json()
         assert changed_metadata["projects"][0]["chats"][0]["historyRevision"] != initial_history_revision
+        assert changed_metadata["projects"][0]["chats"][0]["latestMessageVersion"] == ""
+
+        app.state.remote_gateway.app_threads.messages.insert_message(chat["id"], "assistant", "保存済み結論", kind="conclusion")
+        desktop_chat = (await client.get(f"/projects/{project['id']}/chats/{chat['id']}")).json()
+        remote_catalog = (await client.get("/remote/v1/catalog?includeHistory=false")).json()
+        version = desktop_chat["latestMessageVersion"]
+        assert version
+        assert remote_catalog["projects"][0]["chats"][0]["latestMessageVersion"] == version
 
         body = {
             "operation": "send_message",
