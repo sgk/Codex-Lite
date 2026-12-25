@@ -1,4 +1,5 @@
 import "./style.css";
+import { parseCsvPreview } from "./csv-preview.js";
 import { cumulativeCostChart, usageChart } from "./usage-chart.js";
 import { initializeApp } from "firebase/app";
 import { getAuth, GoogleAuthProvider, onAuthStateChanged, signInWithPopup, signOut, type User } from "firebase/auth";
@@ -1328,12 +1329,43 @@ async function openArtifact(messageId: string, artifactId: string): Promise<void
     artifactDownload.hidden = false;
     if (mime?.startsWith("image/")) {
       const image = document.createElement("img");
+      image.decoding = "async";
+      image.addEventListener("error", () => {
+        if (request === artifactRequest) artifactStatus.textContent = "画像をプレビューできませんでした。";
+      }, { once: true });
       image.src = artifactUrl;
       image.alt = name;
       artifactPreview.append(image);
     } else if (extension === "md" || extension === "markdown") {
       renderMarkdown(artifactPreview, new TextDecoder().decode(bytes));
-    } else if (["txt", "csv", "tsv"].includes(extension)) {
+    } else if (extension === "csv") {
+      let csv: string;
+      try {
+        csv = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      } catch {
+        throw new Error("CSVプレビューはUTF-8に対応しています。");
+      }
+      const { rows, columns, truncated } = parseCsvPreview(csv);
+      artifactStatus.textContent = rows.length === 0 ? "CSVにデータがありません。"
+        : truncated ? "先頭200行・40列までを表示しています。" : `${rows.length} 行 × ${columns} 列`;
+      if (rows.length) {
+        const table = document.createElement("table");
+        table.className = "artifact-csv-table";
+        const header = table.createTHead().insertRow();
+        for (let i = 0; i < columns; i++) {
+          const cell = document.createElement("th");
+          cell.scope = "col";
+          cell.textContent = String(i + 1);
+          header.append(cell);
+        }
+        const body = table.createTBody();
+        for (const row of rows) {
+          const tr = body.insertRow();
+          for (let i = 0; i < columns; i++) tr.insertCell().textContent = row[i] ?? "";
+        }
+        artifactPreview.append(table);
+      }
+    } else if (["txt", "tsv"].includes(extension)) {
       const preview = document.createElement("pre");
       preview.textContent = new TextDecoder().decode(bytes);
       artifactPreview.append(preview);

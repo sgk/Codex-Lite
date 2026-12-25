@@ -5177,6 +5177,8 @@ async def test_readonly_files_api(linux_tmp_path: Path) -> None:
     (project_dir / "large.pdf").write_bytes(b"%PDF-1.7\n" + b"0" * (1024 * 1024 + 1))
     (project_dir / "report.docx").write_bytes(b"PK\x03\x04")
     (project_dir / "book.xlsx").write_bytes(b"PK\x03\x04")
+    (project_dir / "table.csv").write_bytes('\ufeff名前,備考\r\n太郎,"A,B"\r\n'.encode("utf-8"))
+    (project_dir / "invalid.csv").write_bytes(b"\xff")
 
     app = create_app(make_test_config(linux_tmp_path))
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -5194,6 +5196,10 @@ async def test_readonly_files_api(linux_tmp_path: Path) -> None:
         assert names["large.pdf"]["viewerKind"] == "pdf"
         assert names["report.docx"]["viewerKind"] == "word"
         assert names["book.xlsx"]["viewerKind"] == "excel"
+        assert names["table.csv"]["viewerKind"] == "csv"
+        csv = await client.get(f"/projects/{project_id}/files/content", params={"path": "table.csv"})
+        assert csv.status_code == 200 and csv.json()["content"] == '名前,備考\r\n太郎,"A,B"\r\n'
+        assert (await client.get(f"/projects/{project_id}/files/content", params={"path": "invalid.csv"})).status_code == 415
 
         content = await client.get(f"/projects/{project_id}/files/content", params={"path": "README.md"})
         assert content.status_code == 200

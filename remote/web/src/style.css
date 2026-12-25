@@ -14,6 +14,9 @@ header { height: 64px; display: flex; align-items: center; justify-content: spac
 .artifact-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-top: 12px; }
 #artifact-preview img { max-width: 100%; }
 #artifact-preview pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.artifact-csv-table { border-collapse: collapse; text-align: left; }
+.artifact-csv-table th, .artifact-csv-table td { border: 1px solid #d0d5dd; padding: 4px 8px; }
+.artifact-csv-table td { max-width: 420px; white-space: pre-wrap; overflow-wrap: anywhere; vertical-align: top; }
 button.artifact-link { padding: 0; color: #175cd3; background: transparent; text-decoration: underline; }
 .settings-dialog label, .settings-dialog select { display: block; width: 100%; margin: 10px 0; }
 .settings-dialog #settings-error:not(:empty) { color: #b91c1c; }

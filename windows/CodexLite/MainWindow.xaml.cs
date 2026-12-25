@@ -10330,6 +10330,12 @@ public partial class MainWindow : Window
                 FileMarkdownPreview.Markdown = content?.Content ?? "";
                 FileMarkdownPreview.Visibility = Visibility.Visible;
             }
+            else if (item.ViewerKind == "csv")
+            {
+                var content = await _client.ReadFileAsync(project.Id, item.Path);
+                if (!IsCurrentSelection()) return;
+                ShowCsvPreview(content?.Content ?? "");
+            }
             else if (item.ViewerKind == "text")
             {
                 SetFileWrapControl(enabled: true, isChecked: _wrapFileText);
@@ -10343,7 +10349,8 @@ public partial class MainWindow : Window
                 SetFileWrapControl(enabled: false, isChecked: false);
                 var imageContent = await _client.ReadImageAsync(project.Id, item.Path);
                 if (!IsCurrentSelection()) return;
-                FileImagePreview.Source = LoadImageSource(imageContent);
+                FileImagePreview.Source = LoadImageSource(imageContent)
+                    ?? throw new InvalidOperationException("画像をプレビューできませんでした。");
                 FileImagePanel.Visibility = Visibility.Visible;
             }
             else
@@ -10355,11 +10362,48 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            if (IsCurrentSelection()) StatusText.Text = $"file preview error | {ShortError(ex)}";
+            if (IsCurrentSelection())
+            {
+                FileContentBox.Text = ShortError(ex);
+                FileContentBox.Visibility = Visibility.Visible;
+                StatusText.Text = $"file preview error | {ShortError(ex)}";
+            }
         }
 
         bool IsCurrentSelection() => IsCurrentFileTree(project.Id, generation) && _currentFilePath == item.Path &&
             ReferenceEquals(FilesTree.SelectedItem, item);
+    }
+
+    private void ShowCsvPreview(string content)
+    {
+        const int maxRows = 200;
+        const int maxColumns = 40;
+        using var parser = new Microsoft.VisualBasic.FileIO.TextFieldParser(new StringReader(content))
+        {
+            HasFieldsEnclosedInQuotes = true,
+            TrimWhiteSpace = false,
+        };
+        parser.SetDelimiters(",");
+        var rows = new List<string[]>();
+        var columns = 0;
+        var truncated = false;
+        while (rows.Count < maxRows && !parser.EndOfData)
+        {
+            var fields = parser.ReadFields() ?? [];
+            truncated |= fields.Length > maxColumns;
+            rows.Add(fields.Take(maxColumns).ToArray());
+            columns = Math.Max(columns, Math.Min(fields.Length, maxColumns));
+        }
+        truncated |= !parser.EndOfData;
+        FileCsvGrid.Columns.Clear();
+        for (var col = 0; col < columns; col++)
+            FileCsvGrid.Columns.Add(new DataGridTextColumn { Header = (col + 1).ToString(),
+                Binding = new System.Windows.Data.Binding($"[{col}]"), MaxWidth = 420 });
+        FileCsvGrid.ItemsSource = rows.Select(row => Enumerable.Range(0, columns)
+            .Select(col => col < row.Length ? row[col] : "").ToArray()).ToArray();
+        FileCsvStatus.Text = rows.Count == 0 ? "CSVにデータがありません。"
+            : truncated ? "先頭200行・40列までを表示しています。" : $"{rows.Count} 行 × {columns} 列";
+        FileCsvPanel.Visibility = Visibility.Visible;
     }
 
     private void FilesTree_PreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
@@ -11093,6 +11137,9 @@ public partial class MainWindow : Window
         FileMarkdownPreview.Visibility = Visibility.Collapsed;
         FileImagePanel.Visibility = Visibility.Collapsed;
         FileImagePreview.Source = null;
+        FileCsvPanel.Visibility = Visibility.Collapsed;
+        FileCsvGrid.ItemsSource = null;
+        FileCsvGrid.Columns.Clear();
         SetFileWrapControl(enabled: false, isChecked: false);
     }
 

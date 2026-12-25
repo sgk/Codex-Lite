@@ -14,7 +14,7 @@ from .util.time import utc_now
 MAX_READ_SIZE = 1024 * 1024
 MAX_IMAGE_READ_SIZE = 20 * 1024 * 1024
 IMAGE_KINDS = {"png", "jpeg", "image"}
-PREVIEW_TEXT_KINDS = {"text", "markdown"}
+PREVIEW_TEXT_KINDS = {"text", "markdown", "csv"}
 MAX_REMOTE_DOCUMENT_SIZE = 600 * 1024
 REMOTE_DOCUMENT_SUFFIXES = {
     ".md", ".markdown", ".txt", ".csv", ".tsv", ".pdf", ".png", ".jpg", ".jpeg", ".gif",
@@ -112,7 +112,14 @@ class FileService:
             raise AppError("file_not_previewable", "This file type is not previewed as text.", 415, {"viewerKind": viewer_kind})
         if size > MAX_READ_SIZE:
             raise AppError("file_too_large", "File is too large to preview.", 413)
-        content = target.read_bytes().decode("utf-8", errors="replace")
+        data = target.read_bytes()
+        if viewer_kind == "csv":
+            try:
+                content = data.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                raise AppError("csv_encoding_unsupported", "CSVプレビューはUTF-8に対応しています。", 415) from None
+        else:
+            content = data.decode("utf-8", errors="replace")
         return {
             "path": target.relative_to(root).as_posix(),
             "kind": viewer_kind,
@@ -203,7 +210,9 @@ class FileService:
             return "pdf"
         if suffix in {".doc", ".docx"}:
             return "word"
-        if suffix in {".xls", ".xlsx", ".xlsm", ".csv"}:
+        if suffix == ".csv":
+            return "csv" if size <= MAX_READ_SIZE else "too_large"
+        if suffix in {".xls", ".xlsx", ".xlsm"}:
             return "excel"
         if suffix in {".md", ".markdown"}:
             return "markdown"

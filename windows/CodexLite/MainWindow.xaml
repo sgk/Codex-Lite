@@ -1821,6 +1821,13 @@
                                     <Image x:Name="FileImagePreview" Stretch="None"/>
                                 </ScrollViewer>
                             </Border>
+                            <DockPanel x:Name="FileCsvPanel" Visibility="Collapsed">
+                                <TextBlock x:Name="FileCsvStatus" DockPanel.Dock="Top" Margin="4" TextWrapping="Wrap"/>
+                                <DataGrid x:Name="FileCsvGrid" AutoGenerateColumns="False" IsReadOnly="True"
+                                          CanUserAddRows="False" CanUserSortColumns="False" CanUserReorderColumns="False"
+                                          HeadersVisibility="Column" EnableColumnVirtualization="True"
+                                          ClipboardCopyMode="ExcludeHeader"/>
+                            </DockPanel>
                         </Grid>
                     </Grid>
                     </Grid>
