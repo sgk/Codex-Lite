@@ -77,7 +77,7 @@ try {
     displayName: config.displayName,
     remoteEnabled: true,
     status: "online",
-    clientVersion: "0.5.0",
+    clientVersion: "0.6.0",
     heartbeatSeconds: config.heartbeatSeconds,
     lastSeenAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
