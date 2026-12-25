@@ -1074,8 +1074,14 @@ function appendConversationTimeline(
     const bubble = document.createElement("div");
     bubble.className = "message-bubble";
     const messageId = text(entry.id);
-    renderMarkdown(bubble, entry.content, entry.role === "assistant" && messageId
-      ? (artifactId) => { void openArtifact(messageId, artifactId); } : undefined);
+    const canReadArtifact = entry.role === "assistant" && messageId;
+    const context = runtimeSelectionKey();
+    const cacheKey = (artifactId: string) => JSON.stringify([context, messageId, artifactId]);
+    renderMarkdown(bubble, entry.content, canReadArtifact
+      ? (artifactId) => { void openArtifact(messageId, artifactId); } : undefined, canReadArtifact ? {
+        cached: (artifactId) => inlineArtifactImages.get(cacheKey(artifactId)),
+        load: (artifactId) => loadInlineArtifact(context, messageId, artifactId, cacheKey(artifactId)),
+      } : undefined);
     message.append(meta, bubble);
     elements.history.append(message);
   }
@@ -1288,6 +1294,34 @@ const artifactStatus = byId<HTMLElement>("artifact-status");
 const artifactPreview = byId<HTMLElement>("artifact-preview");
 const artifactOpen = byId<HTMLAnchorElement>("artifact-open");
 const artifactDownload = byId<HTMLAnchorElement>("artifact-download");
+const inlineArtifactImages = new Map<string, string>();
+const artifactImageMime: Record<string, string> = {
+  png: "image/png", jpeg: "image/jpeg", jpg: "image/jpeg", webp: "image/webp", gif: "image/gif",
+};
+let inlineArtifactSession = 0;
+
+async function loadInlineArtifact(context: string, messageId: string, artifactId: string, key: string): Promise<string> {
+  if (runtimeSelectionKey() !== context) throw new Error("チャットが切り替わりました。");
+  const cached = inlineArtifactImages.get(key);
+  if (cached) return cached;
+  const session = inlineArtifactSession;
+  const device = devices.find(({ id }) => id === elements.device.value);
+  if (!device || !deviceOnline(device)) throw new Error("PCに接続できません。");
+  const result = await createTaskAndWait("get_artifact", {
+    projectId: elements.project.value, chatId: elements.chat.value, messageId, artifactId,
+  }, 35_000);
+  const mime = artifactImageMime[text(result.name).split(".").at(-1)?.toLowerCase() ?? ""];
+  if (typeof mime !== "string" || !mime.startsWith("image/") || typeof result.dataBase64 !== "string")
+    throw new Error("プレビュー可能な画像を取得できませんでした。");
+  const src = `data:${mime};base64,${result.dataBase64}`;
+  const image = new Image();
+  image.src = src;
+  await image.decode();
+  if (session !== inlineArtifactSession) throw new Error("接続状態が変わりました。");
+  if (inlineArtifactImages.size >= 8) inlineArtifactImages.delete(inlineArtifactImages.keys().next().value!);
+  inlineArtifactImages.set(key, src);
+  return src;
+}
 let artifactUrl: string | undefined;
 let artifactRequest = 0;
 artifactDialog.addEventListener("close", () => {
@@ -1319,7 +1353,7 @@ async function openArtifact(messageId: string, artifactId: string): Promise<void
     const bytes = Uint8Array.from(atob(result.dataBase64), (character) => character.charCodeAt(0));
     const extension = name.split(".").at(-1)?.toLowerCase() ?? "";
     const mime = ({
-      png: "image/png", jpeg: "image/jpeg", jpg: "image/jpeg", webp: "image/webp", gif: "image/gif", pdf: "application/pdf",
+      ...artifactImageMime, pdf: "application/pdf",
     } as Record<string, string>)[extension];
     artifactUrl = URL.createObjectURL(new Blob([bytes], { type: mime ?? "application/octet-stream" }));
     artifactTitle.textContent = name;
@@ -1756,6 +1790,8 @@ function statusLabel(status: string): string {
 }
 
 function stopSubscriptions(): void {
+  inlineArtifactImages.clear();
+  inlineArtifactSession++;
   deviceUnsubscribe?.(); taskUnsubscribe?.();
   for (const unsubscribe of projectUnsubscribes.values()) unsubscribe();
   for (const unsubscribe of chatUnsubscribes.values()) unsubscribe();

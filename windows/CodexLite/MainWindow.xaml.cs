@@ -10757,6 +10757,12 @@ public partial class MainWindow : Window
             return;
         }
 
+        if (Uri.TryCreate(target, UriKind.Absolute, out var uri) && uri.IsFile
+            && target.StartsWith("file://", StringComparison.OrdinalIgnoreCase) && string.IsNullOrEmpty(uri.Host))
+        {
+            target = uri.AbsolutePath;
+        }
+
         if (target.Length == 0 || HasUriScheme(target))
         {
             return;

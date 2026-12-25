@@ -19,7 +19,8 @@ from .util.time import utc_now
 
 
 REMOTE_OPERATIONS = {"send_message", "create_chat", "steer_run", "cancel_run", "resolve_approval", "get_artifact"}
-_DOCUMENT_LINK_RE = re.compile(r"(?<!!)\[([^\]\r\n]+)\]\((<[^>\r\n]+>|[^()\r\n]+)\)")
+_DOCUMENT_LINK_RE = re.compile(r"(!?)\[([^\]\r\n]*)\]\((<[^>\r\n]+>|[^()\r\n]+)\)")
+_INLINE_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 _AUTHORIZATION_RE = re.compile(
     r"(?i)\bauthorization\b\s*[:=]\s*(bearer\s+)?[A-Za-z0-9._~+/=-]{6,}"
 )
@@ -201,7 +202,7 @@ class RemoteGateway:
             (chat_id,),
         )
         return "|".join([
-            "artifact-links-v2",
+            "artifact-links-v3",
             str(updated_at or ""),
             str((event_row or {}).get("event_count") or 0),
             str((event_row or {}).get("latest_event_at") or ""),
@@ -465,7 +466,8 @@ def _artifact_links(content: str, project_path: str) -> tuple[str, dict[str, Pat
     root = Path(project_path)
 
     def replace_link(match: re.Match[str]) -> str:
-        destination = match[2].strip()
+        marker, label, destination = match.groups()
+        destination = destination.strip()
         if destination.startswith("<") and destination.endswith(">"):
             destination = destination[1:-1]
         try:
@@ -479,11 +481,11 @@ def _artifact_links(content: str, project_path: str) -> tuple[str, dict[str, Pat
             if not path.is_relative_to(root):
                 return match[0]
             path = path.relative_to(root)
-        if not is_remote_document_path(path):
+        if not is_remote_document_path(path) or (marker and path.suffix.lower() not in _INLINE_IMAGE_SUFFIXES):
             return match[0]
         token = sha256(path.as_posix().encode()).hexdigest()
         references[token] = path
-        return f"[{match[1]}](codex-artifact:{token})"
+        return f"{marker}[{label}](codex-artifact:{token})"
 
     return _DOCUMENT_LINK_RE.sub(replace_link, content), references
 

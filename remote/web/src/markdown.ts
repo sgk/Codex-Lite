@@ -128,9 +128,11 @@ export function parseMarkdownInline(source: string): MarkdownInline[] {
   return nodes;
 }
 
-export function renderMarkdown(container: HTMLElement, source: string, openArtifact?: (id: string) => void): void {
+type InlineArtifacts = { cached: (id: string) => string | undefined; load: (id: string) => Promise<string> };
+
+export function renderMarkdown(container: HTMLElement, source: string, openArtifact?: (id: string) => void, inlineArtifacts?: InlineArtifacts): void {
   container.classList.add("markdown");
-  const append = (parent: HTMLElement, nodes: MarkdownInline[]) => appendInline(parent, nodes, openArtifact);
+  const append = (parent: HTMLElement, nodes: MarkdownInline[]) => appendInline(parent, nodes, openArtifact, inlineArtifacts);
   for (const block of parseMarkdown(source)) {
     if (block.type === "paragraph") {
       const paragraph = document.createElement("p"); append(paragraph, block.children); container.append(paragraph);
@@ -166,11 +168,43 @@ function parseListItem(line: string): { ordered: boolean; content: string } | un
   return ordered ? { ordered: true, content: ordered[1] } : undefined;
 }
 
-function appendInline(parent: HTMLElement, nodes: MarkdownInline[], openArtifact?: (id: string) => void): void {
+function appendInline(parent: HTMLElement, nodes: MarkdownInline[], openArtifact?: (id: string) => void, inlineArtifacts?: InlineArtifacts): void {
   for (const node of nodes) {
     if (node.type === "text") { parent.append(document.createTextNode(node.value)); continue; }
     if (node.type === "code") { const code = document.createElement("code"); code.textContent = node.value; parent.append(code); continue; }
     if (node.type === "image") {
+      const ref = /^codex-artifact:([0-9a-f]{64})$/.exec(node.src);
+      if (ref && inlineArtifacts) {
+        const id = ref[1];
+        const image = document.createElement("img");
+        image.alt = node.alt;
+        image.decoding = "async";
+        const cached = inlineArtifacts.cached(id);
+        if (cached) {
+          image.src = cached;
+          parent.append(image);
+          continue;
+        }
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "artifact-link";
+        const label = node.alt || "画像";
+        button.textContent = label + "を表示";
+        button.addEventListener("click", async () => {
+          button.disabled = true;
+          button.textContent = "画像を取得中…";
+          try {
+            image.src = await inlineArtifacts.load(id);
+            button.replaceWith(image);
+          } catch (error) {
+            button.textContent = label + "を再取得";
+            button.title = error instanceof Error ? error.message : "画像を表示できませんでした。";
+            button.disabled = false;
+          }
+        });
+        parent.append(button);
+        continue;
+      }
       const src = safeHttpUrl(node.src); if (!src) { parent.append(document.createTextNode(`![${node.alt}](${node.src})`)); continue; }
       const image = document.createElement("img"); image.src = src; image.alt = node.alt; image.loading = "lazy"; image.referrerPolicy = "no-referrer"; parent.append(image); continue;
     }
@@ -188,10 +222,10 @@ function appendInline(parent: HTMLElement, nodes: MarkdownInline[], openArtifact
     }
     const element = document.createElement(node.type === "strong" ? "strong" : node.type === "em" ? "em" : node.type === "underline" ? "u" : node.type === "delete" ? "del" : "a");
     if (node.type === "link") {
-      const href = safeHttpUrl(node.href); if (!href) { appendInline(parent, node.children, openArtifact); continue; }
+      const href = safeHttpUrl(node.href); if (!href) { appendInline(parent, node.children, openArtifact, inlineArtifacts); continue; }
       element.setAttribute("href", href); element.setAttribute("target", "_blank"); element.setAttribute("rel", "noopener noreferrer");
     }
-    appendInline(element, node.children, openArtifact); parent.append(element);
+    appendInline(element, node.children, openArtifact, inlineArtifacts); parent.append(element);
   }
 }
 

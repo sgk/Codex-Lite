@@ -1469,7 +1469,7 @@ async def test_remote_gateway_exposes_sanitized_catalog_and_idempotent_send(linu
                                 "title": "Outside",
                                 "status": "idle",
                                 "updatedAt": chat["updatedAt"],
-                                "historyRevision": f"artifact-links-v2|{chat['updatedAt']}|0||0||0",
+                                "historyRevision": f"artifact-links-v3|{chat['updatedAt']}|0||0||0",
                                 "latestMessageVersion": "",
                                 "history": [],
                                 "hasAutomation": False,
@@ -1711,9 +1711,10 @@ async def test_remote_artifact_requires_a_link_in_the_chat_and_does_not_follow_s
     outside = linux_tmp_path / "outside.md"
     outside.write_text("outside", encoding="utf-8")
     (project_dir / "alias.md").symlink_to(outside)
+    (project_dir / "diagram.png").write_bytes(b"image placeholder")
     messages = [{
         "id": "msg_report", "role": "assistant", "kind": "conclusion",
-        "content": f"[Report](<{report}:1>) [Alias](alias.md) [Outside](<{outside}>) [Hidden](.git/notes.md)",
+        "content": f"[Report](<{report}:1>) [Alias](alias.md) [Outside](<{outside}>) [Hidden](.git/notes.md) ![図](diagram.png) ![対象外](report.md)",
     }]
     app = create_app(make_test_config(linux_tmp_path))
     async def list_messages(project_id, chat_id):
@@ -1725,7 +1726,9 @@ async def test_remote_artifact_requires_a_link_in_the_chat_and_does_not_follow_s
         history = await client.get(f"/remote/v1/projects/{project['id']}/chats/{chat['id']}/history")
         content = history.json()["history"][0]["content"]
         references = re.findall(r"codex-artifact:([0-9a-f]{64})", content)
-        assert len(references) == 2
+        assert len(references) == 3
+        assert f"![図](codex-artifact:{references[2]})" in content
+        assert "![対象外](report.md)" in content
         assert str(report) not in content
         assert f"[Outside](<{outside}>)" in content
         payload = {"projectId": project["id"], "chatId": chat["id"], "messageId": "msg_report"}
@@ -1737,6 +1740,7 @@ async def test_remote_artifact_requires_a_link_in_the_chat_and_does_not_follow_s
         assert valid.status_code == 200
         assert valid.json() == {"name": "report draft.md", "dataBase64": "IyBSZXBvcnQ="}
         assert (await fetch_artifact(references[1])).status_code == 404
+        assert (await fetch_artifact(references[2])).json()["name"] == "diagram.png"
         assert (await fetch_artifact("a" * 64)).status_code == 404
         report.write_bytes(b"x" * (600 * 1024 + 1))
         assert (await fetch_artifact(references[0])).status_code == 413
