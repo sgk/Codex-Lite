@@ -56,7 +56,7 @@ public partial class MainWindow : Window
     private static readonly TimeSpan InitialHistoryLayoutSettleDelay = TimeSpan.FromMilliseconds(180);
     private static readonly TimeSpan PreparedSendTransportLifetime = TimeSpan.FromMinutes(14);
 
-    private sealed record ActiveUiRun(string RunId, string ProjectId, string ChatId, CancellationTokenSource Cancellation);
+    private sealed record ActiveUiRun(string RunId, string ProjectId, string ChatId, CancellationTokenSource Cancellation, string? Provider = null);
     private sealed class RunApprovalInbox
     {
         public long Sequence { get; set; }
@@ -580,7 +580,7 @@ public partial class MainWindow : Window
                     "run-state-mismatch-daemon-only",
                     $"chatId={LogText(daemonRun.ChatId)} runId={LogText(daemonRun.Id)} action=reconnect-stream");
                 var runCts = new CancellationTokenSource();
-                _activeRunsByChat[daemonRun.ChatId] = new ActiveUiRun(daemonRun.Id, projectId, daemonRun.ChatId, runCts);
+                _activeRunsByChat[daemonRun.ChatId] = new ActiveUiRun(daemonRun.Id, projectId, daemonRun.ChatId, runCts, daemonRun.Provider);
                 ShowRunProgressForChat(daemonRun.ChatId, "途中経過の配信へ再接続中");
                 UpdateChatRunningIndicator(daemonRun.ChatId);
                 UpdateCommandButtonState();
@@ -1178,7 +1178,7 @@ public partial class MainWindow : Window
         }
 
         var model = requestedModel ?? SelectedComposerModel();
-        if (IsSendTransportPrepared(model))
+        if (model == WindowsNativeModel || IsSendTransportPrepared(model))
         {
             return;
         }
@@ -1251,9 +1251,29 @@ public partial class MainWindow : Window
         && string.Equals(_preparedSendModel, model, StringComparison.Ordinal)
         && DateTimeOffset.UtcNow - _sendTransportPreparedAt < PreparedSendTransportLifetime;
 
-    private string SelectedComposerModel() => _selectedChat is null
-        ? SelectedModel(NewChatModelBox)
-        : SelectedModel(ChatModelBox);
+    private const string WindowsNativeModel = "windows-openai:";
+    private readonly Dictionary<(string ProjectId, string? ChatId), bool> _windowsExecutionChoices = new();
+    private bool _updatingExecutionEnvironment;
+
+    private bool WindowsExecutionSupported() => _selectedProject is { } project
+        && System.Text.RegularExpressions.Regex.IsMatch(project.Path, @"^/mnt/[a-zA-Z](?:/|$)");
+
+    private bool UsesWindowsExecution() => _selectedProject is { } project && WindowsExecutionSupported()
+        && (SelectedActiveRun()?.Provider is { } provider
+            ? provider == "windows-openai"
+            : _windowsExecutionChoices.GetValueOrDefault((project.Id, _selectedChat?.Id), true));
+
+    private string SelectedComposerModel() => UsesWindowsExecution() ? WindowsNativeModel
+        : SelectedModel(_selectedChat is null ? NewChatModelBox : ChatModelBox);
+
+    private void ExecutionEnvironment_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (_updatingExecutionEnvironment || _selectedProject is not { } project
+            || sender is not ComboBox { IsEnabled: true } box)
+            return;
+        _windowsExecutionChoices[(project.Id, _selectedChat?.Id)] = box.SelectedIndex == 1;
+        RefreshSendTransportReadiness();
+    }
 
     private void StartUiWatchdog()
     {
@@ -4084,9 +4104,11 @@ public partial class MainWindow : Window
             && hasChatComposerContent
             && !isCancellingSelectedRun
             && !externalProcessing
-            && (isViewingActiveRunChat || (!_isApplyingRuntimeSetting && CanUseProviderModel(SelectedModel(ChatModelBox))));
+            && (!UsesWindowsExecution() || _pendingAttachments.Count == 0)
+            && (isViewingActiveRunChat || (!_isApplyingRuntimeSetting && CanUseProviderModel(SelectedComposerModel())));
         var canCreateAndSend = canStartNewChat
-            && hasNewChatComposerContent && !_isApplyingRuntimeSetting && CanUseProviderModel(SelectedModel(NewChatModelBox));
+            && hasNewChatComposerContent && !_isApplyingRuntimeSetting && CanUseProviderModel(SelectedComposerModel())
+            && (!UsesWindowsExecution() || _pendingAttachments.Count == 0);
         OpenProjectExplorerButton.IsEnabled = hasProjectContext;
         OpenProjectCodeButton.IsEnabled = hasProjectContext;
         OpenFileInCodeButton.IsEnabled = hasProjectContext && _currentFilePath.Length > 0;
@@ -4100,7 +4122,9 @@ public partial class MainWindow : Window
         SendButton.IsEnabled = canSendOrSteer;
         SendButton.ToolTip = !canContinueChat
             ? "このチャットはCodex Liteから継続できません。"
-            : !isViewingActiveRunChat && !CanUseProviderModel(SelectedModel(ChatModelBox))
+            : UsesWindowsExecution() && _pendingAttachments.Count != 0
+            ? "Windows実行はテキストのみです。添付を外すか、WSLに切り替えてください。"
+            : !isViewingActiveRunChat && !CanUseProviderModel(SelectedComposerModel())
             ? "利用できるプロバイダとモデルを選択してください。"
             : !_isDaemonHttpReady
             ? "送信キューへ追加し、デーモン起動後に送信します。"
@@ -4119,7 +4143,9 @@ public partial class MainWindow : Window
         NewChatSendButton.IsEnabled = canCreateAndSend;
         NewChatSendButton.ToolTip = !canStartNewChat
             ? "プロジェクトを選択してください。"
-            : !CanUseProviderModel(SelectedModel(NewChatModelBox))
+            : UsesWindowsExecution() && _pendingAttachments.Count != 0
+            ? "Windows実行はテキストのみです。添付を外すか、WSLに切り替えてください。"
+            : !CanUseProviderModel(SelectedComposerModel())
             ? "利用できるプロバイダとモデルを選択してください。"
             : !_isDaemonHttpReady
             ? "送信キューへ追加し、デーモン起動後に送信します。"
@@ -6554,8 +6580,26 @@ public partial class MainWindow : Window
         var newChat = _newChatRuntimeSettingsLoaded && canChange && _selectedProject is not null && _selectedChat is null;
         var existingChat = _chatRuntimeSettingsLoaded && canChange && !externalProcessing && _selectedChat is { } chat
             && !IsChatRunning(chat.Id) && !_cancellingRunChatIds.Contains(chat.Id);
-        NewChatPermissionModeBox.IsEnabled = NewChatModelBox.IsEnabled = NewChatProviderBox.IsEnabled = NewChatReasoningEffortBox.IsEnabled = newChat;
-        ChatPermissionModeBox.IsEnabled = ChatModelBox.IsEnabled = ChatProviderBox.IsEnabled = ChatReasoningEffortBox.IsEnabled = existingChat;
+        var native = UsesWindowsExecution();
+        _updatingExecutionEnvironment = true;
+        try
+        {
+            foreach (var environment in new[] { NewChatEnvironmentBox, ChatEnvironmentBox })
+            {
+                ((ComboBoxItem)environment.Items[1]).IsEnabled = WindowsExecutionSupported();
+                environment.SelectedIndex = native ? 1 : 0;
+            }
+        }
+        finally { _updatingExecutionEnvironment = false; }
+        NewChatEnvironmentBox.IsEnabled = newChat;
+        ChatEnvironmentBox.IsEnabled = existingChat;
+        NewChatPermissionModeBox.IsEnabled = newChat;
+        ChatPermissionModeBox.IsEnabled = existingChat;
+        NewChatModelBox.IsEnabled = NewChatProviderBox.IsEnabled = NewChatReasoningEffortBox.IsEnabled = newChat && !native;
+        ChatModelBox.IsEnabled = ChatProviderBox.IsEnabled = ChatReasoningEffortBox.IsEnabled = existingChat && !native;
+        foreach (var box in new[] { NewChatModelBox, NewChatProviderBox, NewChatReasoningEffortBox, ChatModelBox, ChatProviderBox, ChatReasoningEffortBox })
+            if (box.Parent is StackPanel panel)
+                panel.Visibility = native ? Visibility.Collapsed : Visibility.Visible;
     }
 
     private static void PopulatePermissionModeChoices(ComboBox comboBox)
@@ -8729,7 +8773,7 @@ public partial class MainWindow : Window
 
     private bool CanAttachToComposer()
     {
-        if (_selectedProject is null || _isPreparingSend || SelectedHandoff() is not null || IsLikelyExternalProcessing())
+        if (_selectedProject is null || UsesWindowsExecution() || _isPreparingSend || SelectedHandoff() is not null || IsLikelyExternalProcessing())
         {
             return false;
         }
@@ -8836,6 +8880,7 @@ public partial class MainWindow : Window
         }
         if (startsNewChat)
         {
+            _windowsExecutionChoices[(project.Id, chat.Id)] = submission.Model == WindowsNativeModel;
             AssignNewChatQueue(project.Id, chat.Id);
         }
         AddComposerHistory(chat.Id, content);
@@ -8927,7 +8972,8 @@ public partial class MainWindow : Window
                 }
                 else
                 {
-                    _activeRunsByChat[chat.Id] = new ActiveUiRun(result.RunId, project.Id, chat.Id, runCts);
+                    _activeRunsByChat[chat.Id] = new ActiveUiRun(result.RunId, project.Id, chat.Id, runCts,
+                        submission.Model == WindowsNativeModel ? "windows-openai" : ProviderForModel(submission.Model));
                     _ = ContinueAcceptedRunAsync(result.RunId, project.Id, chat.Id, assistantMessageId, sendStartedAt, runToken);
                 }
             }
@@ -9018,6 +9064,7 @@ public partial class MainWindow : Window
         var title = TitleFromFirstInstruction(firstMessage);
         try
         {
+            var native = model == WindowsNativeModel;
             var modeSettings = SettingsForPermissionMode(SelectedPermissionMode(NewChatPermissionModeBox) ?? "ask-for-approval");
             var created = await RunActivityAsync(
                 "チャットを作成中...",
@@ -9026,9 +9073,10 @@ public partial class MainWindow : Window
                     title,
                     modeSettings.PermissionProfile,
                     modeSettings.ApprovalPolicy,
-                    model,
+                    native ? SelectedModel(NewChatModelBox) : model,
                     SelectedReasoningEffort(NewChatReasoningEffortBox),
-                    modeSettings.ApprovalsReviewer));
+                    modeSettings.ApprovalsReviewer,
+                    windowsExecution: native));
             if (created is null)
             {
                 return null;

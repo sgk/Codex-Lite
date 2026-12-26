@@ -1122,6 +1122,13 @@
                         </Grid.ColumnDefinitions>
                         <WrapPanel Grid.Column="0">
                           <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
+                            <TextBlock Text="実行環境" FontSize="11" VerticalAlignment="Center" Foreground="#666" Margin="0,0,4,0"/>
+                            <ComboBox x:Name="NewChatEnvironmentBox" Width="98" Height="24" FontSize="11" Margin="0,0,8,0" SelectionChanged="ExecutionEnvironment_Changed" AutomationProperties.Name="実行環境">
+                              <ComboBoxItem Content="WSL"/>
+                              <ComboBoxItem Content="Windows" ToolTip="OpenAIサブスク・Windows側の既定モデル（テキストのみ）"/>
+                            </ComboBox>
+                          </StackPanel>
+                          <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
                             <TextBlock Text="プロバイダ" FontSize="11" VerticalAlignment="Center" Foreground="#666" Margin="0,0,4,0"/>
                             <ComboBox x:Name="NewChatProviderBox" Width="115" Height="24" FontSize="11" Margin="0,0,8,0" SelectionChanged="ChatRuntimeSetting_Changed" AutomationProperties.Name="プロバイダ"/>
                           </StackPanel>
@@ -1579,6 +1586,13 @@
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
                             <WrapPanel Grid.Column="0">
+                              <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
+                                <TextBlock Text="実行環境" FontSize="11" VerticalAlignment="Center" Foreground="#666" Margin="0,0,4,0"/>
+                                <ComboBox x:Name="ChatEnvironmentBox" Width="98" Height="24" FontSize="11" Margin="0,0,8,0" SelectionChanged="ExecutionEnvironment_Changed" AutomationProperties.Name="実行環境">
+                                  <ComboBoxItem Content="WSL"/>
+                                  <ComboBoxItem Content="Windows" ToolTip="OpenAIサブスク・Windows側の既定モデル（テキストのみ）"/>
+                                </ComboBox>
+                              </StackPanel>
                               <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
                                 <TextBlock Text="プロバイダ" FontSize="11" VerticalAlignment="Center" Foreground="#666" Margin="0,0,4,0"/>
                                 <ComboBox x:Name="ChatProviderBox" Width="115" Height="24" FontSize="11" Margin="0,0,8,0" SelectionChanged="ChatRuntimeSetting_Changed" AutomationProperties.Name="プロバイダ"/>

@@ -279,13 +279,14 @@ public sealed class DaemonClient
 
         var daemonRunnerWslPath = WindowsPathToWslPath(daemonRunnerPath, distroName);
         var daemonRootWslPath = WindowsPathToWslPath(daemonRootPath, distroName);
-        var daemonArguments = $"CODEX_LITE_PORT=0 CODEX_LITE_DAEMON_DIR={ShellQuote(daemonRootWslPath)} bash {ShellQuote(daemonRunnerWslPath)}";
+        var nativeConfigPath = WindowsPathToWslPath(Path.Combine(appDirectory, "windows-runtime.json"), distroName);
+        var launchOptions = $"CODEX_LITE_PORT=0 CODEX_LITE_DAEMON_DIR={ShellQuote(daemonRootWslPath)} CODEX_LITE_WINDOWS_RUNTIME_CONFIG={ShellQuote(nativeConfigPath)} ";
         var command = InstallationProfile.IsIsolatedTrial
             ? "trial_home=\"$HOME/.local/share/codex-lite-native-trial/home\"; mkdir -p -- \"$trial_home\" || exit; "
                 + "exec env -i HOME=\"$trial_home\" USER=\"$USER\" PATH=\"$PATH\" WSL_INTEROP=\"$WSL_INTEROP\" WSL_DISTRO_NAME=\"$WSL_DISTRO_NAME\" "
-                + daemonArguments
+                + launchOptions + $"bash {ShellQuote(daemonRunnerWslPath)}"
             : CodexHomeExport(windowsHome)
-                + $"CODEX_LITE_PORT=0 CODEX_LITE_DAEMON_DIR={ShellQuote(daemonRootWslPath)} exec bash {ShellQuote(daemonRunnerWslPath)}";
+                + launchOptions + $"exec bash {ShellQuote(daemonRunnerWslPath)}";
         var startInfo = new ProcessStartInfo
         {
             FileName = "wsl.exe",
@@ -537,8 +538,8 @@ public sealed class DaemonClient
     public Task<ChatDto?> CreateChatAsync(string projectId, string title, CancellationToken cancellationToken = default) =>
         PostAsync<ChatDto>($"/projects/{projectId}/chats", new { title }, cancellationToken);
 
-    public Task<ChatDto?> CreateChatAsync(string projectId, string title, string permissionProfile, string approvalPolicy, string model, string reasoningEffort, string approvalsReviewer = "user", CancellationToken cancellationToken = default) =>
-        PostAsync<ChatDto>($"/projects/{projectId}/chats", new { title, permissionProfile, approvalPolicy, approvalsReviewer, model, reasoningEffort }, cancellationToken);
+    public Task<ChatDto?> CreateChatAsync(string projectId, string title, string permissionProfile, string approvalPolicy, string model, string reasoningEffort, string approvalsReviewer = "user", CancellationToken cancellationToken = default, bool windowsExecution = false) =>
+        PostAsync<ChatDto>($"/projects/{projectId}/chats", new { title, permissionProfile, approvalPolicy, approvalsReviewer, model, reasoningEffort, windowsExecution }, cancellationToken);
 
     public Task<ChatDto?> RenameChatAsync(string projectId, string chatId, string title, CancellationToken cancellationToken = default) =>
         PatchAsync<ChatDto>($"/projects/{projectId}/chats/{chatId}", new { title }, cancellationToken);

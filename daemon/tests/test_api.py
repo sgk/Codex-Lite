@@ -3223,7 +3223,8 @@ async def test_app_server_run_routes_each_run_to_selected_provider(linux_tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_windows_runtime_roundtrip_reuses_each_thread_in_one_chat(linux_tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("create_locally", [False, True])
+async def test_windows_runtime_roundtrip_reuses_each_thread_in_one_chat(linux_tmp_path: Path, monkeypatch, create_locally: bool) -> None:
     folder = linux_tmp_path / "project"
     folder.mkdir()
     cfg = make_test_config(linux_tmp_path)
@@ -3255,7 +3256,7 @@ async def test_windows_runtime_roundtrip_reuses_each_thread_in_one_chat(linux_tm
     threads = AppServerThreadService(projects, chats, messages, transcripts, pool, settings)
     runs = AppServerRunService(projects, threads, messages, pool, 1, settings, db=db)
     project = projects.create_project(str(folder))["id"]
-    chat = (await threads.create_chat(project, "Exercise"))["id"]
+    chat = (chats.create_chat(project, "Exercise") if create_locally else await threads.create_chat(project, "Exercise"))["id"]
 
     async def turn(server, model, prompt, reply):
         result = await runs.submit_message(project, chat, prompt, requested_model=model)
@@ -3282,6 +3283,8 @@ async def test_windows_runtime_roundtrip_reuses_each_thread_in_one_chat(linux_tm
             assert runs.get_run(run_id)["status"] == "succeeded"
 
     try:
+        if create_locally:
+            assert not wsl.requests
         await turn(native, "windows-openai:", "Windows one", "Native answer")
         await turn(wsl, "", "WSL two", "Linux answer")
         await turn(native, "windows-openai:", "Windows three", "Native again")

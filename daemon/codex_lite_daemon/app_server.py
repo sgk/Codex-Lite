@@ -314,9 +314,14 @@ class AppServerClient:
 
     def validate_native_launch(self) -> tuple[str, dict[str, str]]:
         try:
+            if config_path := os.environ.get("CODEX_LITE_WINDOWS_RUNTIME_CONFIG"):
+                options = json.loads(Path(config_path).read_text(encoding="utf-8"))
+                if not isinstance(options, dict) or not all(isinstance(options.get(key), str) and options[key] for key in ("executable", "codexHome")):
+                    raise ValueError("Expected executable and codexHome paths.")
+                return native_app_server_launch(options["executable"], options["codexHome"])
             return native_app_server_launch(os.environ["CODEX_LITE_WINDOWS_CODEX"], os.environ["CODEX_LITE_WINDOWS_CODEX_HOME"])
         except (OSError, KeyError, ValueError) as exc:
-            raise AppError("windows_runtime_unavailable", "Windows版Codexの実行ファイルと専用ホームを設定してください。", 409) from exc
+            raise AppError("windows_runtime_unavailable", "windows-runtime.json にWindows版Codexの実行ファイルと専用ホームを設定してください。", 409) from exc
 
     async def prepare(self) -> None:
         """Start and initialize app-server, then retain the normal idle lifecycle."""

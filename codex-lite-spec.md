@@ -159,7 +159,9 @@ OpenAI APIを含む認証経路の切替では、表示チャットIDを維持�
 
 Windowsネイティブ対応の試作は、ローカル送信APIで明示指定した場合に限り利用できる。WSLデーモンに `CODEX_LITE_WINDOWS_CODEX`（Windows版 `codex.exe`）と `CODEX_LITE_WINDOWS_CODEX_HOME`（Windows専用Codexホーム）をWindowsドライブ上のWSL絶対パスで指定する。起動時に専用ホームが実際に使われていることとChatGPTログインを確認し、WSLの認証情報を渡したり、未設定・未ログイン時に別方式へ切り替えたりしない。
 
-ローカルの `POST /send/prepare` および既存チャットへのメッセージ送信で `model: "windows-openai:"` を指定するとWindows側の既定モデルを使用する。Windows実行は同じ実体を双方で参照できる `/mnt/<drive>` 配下のプロジェクトに限る。チャットの表示IDを維持しながら、環境ごとに別の内部スレッドを再利用する。切替先へは不足している会話本文を渡すが、添付・ツール実行状態・非公開の履歴は移さない。現段階ではテキスト送信のみで、自動再開、WebからのWindows実行、実行環境のUI選択と既定環境の自動適用は未対応。接続だけの試験は `scripts/probe-windows-app-server.py` で行える。
+デスクトップの入力欄では、プロバイダより先に「実行環境」を選ぶ。Windowsドライブ上のプロジェクトはWindows、それ以外はWSLを既定とし、選択はアプリの稼働中、チャットごとに保持する。送信待ち・実行中は変更できない。Windowsでは専用のOpenAIサブスク、既定モデル・既定の思考レベルを使い、添付は扱わない。デスクトップは実行ファイルと同じフォルダーに置いた `windows-runtime.json` の `executable` と `codexHome`（いずれも `/mnt/<drive>` 形式の絶対パス）を使用し、認証情報を記入しない。ファイル未設定や未ログイン時にはWSLへ自動で切り替えない。
+
+ローカルの `POST /send/prepare` およびメッセージ送信で `model: "windows-openai:"` を指定するとWindows側の既定モデルを使用する。Windows実行は同じ実体を双方で参照できる `/mnt/<drive>` 配下のプロジェクトに限る。Windowsで新規チャットを始めるときはWSLに内部スレッドを作らない。チャットの表示IDを維持しながら、環境ごとに別の内部スレッドを再利用する。切替先へは不足している会話本文を渡すが、添付・ツール実行状態・非公開の履歴は移さない。自動再開とWebからのWindows実行は未対応。接続だけの試験は `scripts/probe-windows-app-server.py` で行える。
 
 Codex HOMEは「自動」「Windows側 `.codex`」「WSL側 `$HOME/.codex`」から選ぶ。自動ではWindowsユーザープロファイルの `.codex` が存在すればそれを優先する。変更時はデーモンを再起動し、プロジェクトツリーを読み直す。複数のHOMEを同時に統合しない。
 

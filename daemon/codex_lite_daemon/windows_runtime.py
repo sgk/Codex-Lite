@@ -13,6 +13,8 @@ WINDOWS_CODEX_MODEL_PREFIX = WINDOWS_CODEX_PROVIDER + ":"
 
 
 def native_app_server_launch(executable: str, home: str) -> tuple[str, dict[str, str]]:
+    if not Path(executable).is_absolute() or not Path(home).is_absolute():
+        raise ValueError("Windowsドライブ上のWSL絶対パスを指定してください。")
     target = Path(executable).resolve(strict=True)
     directory = Path(home).resolve(strict=True)
     windows_home = windows_working_directory(directory.as_posix())

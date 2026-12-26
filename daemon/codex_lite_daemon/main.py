@@ -43,7 +43,7 @@ from .runner.fake_runner import FakeRunner
 from .services import ChatService, MessageService, ProjectService
 from .transcript_import import TranscriptImportService
 from .usage_tracking import UsageTrackingService, run_hourly_capacity_sampler
-from .windows_runtime import WINDOWS_CODEX_PROVIDER
+from .windows_runtime import WINDOWS_CODEX_PROVIDER, windows_working_directory
 from .thread_diagnostics import thread_snapshot
 
 
@@ -393,7 +393,15 @@ def create_app(config: Config | None = None) -> Starlette:
         if model_provider_for_model(requested_settings.model) == WINDOWS_CODEX_PROVIDER:
             raise AppError("windows_runtime_unsupported", "試験中のWindows実行は、作成済みチャットへの送信ごとに明示指定してください。", 422)
         chats.record_model_reasoning_choice(requested_settings.model, requested_settings.reasoning_effort)
-        if use_app_server:
+        if body.get("windowsExecution") is True:
+            if not use_app_server:
+                raise AppError("windows_runtime_unavailable", "このデーモンの実行モードではWindows版Codexを利用できません。", 409)
+            project = projects.get_project_row(project_id)
+            if windows_working_directory(str(project["path"])) is None:
+                raise AppError("windows_workspace_unsupported", "Windows実行には /mnt/<drive> 配下のプロジェクトが必要です。", 422)
+            await app_servers.client_for_provider(WINDOWS_CODEX_PROVIDER).prepare()
+            chat = chats.create_chat(project_id, _optional_str(body, "title"), _runtime_settings_values(requested_settings))
+        elif use_app_server:
             chat = await app_threads.create_chat(project_id, _optional_str(body, "title"), requested_settings)
         else:
             chat = chats.create_chat(project_id, _optional_str(body, "title"), _runtime_settings_values(requested_settings))

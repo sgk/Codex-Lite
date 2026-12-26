@@ -121,6 +121,17 @@ make debug-build
 
 通常版を動かしたまま試験版を別置きする場合は、Windows PowerShellで `scripts/install-native-trial.ps1` を実行します。Remote Agentのビルド成果物が必要ですが、試験版にはAgentもクラウド同期設定も入れません。デスクトップの `Codex Lite Native Trial` に新規配置するだけで、どちらのアプリも終了・起動しません。試験版は専用のWindows UI状態とWSLホームを使用し、通常版の会話やログイン設定を引き継ぎません。
 
+Windows実行を使う場合は、`CodexLite.exe` の隣に `windows-runtime.json` を置きます。値は実在するファイル・専用ホームのWSL絶対パスに置き換えてください。専用ホームにはWindows版CodexでChatGPTへのログインが必要です。このJSONにはキーやトークンを書きません。
+
+```json
+{
+  "executable": "/mnt/c/path/to/codex.exe",
+  "codexHome": "/mnt/c/path/to/codex-lite-native-home"
+}
+```
+
+入力欄の「実行環境」でWSLとWindowsを切り替えられます。WindowsはWindowsドライブ上のプロジェクトでのみ選択でき、OpenAIサブスク・既定モデル・テキスト送信専用です。
+
 デプロイ時は実行用と退避2世代の計最大3世代をフォルダーごと保持し、最古の退避1世代だけを削除します。各世代には `daemon/`、`remote-agent/`、設定済みの場合は `cloud-sync.json` を含む一式と、準備時刻・クライアント版・SHA256の `deployment-info.json` を残します。自動ロールバックはせず、配置失敗はログへ明示して停止します。
 
 実行用・退避・更新準備・復旧手順は、すべて既存の `Codex Lite` フォルダー内に置き、デスクトップ直下に新たな項目を増やしません。旧来の親直下にEXEがある配置は、新方式の初回デプロイ時に内側へ移行し、ショートカットを `current/CodexLite.exe` へ更新します。
