@@ -219,12 +219,10 @@ public partial class MainWindow : Window
     private readonly Dictionary<string, PerformanceLogRateState> _performanceLogRates = new(StringComparer.Ordinal);
     private long _performanceLogLength;
     private readonly string _uiStatePath = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "CodexLite",
+        InstallationProfile.WindowsStateDirectory,
         "ui-state.json");
     private readonly string _performanceLogPath = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "CodexLite",
+        InstallationProfile.WindowsStateDirectory,
         "ui-performance.log");
     private readonly CancellationTokenSource _uiWatchdogCts = new();
     private readonly CancellationTokenSource _remoteRunWatchCts = new();
@@ -345,6 +343,8 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        if (InstallationProfile.IsIsolatedTrial)
+            Title = "Codex Lite — Native Trial";
         PreparePerformanceLog();
         InitializeChatRuntimeSettings();
         InitializeAutomationScheduleInputs();
@@ -1522,7 +1522,7 @@ public partial class MainWindow : Window
 
     private static string AttachmentDirectory()
     {
-        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CodexLite", "attachments");
+        return Path.Combine(InstallationProfile.WindowsStateDirectory, "attachments");
     }
 
     private async Task ConnectRemoteAsync(Action<string> setStatus)
@@ -3029,6 +3029,8 @@ public partial class MainWindow : Window
 
     private static string WindowsCodexHomePath()
     {
+        if (InstallationProfile.IsIsolatedTrial)
+            return Path.Combine(InstallationProfile.WindowsStateDirectory, "codex-home");
         var windowsHome = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         return string.IsNullOrWhiteSpace(windowsHome) ? "" : Path.Combine(windowsHome, ".codex");
     }

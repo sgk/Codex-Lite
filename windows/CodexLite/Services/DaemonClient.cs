@@ -265,7 +265,6 @@ public sealed class DaemonClient
             _daemonErrors.Clear();
         }
         var windowsHome = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        var codexHomeExport = CodexHomeExport(windowsHome);
         var appDirectory = AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         var daemonRunnerPath = Path.Combine(appDirectory, "run-daemon.sh");
         var daemonRootPath = Path.Combine(appDirectory, "daemon");
@@ -280,8 +279,13 @@ public sealed class DaemonClient
 
         var daemonRunnerWslPath = WindowsPathToWslPath(daemonRunnerPath, distroName);
         var daemonRootWslPath = WindowsPathToWslPath(daemonRootPath, distroName);
-        var command = codexHomeExport
-            + $"CODEX_LITE_PORT=0 CODEX_LITE_DAEMON_DIR={ShellQuote(daemonRootWslPath)} exec bash {ShellQuote(daemonRunnerWslPath)}";
+        var daemonArguments = $"CODEX_LITE_PORT=0 CODEX_LITE_DAEMON_DIR={ShellQuote(daemonRootWslPath)} bash {ShellQuote(daemonRunnerWslPath)}";
+        var command = InstallationProfile.IsIsolatedTrial
+            ? "trial_home=\"$HOME/.local/share/codex-lite-native-trial/home\"; mkdir -p -- \"$trial_home\" || exit; "
+                + "exec env -i HOME=\"$trial_home\" USER=\"$USER\" PATH=\"$PATH\" WSL_INTEROP=\"$WSL_INTEROP\" WSL_DISTRO_NAME=\"$WSL_DISTRO_NAME\" "
+                + daemonArguments
+            : CodexHomeExport(windowsHome)
+                + $"CODEX_LITE_PORT=0 CODEX_LITE_DAEMON_DIR={ShellQuote(daemonRootWslPath)} exec bash {ShellQuote(daemonRunnerWslPath)}";
         var startInfo = new ProcessStartInfo
         {
             FileName = "wsl.exe",

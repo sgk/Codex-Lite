@@ -119,6 +119,8 @@ make debug-build
 手動復旧手順: Windowsデスクトップ/Codex Lite/recovery.txt
 ```
 
+通常版を動かしたまま試験版を別置きする場合は、Windows PowerShellで `scripts/install-native-trial.ps1` を実行します。Remote Agentのビルド成果物が必要ですが、試験版にはAgentもクラウド同期設定も入れません。デスクトップの `Codex Lite Native Trial` に新規配置するだけで、どちらのアプリも終了・起動しません。試験版は専用のWindows UI状態とWSLホームを使用し、通常版の会話やログイン設定を引き継ぎません。
+
 デプロイ時は実行用と退避2世代の計最大3世代をフォルダーごと保持し、最古の退避1世代だけを削除します。各世代には `daemon/`、`remote-agent/`、設定済みの場合は `cloud-sync.json` を含む一式と、準備時刻・クライアント版・SHA256の `deployment-info.json` を残します。自動ロールバックはせず、配置失敗はログへ明示して停止します。
 
 実行用・退避・更新準備・復旧手順は、すべて既存の `Codex Lite` フォルダー内に置き、デスクトップ直下に新たな項目を増やしません。旧来の親直下にEXEがある配置は、新方式の初回デプロイ時に内側へ移行し、ショートカットを `current/CodexLite.exe` へ更新します。
