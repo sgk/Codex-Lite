@@ -1842,6 +1842,33 @@ def test_remote_attachments_accept_only_agent_temporary_directory(linux_tmp_path
 
 
 @pytest.mark.asyncio
+async def test_chat_runtime_settings_are_locked_for_queued_or_active_run(linux_tmp_path: Path) -> None:
+    folder = linux_tmp_path / "project"
+    folder.mkdir()
+    app = create_app(make_test_config(linux_tmp_path))
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            project = (await client.post("/projects", json={"path": str(folder)})).json()
+            root = f"/projects/{project['id']}/chats"
+            chat = (await client.post(root, json={"title": "Busy"})).json()
+            other = (await client.post(root, json={"title": "Independent"})).json()
+            url = f"{root}/{chat['id']}/settings"
+            db = app.state.db
+            db.execute("INSERT INTO runs (id, chat_id, status) VALUES (?, ?, 'queued')", ("busy", chat["id"]))
+            for status in ("queued", "running"):
+                db.execute("UPDATE runs SET status=? WHERE id='busy'", (status,))
+                blocked = await client.patch(url, json={"model": "gpt-5-codex", "reasoningEffort": "high"})
+                assert blocked.status_code == 409 and blocked.json()["error"]["code"] == "runtime_settings_busy"
+            assert (await client.get(url)).json()["model"] == ""
+            assert (await client.patch(f"{root}/{other['id']}/settings", json={"reasoningEffort": "high"})).status_code == 200
+            db.execute("UPDATE runs SET status='succeeded' WHERE id='busy'")
+            changed = await client.patch(url, json={"model": "gpt-5-codex", "reasoningEffort": "high"})
+            assert changed.status_code == 200 and changed.json()["model"] == "gpt-5-codex"
+    finally:
+        app.state.db.close()
+
+
+@pytest.mark.asyncio
 async def test_chat_runtime_settings_are_saved_per_chat(linux_tmp_path: Path) -> None:
     project_dir = linux_tmp_path / "project"
     project_dir.mkdir()

@@ -243,7 +243,7 @@ elements.model.addEventListener("change", () => void runtimeSettingChanged());
 elements.reasoning.addEventListener("change", () => void runtimeSettingChanged());
 elements.approvalLevel.addEventListener("change", () => void runtimeSettingChanged());
 elements.provider.addEventListener("change", () => {
-  if (runtimeApplying || runtimeSaving) return;
+  if (!canEditRuntimeSettings()) return;
   applyOpenCodeUsage(undefined, "取得中…");
   setProviderModels(elements.model.value);
   updateReasoningOptions("");
@@ -994,10 +994,7 @@ function renderConversationHeader(): void {
   elements.send.textContent = chat ? "送信" : "新規チャットを作成";
   updateComposerSendButton();
   elements.content.disabled = !project;
-  elements.model.disabled = !project;
-  elements.provider.disabled = !project || runtimeReadyKey !== runtimeSelectionKey() || runtimeSaving;
-  elements.reasoning.disabled = !project;
-  elements.approvalLevel.disabled = !project;
+  updateRuntimeSettingsControls();
   elements.attachFile.disabled = !project;
   elements.usagePanel.hidden = !project || Boolean(chat);
   const optimistic = selectedOptimisticInstructions();
@@ -1612,6 +1609,7 @@ function reconcileOptimisticTaskStatus(): void {
 }
 
 function renderRunProgress(): void {
+  updateRuntimeSettingsControls();
   const task = visibleActiveTask();
   const liveRun = selectedDesktopRun();
   const taskRun = task ? taskRunId(task.data()) : "";
@@ -1912,16 +1910,22 @@ async function refreshRuntime(force = false): Promise<void> {
     if (runtimeKey === key || !runtimeKey) elements.runtimeLoading.hidden = true;
     updateComposerSendButton();
     elements.usageRefresh.disabled = false;
-    if (runtimeKey === key && elements.project.value) {
-      elements.model.disabled = false;
-      elements.provider.disabled = false;
-      elements.reasoning.disabled = false;
-      elements.approvalLevel.disabled = false;
-    }
+    updateRuntimeSettingsControls();
   }
 }
 
 function runtimeSelectionKey(): string { return `${elements.device.value}/${elements.project.value}/${elements.chat.value}`; }
+function canEditRuntimeSettings(): boolean {
+  return Boolean(elements.project.value) && runtimeReadyKey === runtimeSelectionKey() && !runtimeApplying && !runtimeSaving
+    && elements.runtimeLoading.hidden
+    && !selectedOptimisticInstructions().some((item) => item.state === "queued" || item.state === "sending")
+    && !visibleActiveTask() && !selectedDesktopRun();
+}
+
+function updateRuntimeSettingsControls(): void {
+  const disabled = !canEditRuntimeSettings();
+  elements.provider.disabled = elements.approvalLevel.disabled = elements.model.disabled = elements.reasoning.disabled = disabled;
+}
 function setProviderModels(current: string): void {
   const provider = elements.provider.value;
   const native = provider === "opencode";
@@ -1976,7 +1980,7 @@ function updateReasoningOptions(selected = ""): void {
 }
 
 async function runtimeSettingChanged(): Promise<void> {
-  if (runtimeApplying || runtimeSaving || !elements.project.value) return;
+  if (!canEditRuntimeSettings()) return;
   if (document.activeElement === elements.model) {
     runtimeApplying = true;
     updateReasoningOptions("");
@@ -2006,10 +2010,7 @@ async function runtimeSettingChanged(): Promise<void> {
   finally {
     runtimeSaving = false;
     updateComposerSendButton();
-    elements.model.disabled = !elements.project.value;
-    elements.provider.disabled = !elements.project.value;
-    elements.reasoning.disabled = !elements.project.value;
-    elements.approvalLevel.disabled = !elements.project.value;
+    updateRuntimeSettingsControls();
   }
 }
 

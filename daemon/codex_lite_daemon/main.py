@@ -484,6 +484,12 @@ def create_app(config: Config | None = None) -> Starlette:
     async def update_chat_settings(project_id: str, chat_id: str, body: dict) -> dict:
         current = _runtime_settings_for_chat(app_settings, chats.get_chat_settings_row(project_id, chat_id))
         settings = _runtime_settings_from_body(current, body)
+        if settings != current and (
+            db.fetchone("SELECT 1 FROM runs WHERE chat_id=? AND status IN ('queued', 'running') LIMIT 1", (chat_id,))
+            or any(thread.get("chatId") == chat_id and thread.get("threadStatus") == "active"
+                   for thread in app_runs.list_untracked_threads())
+        ):
+            raise AppError("runtime_settings_busy", "送信待ちまたは実行中のチャットの設定は変更できません。", 409)
         chats.update_chat_settings(project_id, chat_id, _runtime_settings_values(settings))
         chats.record_model_reasoning_choice(settings.model, settings.reasoning_effort)
         return _settings_out(settings, _static_model_options(settings.model), chats.list_model_reasoning_history())

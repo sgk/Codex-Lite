@@ -4076,6 +4076,7 @@ public partial class MainWindow : Window
         var hasChatComposerContent = HasChatComposerContent();
         var hasNewChatComposerContent = HasNewChatComposerContent();
         var externalProcessing = IsLikelyExternalProcessing();
+        RefreshRuntimeSettingsControlState(externalProcessing);
         var canAttach = CanAttachToComposer();
         var canSendOrSteer = canContinueChat
             && hasChatComposerContent
@@ -6530,20 +6531,29 @@ public partial class MainWindow : Window
         SetChatRuntimeSettingsControlsEnabled(false);
     }
 
+    private bool _newChatRuntimeSettingsLoaded;
+    private bool _chatRuntimeSettingsLoaded;
+
     private void SetNewChatRuntimeSettingsControlsEnabled(bool enabled)
     {
-        NewChatPermissionModeBox.IsEnabled = enabled;
-        NewChatModelBox.IsEnabled = enabled;
-        NewChatProviderBox.IsEnabled = enabled;
-        NewChatReasoningEffortBox.IsEnabled = enabled;
+        _newChatRuntimeSettingsLoaded = enabled;
+        RefreshRuntimeSettingsControlState(IsLikelyExternalProcessing());
     }
 
     private void SetChatRuntimeSettingsControlsEnabled(bool enabled)
     {
-        ChatPermissionModeBox.IsEnabled = enabled;
-        ChatModelBox.IsEnabled = enabled;
-        ChatProviderBox.IsEnabled = enabled;
-        ChatReasoningEffortBox.IsEnabled = enabled;
+        _chatRuntimeSettingsLoaded = enabled;
+        RefreshRuntimeSettingsControlState(IsLikelyExternalProcessing());
+    }
+
+    private void RefreshRuntimeSettingsControlState(bool externalProcessing)
+    {
+        var canChange = !_isApplyingRuntimeSetting && !HasQueuedComposerSubmissionForCurrentContext();
+        var newChat = _newChatRuntimeSettingsLoaded && canChange && _selectedProject is not null && _selectedChat is null;
+        var existingChat = _chatRuntimeSettingsLoaded && canChange && !externalProcessing && _selectedChat is { } chat
+            && !IsChatRunning(chat.Id) && !_cancellingRunChatIds.Contains(chat.Id);
+        NewChatPermissionModeBox.IsEnabled = NewChatModelBox.IsEnabled = NewChatProviderBox.IsEnabled = NewChatReasoningEffortBox.IsEnabled = newChat;
+        ChatPermissionModeBox.IsEnabled = ChatModelBox.IsEnabled = ChatProviderBox.IsEnabled = ChatReasoningEffortBox.IsEnabled = existingChat;
     }
 
     private static void PopulatePermissionModeChoices(ComboBox comboBox)
@@ -6879,7 +6889,7 @@ public partial class MainWindow : Window
         {
             return;
         }
-        if (_isLoadingRuntimeSettings || _isApplyingRuntimeSetting || _runtimeSettings is null)
+        if (!source.IsEnabled || _isLoadingRuntimeSettings || _isApplyingRuntimeSetting || _runtimeSettings is null)
         {
             return;
         }
