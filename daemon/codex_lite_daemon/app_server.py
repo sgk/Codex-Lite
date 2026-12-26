@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from .config import Config
@@ -13,6 +14,7 @@ from .errors import AppError
 from .openai_api import OPENAI_API_PROVIDER, api_home, read_openai_api_key
 from .opencode import OPENCODE_PROVIDER, OpenCodeClient
 from .process_env import codex_process_env
+from .windows_runtime import WINDOWS_CODEX_PROVIDER, native_app_server_launch, windows_working_directory
 from .runner.codex_runner import CodexRunner
 
 
@@ -105,6 +107,11 @@ class AppServerClient:
         return response
 
     async def _request_started(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        if self.provider == WINDOWS_CODEX_PROVIDER and params is not None and "cwd" in params:
+            path = windows_working_directory(str(params["cwd"]))
+            if path is None:
+                raise AppError("windows_workspace_unsupported", "Windows実行には /mnt/<drive> 配下のプロジェクトが必要です。", 422)
+            params = params | {"cwd": path}
         assert self._process is not None
         assert self._process.stdin is not None
         request_id = self._next_id
@@ -234,9 +241,12 @@ class AppServerClient:
                 self._api_key = read_openai_api_key()
                 if not self._api_key:
                     raise AppError("openai_api_key_missing", "WSLの ~/.config/codex-lite/openai.env にOpenAI APIキーを設定してください。", 409)
-            codex = await self.codex_runner.resolve()
-            self._prepare_codex_home()
-            env = self._env()
+            if self.provider == WINDOWS_CODEX_PROVIDER:
+                codex, env = self.validate_native_launch()
+            else:
+                codex = await self.codex_runner.resolve()
+                self._prepare_codex_home()
+                env = self._env()
             self._last_env = dict(env)
             self._process = await asyncio.create_subprocess_exec(
                 *self._command_args(codex, self._desired_model_provider),
@@ -267,7 +277,24 @@ class AppServerClient:
                 raise AppError("app_server_timeout", "Codex app-server initialize timed out.", 504) from exc
             if "userAgent" not in response:
                 raise AppError("app_server_initialize_failed", "Codex app-server did not initialize.", 503)
+            if self.provider == WINDOWS_CODEX_PROVIDER:
+                home = response.get("codexHome")
+                if not isinstance(home, str) or PureWindowsPath(home) != PureWindowsPath(env["CODEX_HOME"]):
+                    await self.close()
+                    raise AppError("windows_codex_home_mismatch", "Windows版Codexが指定された専用ホームを使用していません。", 503)
             await self._write({"method": "initialized"})
+            if self.provider == WINDOWS_CODEX_PROVIDER:
+                try:
+                    account = await asyncio.wait_for(
+                        self._request_started("account/read", {"refreshToken": False}),
+                        timeout=self.REQUEST_TIMEOUT_SECONDS,
+                    )
+                    identity = account.get("account")
+                    if not isinstance(identity, dict) or identity.get("type") != "chatgpt":
+                        raise AppError("windows_codex_login_required", "Windows版Codexの専用ホームでChatGPTにログインしてください。", 409)
+                except (AppError, OSError, TimeoutError):
+                    await self.close()
+                    raise
             if self.provider == OPENAI_API_PROVIDER:
                 try:
                     login = await asyncio.wait_for(self._request_started("account/login/start", {
@@ -284,6 +311,12 @@ class AppServerClient:
                     await self.close()
                     raise AppError("openai_api_login_failed", "OpenAI APIキーで認証できませんでした。サブスクには切り替えません。", 503) from None
             self._active_model_provider = self._desired_model_provider
+
+    def validate_native_launch(self) -> tuple[str, dict[str, str]]:
+        try:
+            return native_app_server_launch(os.environ["CODEX_LITE_WINDOWS_CODEX"], os.environ["CODEX_LITE_WINDOWS_CODEX_HOME"])
+        except (OSError, KeyError, ValueError) as exc:
+            raise AppError("windows_runtime_unavailable", "Windows版Codexの実行ファイルと専用ホームを設定してください。", 409) from exc
 
     async def prepare(self) -> None:
         """Start and initialize app-server, then retain the normal idle lifecycle."""
@@ -484,6 +517,8 @@ class AppServerClient:
         return codex_process_env(self.config)
 
     def _command_args(self, codex: str, model_provider: str | None = None) -> list[str]:
+        if self.provider == WINDOWS_CODEX_PROVIDER:
+            return [codex, "-c", 'forced_login_method="chatgpt"', "app-server", "--listen", "stdio://"]
         args = [codex]
         if self.config.auto_compact_token_limit > 0:
             args.extend(
@@ -548,6 +583,7 @@ class AppServerClientPool:
             OPENAI_API_PROVIDER: AppServerClient(config, codex_runner, OPENAI_API_PROVIDER),
             DEEPSEEK_PROVIDER: AppServerClient(config, codex_runner, DEEPSEEK_PROVIDER),
             OPENCODE_PROVIDER: OpenCodeClient(config.app_data_dir / "opencode-service"),
+            WINDOWS_CODEX_PROVIDER: AppServerClient(config, codex_runner, WINDOWS_CODEX_PROVIDER),
         }
         # The OpenAI client is the default lifecycle target. DeepSeek joins
         # the shutdown set once it is actually selected.
@@ -597,7 +633,7 @@ def _link_global_agents_files(primary_home: Path, provider_home: Path) -> None:
 def _normalize_provider(provider: str | None) -> str:
     if provider is None:
         return "openai"
-    if provider not in {"openai", DEEPSEEK_PROVIDER, OPENAI_API_PROVIDER, OPENCODE_PROVIDER}:
+    if provider not in {"openai", DEEPSEEK_PROVIDER, OPENAI_API_PROVIDER, OPENCODE_PROVIDER, WINDOWS_CODEX_PROVIDER}:
         raise AppError("invalid_provider", "Unknown Codex provider.", 400)
     return provider
 

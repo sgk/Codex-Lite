@@ -3223,6 +3223,84 @@ async def test_app_server_run_routes_each_run_to_selected_provider(linux_tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_windows_runtime_roundtrip_reuses_each_thread_in_one_chat(linux_tmp_path: Path, monkeypatch) -> None:
+    folder = linux_tmp_path / "project"
+    folder.mkdir()
+    cfg = make_test_config(linux_tmp_path)
+    db = Database(cfg.database_path)
+    db.migrate()
+    projects = ProjectService(db, cfg)
+    chats = ChatService(db, projects)
+    messages = MessageService(db, chats)
+    transcripts = TranscriptImportService(cfg, projects, chats)
+    monkeypatch.setattr(app_services, "windows_working_directory", lambda _: "C:\\test")
+
+    class Server(TurnStartAppServer):
+        def __init__(self, thread_id):
+            super().__init__()
+            self.thread_id = thread_id
+
+        def validate_native_launch(self):
+            return "/mnt/c/codex.exe", {}
+
+        async def request(self, method, params, **kwargs):
+            if method == "thread/start":
+                self.requests.append((method, params))
+                return {"thread": {"id": self.thread_id}}
+            return await super().request(method, params)
+
+    wsl, native = Server("wsl-thread"), Server("windows-thread")
+    pool = SimpleNamespace(client_for_provider=lambda provider: {"openai": wsl, "windows-openai": native}[provider])
+    settings = make_runtime_settings()
+    threads = AppServerThreadService(projects, chats, messages, transcripts, pool, settings)
+    runs = AppServerRunService(projects, threads, messages, pool, 1, settings, db=db)
+    project = projects.create_project(str(folder))["id"]
+    chat = (await threads.create_chat(project, "Exercise"))["id"]
+
+    async def turn(server, model, prompt, reply):
+        result = await runs.submit_message(project, chat, prompt, requested_model=model)
+        run_id = result["runId"]
+        async with asyncio.timeout(3):
+            while runs.get_run(run_id)["status"] == "queued":
+                await asyncio.sleep(0.01)
+            assert runs.get_run(run_id)["status"] == "running"
+            if server is native:
+                with pytest.raises(AppError) as blocked:
+                    await runs.submit_followup(run_id, "Do not change the environment", requested_model="")
+                assert blocked.value.code == "run_already_active_in_chat"
+                with pytest.raises(AppError) as remote_blocked:
+                    await runs.submit_followup(run_id, "Do not steer from Web", require_explicit_api=True)
+                assert remote_blocked.value.code == "windows_runtime_unsupported"
+            common = {"threadId": server.thread_id, "turnId": "turn_1"}
+            server.subscribers[-1].put_nowait(AppServerNotification("item/completed", common | {
+                "item": {"id": run_id, "type": "agentMessage", "phase": "final_answer", "text": reply},
+            }))
+            server.subscribers[-1].put_nowait(AppServerNotification("turn/completed", {"threadId": server.thread_id,
+                "turn": {"id": "turn_1", "status": "completed"}}))
+            while runs.get_run(run_id)["status"] == "running":
+                await asyncio.sleep(0.01)
+            assert runs.get_run(run_id)["status"] == "succeeded"
+
+    try:
+        await turn(native, "windows-openai:", "Windows one", "Native answer")
+        await turn(wsl, "", "WSL two", "Linux answer")
+        await turn(native, "windows-openai:", "Windows three", "Native again")
+        assert sum(method == "thread/start" for method, _ in native.requests) == 1
+        assert sum(method == "thread/start" for method, _ in wsl.requests) == 1
+        native_turns = [params for method, params in native.requests if method == "turn/start"]
+        assert {params["threadId"] for params in native_turns} == {"windows-thread"}
+        context = native_turns[-1]["input"][0]["text"]
+        assert "WSL two" in context and "Linux answer" in context and "Windows one" not in context
+        assert not any("model" in params for method, params in native.requests if method in {"thread/start", "thread/settings/update"})
+        visible = await threads.list_messages(project, chat)
+        assert "Native again" in [row["content"] for row in visible]
+    finally:
+        await runs.close_submissions()
+        await runs.close_watchers()
+        db.close()
+
+
+@pytest.mark.asyncio
 async def test_openai_reuses_primary_thread_after_deepseek_was_mapped(linux_tmp_path: Path) -> None:
     project_dir = linux_tmp_path / "project"
     project_dir.mkdir()

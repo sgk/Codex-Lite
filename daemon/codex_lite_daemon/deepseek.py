@@ -99,8 +99,11 @@ _MODEL_CATALOG["models"].append(
 
 def model_provider_for_model(model: str) -> str:
     from .opencode import OPENCODE_PREFIX, OPENCODE_PROVIDER
+    from .windows_runtime import WINDOWS_CODEX_MODEL_PREFIX, WINDOWS_CODEX_PROVIDER
 
     value = model.strip()
+    if value.startswith(WINDOWS_CODEX_MODEL_PREFIX):
+        return WINDOWS_CODEX_PROVIDER
     if value.startswith(OPENCODE_PREFIX):
         return OPENCODE_PROVIDER
     if value.startswith(OPENAI_API_MODEL_PREFIX):

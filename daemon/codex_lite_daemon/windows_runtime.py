@@ -1,4 +1,4 @@
-"""Experimental Windows-native transport helpers; not used by production runs yet."""
+"""Transport helpers for opt-in Windows-native execution."""
 
 from __future__ import annotations
 
@@ -7,6 +7,22 @@ import json
 import os
 import re
 from pathlib import Path, PurePosixPath, PureWindowsPath
+
+WINDOWS_CODEX_PROVIDER = "windows-openai"
+WINDOWS_CODEX_MODEL_PREFIX = WINDOWS_CODEX_PROVIDER + ":"
+
+
+def native_app_server_launch(executable: str, home: str) -> tuple[str, dict[str, str]]:
+    target = Path(executable).resolve(strict=True)
+    directory = Path(home).resolve(strict=True)
+    windows_home = windows_working_directory(directory.as_posix())
+    if not target.is_file() or target.suffix.lower() != ".exe" or windows_working_directory(target.as_posix()) is None:
+        raise ValueError("Windowsドライブ上の codex.exe を明示指定してください。")
+    if not directory.is_dir() or not windows_home:
+        raise ValueError("Windowsドライブ上に専用のCodexホームを用意してください。")
+    env = {key: os.environ[key] for key in ("WSL_INTEROP", "WSL_DISTRO_NAME") if key in os.environ}
+    env.update(CODEX_HOME=windows_home, WSLENV="CODEX_HOME/w")
+    return str(target), env
 
 
 def windows_working_directory(project_path: str) -> str | None:

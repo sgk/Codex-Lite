@@ -43,6 +43,7 @@ from .runner.fake_runner import FakeRunner
 from .services import ChatService, MessageService, ProjectService
 from .transcript_import import TranscriptImportService
 from .usage_tracking import UsageTrackingService, run_hourly_capacity_sampler
+from .windows_runtime import WINDOWS_CODEX_PROVIDER
 from .thread_diagnostics import thread_snapshot
 
 
@@ -258,7 +259,9 @@ def create_app(config: Config | None = None) -> Starlette:
             raise AppError("provider_model_required", "選択したプロバイダのモデルを選んでください。", 422)
         if use_app_server:
             await app_servers.client_for_provider(provider).prepare()
-        elif provider == OPENCODE_PROVIDER:
+        elif provider in {OPENCODE_PROVIDER, WINDOWS_CODEX_PROVIDER}:
+            if provider == WINDOWS_CODEX_PROVIDER:
+                raise AppError("windows_runtime_unavailable", "このデーモンの実行モードではWindows版Codexを利用できません。", 409)
             raise AppError("opencode_unavailable", "このデーモンの実行モードではOpenCodeを利用できません。", 409)
         return {"ready": True, "provider": provider}
 
@@ -299,6 +302,8 @@ def create_app(config: Config | None = None) -> Starlette:
         requested_model: str | None = None
         if "model" in body:
             requested_model = _normalized_model(str(body.get("model") or ""))
+            if model_provider_for_model(requested_model) == WINDOWS_CODEX_PROVIDER:
+                raise AppError("windows_runtime_unsupported", "試験中のWindows実行は送信ごとに明示指定してください。", 422)
         if "permissionProfile" in body:
             app_settings.permission_profile = _normalized_permission_profile(str(body.get("permissionProfile") or ""))
         if "approvalPolicy" in body:
@@ -385,6 +390,8 @@ def create_app(config: Config | None = None) -> Starlette:
     @post("/projects/{project_id}/chats")
     async def create_chat(project_id: str, body: dict) -> dict:
         requested_settings = _runtime_settings_from_body(app_settings, body)
+        if model_provider_for_model(requested_settings.model) == WINDOWS_CODEX_PROVIDER:
+            raise AppError("windows_runtime_unsupported", "試験中のWindows実行は、作成済みチャットへの送信ごとに明示指定してください。", 422)
         chats.record_model_reasoning_choice(requested_settings.model, requested_settings.reasoning_effort)
         if use_app_server:
             chat = await app_threads.create_chat(project_id, _optional_str(body, "title"), requested_settings)
@@ -484,6 +491,8 @@ def create_app(config: Config | None = None) -> Starlette:
     async def update_chat_settings(project_id: str, chat_id: str, body: dict) -> dict:
         current = _runtime_settings_for_chat(app_settings, chats.get_chat_settings_row(project_id, chat_id))
         settings = _runtime_settings_from_body(current, body)
+        if model_provider_for_model(settings.model) == WINDOWS_CODEX_PROVIDER:
+            raise AppError("windows_runtime_unsupported", "試験中のWindows実行は送信ごとに明示指定してください。", 422)
         if settings != current and (
             db.fetchone("SELECT 1 FROM runs WHERE chat_id=? AND status IN ('queued', 'running') LIMIT 1", (chat_id,))
             or any(thread.get("chatId") == chat_id and thread.get("threadStatus") == "active"
@@ -579,7 +588,10 @@ def create_app(config: Config | None = None) -> Starlette:
             else:
                 result = await app_runs.submit_message(project_id, chat_id, content, _attachments(body), _optional_str(body, "requestId"), requested_model=requested_model)
         else:
-            if model_provider_for_model(requested_model if requested_model is not None else app_threads.settings_for_chat(project_id, chat_id).model) == OPENCODE_PROVIDER:
+            provider = model_provider_for_model(requested_model if requested_model is not None else app_threads.settings_for_chat(project_id, chat_id).model)
+            if provider == WINDOWS_CODEX_PROVIDER:
+                raise AppError("windows_runtime_unavailable", "このデーモンの実行モードではWindows版Codexを利用できません。", 409)
+            if provider == OPENCODE_PROVIDER:
                 raise AppError("opencode_unavailable", "このデーモンの実行モードではOpenCodeを利用できません。", 409)
             result = runs.start_message_run(project_id, chat_id, content)
         return result
@@ -684,6 +696,8 @@ def create_app(config: Config | None = None) -> Starlette:
                 if use_app_server:
                     source = db.fetchone("SELECT provider, accepted_model, thread_id, turn_id FROM runs WHERE id = ?", (source_run_id,)) or {}
                     accepted_model = source.get("accepted_model")
+                    if source.get("provider") == WINDOWS_CODEX_PROVIDER or model_provider_for_model(accepted_model or "") == WINDOWS_CODEX_PROVIDER:
+                        raise AppError("windows_runtime_unsupported", "Windows実行の試作では自動再開しません。", 409)
                     if source.get("provider") == OPENCODE_PROVIDER or model_provider_for_model(accepted_model or "") == OPENCODE_PROVIDER:
                         if model_provider_for_model(accepted_model or "") != OPENCODE_PROVIDER:
                             raise AppError("resume_provider_unknown", "OpenCodeの元のモデルを確認できないため自動再開しません。", 409)

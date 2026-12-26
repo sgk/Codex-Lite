@@ -32,11 +32,12 @@ from .run_service import EventHub
 from .services import ChatService, MessageService, ProjectService
 from .transcript_import import JSONL_HISTORY_PROVIDERS, TranscriptImportService
 from .usage_tracking import UsageTrackingService
+from .windows_runtime import WINDOWS_CODEX_PROVIDER, WINDOWS_CODEX_MODEL_PREFIX, windows_working_directory
 from .util.ids import new_id
 from .util.time import utc_now
 
 
-EXACT_HISTORY_PROVIDERS = {OPENAI_API_PROVIDER, OPENCODE_PROVIDER}
+EXACT_HISTORY_PROVIDERS = {OPENAI_API_PROVIDER, OPENCODE_PROVIDER, WINDOWS_CODEX_PROVIDER}
 REASONING_PROGRESS_BATCH_SECONDS = 0.15
 REASONING_PROGRESS_MAX_BATCH_CHARS = 4096
 CANCEL_IDLE_WAIT_SECONDS = 15.0
@@ -145,7 +146,7 @@ class AppServerThreadService:
         _validate_api_model(runtime_settings.model)
         app_server = _app_server_for_provider(self.app_server, provider)
         start_params: dict[str, Any] = {"cwd": project["path"]}
-        if runtime_settings.model:
+        if codex_model(runtime_settings.model):
             start_params["model"] = codex_model(runtime_settings.model)
             if provider == DEEPSEEK_PROVIDER:
                 start_params["modelProvider"] = provider
@@ -405,7 +406,7 @@ class AppServerThreadService:
         files = []
         counted = set()
         for provider, thread_id, saved_path in sources:
-            if provider == OPENCODE_PROVIDER:
+            if provider in {OPENCODE_PROVIDER, WINDOWS_CODEX_PROVIDER}:
                 continue
             internal = provider != "openai"
             path = self.transcripts.find_transcript_path(
@@ -712,7 +713,7 @@ class AppServerThreadService:
             return self.history.page(chat_id, max(1, min(limit, 500)), before_id)
 
     def _resolve_transcript_path(self, project_id: str, project_path: str, chat_id: str, session_id: str, transcript_path: Any, provider: str) -> Path | None:
-        if provider == OPENCODE_PROVIDER:
+        if provider in {OPENCODE_PROVIDER, WINDOWS_CODEX_PROVIDER}:
             return None
         saved_path = str(transcript_path) if transcript_path else None
         include_internal = provider != "openai"
@@ -783,7 +784,7 @@ class AppServerThreadService:
         *, handoff_staging: bool = False,
     ) -> str:
         start_params: dict[str, Any] = {"cwd": project_path}
-        if settings.model:
+        if codex_model(settings.model):
             start_params["model"] = codex_model(settings.model)
             if provider == DEEPSEEK_PROVIDER:
                 start_params["modelProvider"] = provider
@@ -977,6 +978,11 @@ def _app_server_for_provider(app_server: Any, provider: str) -> Any:
 
 
 def _validate_api_model(model: str) -> None:
+    if model.startswith(WINDOWS_CODEX_MODEL_PREFIX):
+        native_model = codex_model(model)
+        if native_model and not OPENCODE_MODEL_ID.fullmatch(native_model):
+            raise AppError("invalid_model", "Windows版Codexのモデル指定が無効です。", 422)
+        return
     if model in {"openai:select", "openai-api:", "deepseek-", OPENCODE_PREFIX}:
         raise AppError("provider_model_required", "選択したプロバイダのモデルを選んでください。", 422)
     if model.startswith(OPENCODE_PREFIX):
@@ -1265,6 +1271,13 @@ class AppServerRunService:
         if requested_model is not None and requested_model != settings.model:
             settings = replace(settings, model=requested_model, reasoning_effort="")
         _validate_api_model(settings.model)
+        if model_provider_for_model(settings.model) == WINDOWS_CODEX_PROVIDER:
+            if windows_working_directory(str(project["path"])) is None:
+                raise AppError("windows_workspace_unsupported", "Windows実行には /mnt/<drive> 配下のプロジェクトが必要です。", 422)
+            if attachments or handoff_preview or handoff_confirmation is not None:
+                raise AppError("windows_runtime_unsupported", "Windows実行の試作ではテキストのみ送信できます。", 422)
+            # Check installation before persisting a run or a user message.
+            _app_server_for_provider(self.app_server, WINDOWS_CODEX_PROVIDER).validate_native_launch()
         if (handoff_preview or handoff_confirmation is not None) and model_provider_for_model(settings.model) == OPENCODE_PROVIDER:
             raise AppError("opencode_handoff_not_supported", "OpenCodeでは履歴の置き換えを実行しません。通常送信で会話を引き継げます。", 409)
         run_id = new_id("run")
@@ -1572,7 +1585,7 @@ class AppServerRunService:
             # turn can produce one JSON line hundreds of MiB long and kill
             # only the stdout reader while leaving Codex itself alive.
             resume_params: dict[str, Any] = {"threadId": thread_id, "excludeTurns": True}
-            if settings.model:
+            if codex_model(settings.model):
                 resume_params["model"] = codex_model(settings.model)
                 provider = model_provider_for_model(settings.model)
                 if provider == DEEPSEEK_PROVIDER:
@@ -1936,6 +1949,12 @@ class AppServerRunService:
             if recovered is not None:
                 return recovered | {"runId": run_id}
         if previous["status"] == "running":
+            if live := self.runs.get(run_id):
+                explicit_provider = model_provider_for_model(requested_model) if requested_model is not None else None
+                if require_explicit_api and live.provider == WINDOWS_CODEX_PROVIDER:
+                    raise AppError("windows_runtime_unsupported", "Windows実行の試作への追加指示はローカル送信専用です。", 422)
+                if explicit_provider is not None and explicit_provider != live.provider and WINDOWS_CODEX_PROVIDER in {explicit_provider, live.provider}:
+                    raise AppError("run_already_active_in_chat", "実行中は実行環境を切り替えられません。", 409)
             result = await self._steer_run_reserved(run_id, content, attachments, request_id)
             return result | {"runId": run_id}
         if previous["status"] not in {"succeeded", "failed", "cancelled"}:
@@ -1970,6 +1989,8 @@ class AppServerRunService:
                 return recovered
         if run.status != "running":
             raise AppError("steer_run_finished", "Run has already finished.", 409)
+        if run.provider == WINDOWS_CODEX_PROVIDER and attachments:
+            raise AppError("windows_runtime_unsupported", "Windows実行の試作ではテキストのみ送信できます。", 422)
         if run.handoff is not None or run.handoff_preview:
             raise AppError("handoff_in_progress", "引き継ぎの処理が終わってから指示を送ってください。", 409)
         if run.overload_retry_waiting:
@@ -3306,7 +3327,7 @@ async def _apply_codex_lite_thread_settings(app_server: AppServerClient, thread_
         "approvalsReviewer": settings.approvals_reviewer,
         "permissions": settings.permission_profile,
     }
-    if settings.model:
+    if codex_model(settings.model).removeprefix(OPENCODE_PREFIX):
         params["model"] = codex_model(settings.model).removeprefix(OPENCODE_PREFIX)
     if settings.reasoning_effort:
         params["effort"] = settings.reasoning_effort
