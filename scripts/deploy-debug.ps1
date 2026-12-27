@@ -125,32 +125,32 @@ function Get-InstalledDeploymentDirectory {
     return $current
 }
 
+function Get-InstalledCodexLiteProcesses {
+    param([string]$InstalledDirectory, [object[]]$Snapshot)
+    $path = Join-Path $InstalledDirectory "CodexLite.exe"
+    return @($Snapshot | Where-Object { $_.Name -eq "CodexLite.exe" -and $_.ExecutablePath -eq $path })
+}
+
 function Stop-UnprotectedCodexLite {
-    param([int[]]$ProtectedIds)
+    param([int[]]$ProtectedIds, [string]$InstalledDirectory)
 
     $protected = @{}
     foreach ($protectedId in $ProtectedIds) {
         $protected[$protectedId] = $true
     }
-    $candidates = @(
-        Get-CimInstance Win32_Process |
-            Where-Object {
-                $_.Name -eq "CodexLite.exe" -or
-                ($_.Name -eq "dotnet.exe" -and $_.CommandLine -match '(?i)(^|[\\/"\s])CodexLite\.dll(?:["\s]|$)')
-            }
-    )
+    $candidates = @(Get-InstalledCodexLiteProcesses $InstalledDirectory @(Get-CimInstance Win32_Process))
+    foreach ($candidate in $candidates) {
+        if ($protected.ContainsKey([int]$candidate.ProcessId)) {
+            throw "The installed Codex Lite is in the launcher's parent process chain. It was not stopped."
+        }
+    }
     foreach ($candidate in $candidates) {
         $candidatePid = [int]$candidate.ProcessId
-        if ($protected.ContainsKey($candidatePid)) {
-            Write-Host "request graceful self-stop for Codex Lite PID $candidatePid because it is in the build command's parent process chain"
-            Request-CodexLiteShutdown -ProcessId $candidatePid
-            Wait-CodexLiteExit -ProcessId $candidatePid
-            continue
-        }
         $process = Get-Process -Id $candidatePid -ErrorAction SilentlyContinue
         if ($null -eq $process) {
             continue
         }
+        if ($process.Path -ne (Join-Path $InstalledDirectory "CodexLite.exe")) { continue }
         Write-Host "request graceful stop for Codex Lite PID $candidatePid"
         if (-not $process.CloseMainWindow()) {
             throw "Codex Lite PID $candidatePid did not accept a graceful stop request."
@@ -161,53 +161,15 @@ function Stop-UnprotectedCodexLite {
     }
 }
 
-function Request-CodexLiteShutdown {
-    param([int]$ProcessId)
-
-    $pipe = [System.IO.Pipes.NamedPipeClientStream]::new(".", "CodexLite-Deploy-Control", [System.IO.Pipes.PipeDirection]::Out, [System.IO.Pipes.PipeOptions]::Asynchronous)
-    try {
-        $pipe.Connect(3000)
-        # Send one complete frame. StreamWriter.AutoFlush plus Dispose can
-        # flush again after the server has read the command and closed its
-        # pipe, incorrectly reporting a broken pipe for accepted shutdowns.
-        $commandBytes = [System.Text.Encoding]::UTF8.GetBytes("restart-for-deploy`n")
-        $pipe.Write($commandBytes, 0, $commandBytes.Length)
-        Write-Host "requested graceful self-stop for Codex Lite PID $ProcessId"
-    }
-    catch {
-        throw "Codex Lite PID $ProcessId is in the build process chain, but its deploy control pipe was unavailable: $($_.Exception.Message)"
-    }
-    finally {
-        $pipe.Dispose()
-    }
-}
-
-function Wait-CodexLiteExit {
-    param([int]$ProcessId)
-
-    # Shutdown serializes with daemon initialization (up to 180 seconds).
-    # Allow that operation to finish without killing the parent process tree.
-    $deadline = [DateTime]::UtcNow.AddSeconds(240)
-    while ([DateTime]::UtcNow -lt $deadline) {
-        if ($null -eq (Get-Process -Id $ProcessId -ErrorAction SilentlyContinue)) {
-            Write-Host "Codex Lite PID $ProcessId exited gracefully"
-            return
-        }
-        Start-Sleep -Milliseconds 250
-    }
-    throw "Codex Lite PID $ProcessId did not exit after its graceful deploy request."
-}
-
 function Get-CodexLiteWslChildren {
+    param([string]$InstalledDirectory)
     # wslhost can retain the inherited Windows working directory after the
     # client window closes. Observe only this app's descendants, never stop
     # unrelated WSL sessions or restart the distribution.
     $snapshot = @(Get-CimInstance Win32_Process)
     $owners = @{}
-    foreach ($item in $snapshot) {
-        if ($item.Name -eq "CodexLite.exe") {
-            $owners[[int]$item.ProcessId] = $item.CreationDate
-        }
+    foreach ($item in (Get-InstalledCodexLiteProcesses $InstalledDirectory $snapshot)) {
+        $owners[[int]$item.ProcessId] = $item.CreationDate
     }
     do {
         $changed = $false
@@ -247,51 +209,14 @@ function Wait-CodexLiteWslChildrenExit {
     throw "Codex Lite WSL children still own the deployment directory after 60 seconds: $($remaining.ProcessId -join ',')"
 }
 
-function Stop-RemainingLocalDaemon {
+function Wait-LocalDaemonExit {
     param([string]$EndpointPath)
-
-    if (-not (Test-Path -LiteralPath $EndpointPath -PathType Leaf)) {
-        return
-    }
-    try {
-        $endpointJson = Get-Content -LiteralPath $EndpointPath -Raw
-    }
-    catch [System.Management.Automation.ItemNotFoundException], [System.IO.FileNotFoundException] {
-        # Normal shutdown can remove the endpoint after Test-Path succeeds.
-        # There is then no remaining daemon to stop; other I/O errors must fail.
-        Write-Host "local daemon endpoint disappeared during graceful shutdown"
-        return
-    }
-    if ([string]::IsNullOrWhiteSpace($endpointJson)) {
-        return
-    }
-
-    $endpoint = $endpointJson | ConvertFrom-Json
-    if ($null -eq $endpoint.port) {
-        throw "The Codex Lite daemon endpoint did not contain a port."
-    }
-
-    $shutdownUri = "http://127.0.0.1:$($endpoint.port)/shutdown"
-    $curl = Join-Path $env:SystemRoot "System32\curl.exe"
-    & $curl --silent --output NUL --max-time 5 --request POST --header "Content-Type: application/json" --data "{}" $shutdownUri
-    $shutdownResponseReceived = $LASTEXITCODE -eq 0
-    if ($shutdownResponseReceived) {
-        Write-Host "requested shutdown of the remaining local daemon"
-    }
-
-    $deadline = [DateTime]::UtcNow.AddSeconds(15)
-    while ([DateTime]::UtcNow -lt $deadline) {
-        if (-not (Test-Path -LiteralPath $EndpointPath -PathType Leaf)) {
-            Write-Host "remaining local daemon exited"
-            return
-        }
+    $deadline = [DateTime]::UtcNow.AddSeconds(30)
+    do {
+        if (-not (Test-Path -LiteralPath $EndpointPath -PathType Leaf)) { return }
         Start-Sleep -Milliseconds 250
-    }
-    if (-not $shutdownResponseReceived) {
-        Write-Host "daemon closed the shutdown connection before replying; continuing with directory activation"
-        return
-    }
-    throw "The remaining Codex Lite daemon did not exit within 15 seconds."
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "The installed daemon still has a client lease. No shared daemon was stopped and current was not replaced."
 }
 
 if (-not (Test-Path -LiteralPath (Join-Path $BuildDirectory "CodexLite.dll") -PathType Leaf)) {
@@ -329,6 +254,14 @@ if ((Test-Path -LiteralPath $installedCloudConfig -PathType Leaf) -and
     Copy-Item -LiteralPath $installedCloudConfig -Destination $stagedCloudConfig
     Write-Host "preserved installed cloud-sync.json"
 }
+foreach ($name in @("windows-runtime.json", "windows-only-runtime.json")) {
+    $installedConfig = Join-Path $installedDirectory $name
+    if ((Test-Path -LiteralPath $installedConfig -PathType Leaf) -and
+        -not (Test-Path -LiteralPath (Join-Path $nextDirectory $name))) {
+        Copy-Item -LiteralPath $installedConfig -Destination (Join-Path $nextDirectory $name)
+        Write-Host "preserved installed $name"
+    }
+}
 Write-Host "staged $BuildDirectory -> $nextDirectory"
 $deploymentInfo = [ordered]@{
     preparedAtUtc = [DateTime]::UtcNow.ToString("o")
@@ -342,9 +275,9 @@ $protectedIds = @(
     $ProtectedProcessIds.Split(",", [System.StringSplitOptions]::RemoveEmptyEntries) |
         ForEach-Object { [int]$_ }
 )
-$wslChildren = @(Get-CodexLiteWslChildren)
-Stop-UnprotectedCodexLite -ProtectedIds $protectedIds
-Stop-RemainingLocalDaemon -EndpointPath $DaemonEndpointPath
+$wslChildren = @(Get-CodexLiteWslChildren -InstalledDirectory $installedDirectory)
+Stop-UnprotectedCodexLite -ProtectedIds $protectedIds -InstalledDirectory $installedDirectory
+Wait-LocalDaemonExit -EndpointPath $DaemonEndpointPath
 Wait-CodexLiteWslChildrenExit -Children $wslChildren
 
 Activate-StagedDeployment -RuntimeDirectory $installationDirectory

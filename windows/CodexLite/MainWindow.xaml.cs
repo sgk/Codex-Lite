@@ -1275,7 +1275,8 @@ public partial class MainWindow : Window
     private static string WindowsChoiceFromRunModel(string model) => IsWindowsApiModel(model) ? model : model[WindowsNativeModel.Length..];
 
     private static bool DefaultsToWindowsExecution(ProjectDto project) =>
-        System.Text.RegularExpressions.Regex.IsMatch(project.Path, @"^/mnt/[a-zA-Z](?:/|$)");
+        File.Exists(Path.Combine(AppContext.BaseDirectory, "windows-runtime.json"))
+        && System.Text.RegularExpressions.Regex.IsMatch(project.Path, @"^/mnt/[a-zA-Z](?:/|$)");
 
     private bool UsesWindowsExecution() => InstallationProfile.IsWindowsOnly || (_selectedProject is { } project
         && (SelectedActiveRun()?.Provider is { } provider
