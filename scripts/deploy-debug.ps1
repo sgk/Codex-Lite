@@ -131,6 +131,40 @@ function Get-InstalledCodexLiteProcesses {
     return @($Snapshot | Where-Object { $_.Name -eq "CodexLite.exe" -and $_.ExecutablePath -eq $path })
 }
 
+function Request-InstalledCodexLiteSelfStop {
+    param([System.Diagnostics.Process]$Process, [string]$PipeName = "CodexLite-Deploy-Control")
+
+    if (-not ("CodexLite.DeploymentPipe" -as [type])) {
+        Write-Verbose "Loading the Windows deployment pipe identity API."
+        Add-Type -Namespace CodexLite -Name DeploymentPipe -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+[return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+public static extern bool GetNamedPipeServerProcessId(Microsoft.Win32.SafeHandles.SafePipeHandle pipe, out uint processId);
+'@
+    }
+    $pipe = [System.IO.Pipes.NamedPipeClientStream]::new(".", $PipeName, [System.IO.Pipes.PipeDirection]::Out, [System.IO.Pipes.PipeOptions]::Asynchronous)
+    try {
+        Write-Verbose "Connecting to the deployment pipe."
+        $pipe.Connect(3000)
+        Write-Verbose "Checking the deployment pipe process ID."
+        [uint32]$serverProcessId = 0
+        if (-not [CodexLite.DeploymentPipe]::GetNamedPipeServerProcessId($pipe.SafePipeHandle, [ref]$serverProcessId)) {
+            $nativeError = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+            throw "Could not verify the deployment pipe server PID (Win32 error $nativeError)."
+        }
+        if ($serverProcessId -ne $Process.Id -or $Process.HasExited) {
+            throw "Deployment pipe belongs to PID $serverProcessId, not the live installed client PID $($Process.Id). No shutdown request was sent."
+        }
+        Write-Verbose "Deployment pipe verified for PID $serverProcessId."
+        $commandBytes = [System.Text.Encoding]::UTF8.GetBytes("restart-for-deploy`n")
+        $pipe.Write($commandBytes, 0, $commandBytes.Length)
+        Write-Host "requested graceful self-stop for installed Codex Lite PID $($Process.Id)"
+    }
+    finally {
+        $pipe.Dispose()
+    }
+}
+
 function Stop-UnprotectedCodexLite {
     param([int[]]$ProtectedIds, [string]$InstalledDirectory)
 
@@ -140,17 +174,19 @@ function Stop-UnprotectedCodexLite {
     }
     $candidates = @(Get-InstalledCodexLiteProcesses $InstalledDirectory @(Get-CimInstance Win32_Process))
     foreach ($candidate in $candidates) {
-        if ($protected.ContainsKey([int]$candidate.ProcessId)) {
-            throw "The installed Codex Lite is in the launcher's parent process chain. It was not stopped."
-        }
-    }
-    foreach ($candidate in $candidates) {
         $candidatePid = [int]$candidate.ProcessId
         $process = Get-Process -Id $candidatePid -ErrorAction SilentlyContinue
         if ($null -eq $process) {
             continue
         }
         if ($process.Path -ne (Join-Path $InstalledDirectory "CodexLite.exe")) { continue }
+        if ($protected.ContainsKey($candidatePid)) {
+            Request-InstalledCodexLiteSelfStop -Process $process
+            if (-not $process.WaitForExit(240000)) {
+                throw "Installed Codex Lite PID $candidatePid did not exit after its graceful self-stop request."
+            }
+            continue
+        }
         Write-Host "request graceful stop for Codex Lite PID $candidatePid"
         if (-not $process.CloseMainWindow()) {
             throw "Codex Lite PID $candidatePid did not accept a graceful stop request."

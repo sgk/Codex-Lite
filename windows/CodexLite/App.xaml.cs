@@ -31,7 +31,7 @@ public partial class App : System.Windows.Application
             RegisterOAuthProtocol();
             _ = ListenForOAuthCallbacksAsync();
         }
-        _ = ListenForDeployCommandsAsync();
+        if (!InstallationProfile.IsIsolatedTrial) _ = ListenForDeployCommandsAsync();
         var redirectScheme = RemoteSyncFeature.IsEnabled ? GoogleOAuthClient.TryGetRedirectScheme() : null;
         var callback = redirectScheme is null
             ? null
