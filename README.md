@@ -132,7 +132,7 @@ Windows実行を使う場合は、`CodexLite.exe` の隣に `windows-runtime.jso
 }
 ```
 
-入力欄の「実行環境」でWSLとWindowsを切り替えられます。既定値はプロジェクトの保存先に合わせますが、WSL内のプロジェクトでもWindowsを選べます。その場合は `\\wsl.localhost\<ディストリビューション名>\…` 経由で同じフォルダーを使用します。WindowsはOpenAIサブスクのテキスト送信に対応し、モデルと思考レベルはWindows版Codexが返す候補から選びます。他のプロバイダはWindows未対応と表示し、WSLへの自動切替は行いません。
+入力欄の「実行環境」でWSLとWindowsを切り替えられます。既定値はプロジェクトの保存先に合わせますが、WSL内のプロジェクトでもWindowsを選べます。その場合は `\\wsl.localhost\<ディストリビューション名>\…` 経由で同じフォルダーを使用します。WindowsはOpenAIサブスクのテキスト送信に対応し、モデルと思考レベルはWindows版Codexが返す候補から選びます。他のプロバイダはグレー表示とし、WSLへの自動切替は行いません。
 
 WSL版Codexをnvmなどでインストールしていて試験版が見つけられない場合は、試験版の専用ホーム（`~/.local/share/codex-lite-native-trial/home`）内の `.config/codex-lite/config.toml` に `codex_path = "/絶対パス/bin/codex"` を設定します。通常のWSLホームから認証情報はコピーしません。
 

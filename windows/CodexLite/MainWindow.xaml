@@ -1131,11 +1131,11 @@
                           <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
                             <TextBlock Text="プロバイダ" FontSize="11" VerticalAlignment="Center" Foreground="#666" Margin="0,0,4,0"/>
                             <ComboBox x:Name="NewChatProviderBox" Width="115" Height="24" FontSize="11" Margin="0,0,8,0" SelectionChanged="ChatRuntimeSetting_Changed" AutomationProperties.Name="プロバイダ"/>
-                            <ComboBox x:Name="NewChatWindowsProviderBox" Width="155" Height="24" FontSize="11" Margin="0,0,8,0" Visibility="Collapsed" SelectedIndex="0" AutomationProperties.Name="プロバイダ">
+                            <ComboBox x:Name="NewChatWindowsProviderBox" Width="115" Height="24" FontSize="11" Margin="0,0,8,0" Visibility="Collapsed" SelectedIndex="0" AutomationProperties.Name="プロバイダ">
                               <ComboBoxItem Content="OpenAIサブスク"/>
-                              <ComboBoxItem Content="OpenAI API（Windows未対応）" IsEnabled="False"/>
-                              <ComboBoxItem Content="DeepSeek API（Windows未対応）" IsEnabled="False"/>
-                              <ComboBoxItem Content="OpenCode（Windows未対応）" IsEnabled="False"/>
+                              <ComboBoxItem Content="OpenAI API" IsEnabled="False"/>
+                              <ComboBoxItem Content="DeepSeek API" IsEnabled="False"/>
+                              <ComboBoxItem Content="OpenCode" IsEnabled="False"/>
                             </ComboBox>
                           </StackPanel>
                           <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
@@ -1604,11 +1604,11 @@
                               <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
                                 <TextBlock Text="プロバイダ" FontSize="11" VerticalAlignment="Center" Foreground="#666" Margin="0,0,4,0"/>
                                 <ComboBox x:Name="ChatProviderBox" Width="115" Height="24" FontSize="11" Margin="0,0,8,0" SelectionChanged="ChatRuntimeSetting_Changed" AutomationProperties.Name="プロバイダ"/>
-                                <ComboBox x:Name="ChatWindowsProviderBox" Width="155" Height="24" FontSize="11" Margin="0,0,8,0" Visibility="Collapsed" SelectedIndex="0" AutomationProperties.Name="プロバイダ">
+                                <ComboBox x:Name="ChatWindowsProviderBox" Width="115" Height="24" FontSize="11" Margin="0,0,8,0" Visibility="Collapsed" SelectedIndex="0" AutomationProperties.Name="プロバイダ">
                                   <ComboBoxItem Content="OpenAIサブスク"/>
-                                  <ComboBoxItem Content="OpenAI API（Windows未対応）" IsEnabled="False"/>
-                                  <ComboBoxItem Content="DeepSeek API（Windows未対応）" IsEnabled="False"/>
-                                  <ComboBoxItem Content="OpenCode（Windows未対応）" IsEnabled="False"/>
+                                  <ComboBoxItem Content="OpenAI API" IsEnabled="False"/>
+                                  <ComboBoxItem Content="DeepSeek API" IsEnabled="False"/>
+                                  <ComboBoxItem Content="OpenCode" IsEnabled="False"/>
                                 </ComboBox>
                               </StackPanel>
                               <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
