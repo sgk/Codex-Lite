@@ -18,7 +18,7 @@ from .openai_api import OPENAI_API_PROVIDER, api_home
 from .errors import AppError
 from .provider_context import visible_user_request
 from .services import ChatService, ProjectService
-from .windows_runtime import WINDOWS_CODEX_PROVIDER, windows_history_home, windows_path_to_wsl
+from .windows_runtime import WINDOWS_CODEX_PROVIDER, WINDOWS_OPENAI_API_MODEL_PREFIX, WINDOWS_OPENAI_API_PROVIDER, WINDOWS_PROVIDERS, windows_history_home, windows_path_to_wsl
 
 
 JSONL_HISTORY_PROVIDERS = frozenset({"openai", OPENAI_API_PROVIDER, DEEPSEEK_PROVIDER})
@@ -154,12 +154,13 @@ class TranscriptImportService:
                     "UPDATE chats SET parent_thread_id = ? WHERE project_id = ? AND codex_session_id = ? AND parent_thread_id IS NOT ?",
                     (session.parent_thread_id, project["id"], session.id, session.parent_thread_id),
                 )
-                if session.provider == WINDOWS_CODEX_PROVIDER:
+                if session.provider in WINDOWS_PROVIDERS:
                     self.chats.upsert_provider_thread(
                         project["id"], indexed_chat["id"], session.provider, session.id,
                         str(session.transcript_path) if session.transcript_path is not None else None, history_initialized=True,
                     )
-                    self.chats.set_windows_execution(indexed_chat["id"], True, "", "", only_if_missing=True)
+                    choice = WINDOWS_OPENAI_API_MODEL_PREFIX if session.provider == WINDOWS_OPENAI_API_PROVIDER else ""
+                    self.chats.set_windows_execution(indexed_chat["id"], True, choice, "", only_if_missing=True)
             indexed += 1
         self.chats.archive_confirmed_imported_chats(project["id"], confirmed_hidden_ids)
         return indexed
@@ -478,8 +479,8 @@ class TranscriptImportService:
             return set()
 
     def locate_restorable_history(self, project_path: str, provider: str, thread_id: str, saved_path: str | None) -> tuple[Path, Path]:
-        if provider == WINDOWS_CODEX_PROVIDER:
-            if result := self.windows_history_path(thread_id, saved_path, include_archived=True):
+        if provider in WINDOWS_PROVIDERS:
+            if result := self.windows_history_path(thread_id, saved_path, include_archived=True, provider=provider):
                 return result
             raise AppError("archive_restore_missing", "Windows側に戻せる履歴ファイルが見つかりません。", 409)
         internal = provider != "openai"
@@ -492,8 +493,8 @@ class TranscriptImportService:
                 return active_root, path
         raise AppError("archive_restore_missing", "戻せる履歴ファイルが見つかりません。", 409)
 
-    def windows_history_path(self, thread_id: str, saved_path: str | None, *, include_archived: bool = False, search: bool = True) -> tuple[Path, Path] | None:
-        home = windows_history_home()
+    def windows_history_path(self, thread_id: str, saved_path: str | None, *, include_archived: bool = False, search: bool = True, provider: str = WINDOWS_CODEX_PROVIDER) -> tuple[Path, Path] | None:
+        home = windows_history_home(provider) if provider != WINDOWS_CODEX_PROVIDER else windows_history_home()
         if home is None or not re.fullmatch(r"[0-9a-fA-F-]{36}", thread_id):
             return None
         active = home / "sessions"
@@ -525,7 +526,7 @@ class TranscriptImportService:
         return None
 
     def confirms_history_deleted(self, provider: str, thread_id: str, saved_paths: tuple[str | None, ...]) -> bool:
-        if provider in {OPENAI_API_PROVIDER, WINDOWS_CODEX_PROVIDER}:
+        if provider in {OPENAI_API_PROVIDER, *WINDOWS_PROVIDERS}:
             return False  # Do not read the separate profile's private DB to infer deletion.
         home = self.config.codex_home
         state = self.codex_state

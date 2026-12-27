@@ -1255,28 +1255,40 @@ public partial class MainWindow : Window
         && DateTimeOffset.UtcNow - _sendTransportPreparedAt < PreparedSendTransportLifetime;
 
     private const string WindowsNativeModel = "windows-openai:";
+    private const string WindowsApiModel = "windows-openai-api:";
     private readonly Dictionary<(string ProjectId, string? ChatId), bool> _windowsExecutionChoices = new();
     private readonly Dictionary<(string ProjectId, string? ChatId), (string Model, string Effort)> _windowsModelChoices = new();
     private (string ProjectId, string? ChatId)? _windowsSelectorsContext;
-    private ModelListDto? _windowsModels;
+    private readonly Dictionary<string, ModelListDto> _windowsModels = new();
+    private bool _windowsApiConfigured;
     private bool _loadingWindowsModels;
     private bool _updatingExecutionEnvironment;
-    private static bool IsWindowsModel(string model) => model.StartsWith(WindowsNativeModel, StringComparison.Ordinal);
+    private static bool IsWindowsApiModel(string model) => model.StartsWith(WindowsApiModel, StringComparison.Ordinal);
+    private static bool IsWindowsModel(string model) => model.StartsWith(WindowsNativeModel, StringComparison.Ordinal) || IsWindowsApiModel(model);
+    private static bool IsWindowsProvider(string provider) => provider is "windows-openai" or "windows-openai-api";
+    private static string WindowsProviderForChoice(string model) => IsWindowsApiModel(model) ? "windows-openai-api" : "windows-openai";
+    private static string WindowsModelId(string choice) => IsWindowsApiModel(choice) ? choice[WindowsApiModel.Length..] : choice;
+    private static string WindowsChoiceFromRunModel(string model) => IsWindowsApiModel(model) ? model : model[WindowsNativeModel.Length..];
 
     private static bool DefaultsToWindowsExecution(ProjectDto project) =>
         System.Text.RegularExpressions.Regex.IsMatch(project.Path, @"^/mnt/[a-zA-Z](?:/|$)");
 
     private bool UsesWindowsExecution() => _selectedProject is { } project
         && (SelectedActiveRun()?.Provider is { } provider
-            ? provider == "windows-openai"
+            ? IsWindowsProvider(provider)
             : _windowsExecutionChoices.GetValueOrDefault((project.Id, _selectedChat?.Id), DefaultsToWindowsExecution(project)));
 
     private (string Model, string Effort) WindowsModelChoice() => _selectedProject is { } project
         ? _windowsModelChoices.GetValueOrDefault((project.Id, _selectedChat?.Id), ("", ""))
         : ("", "");
 
-    private string SelectedComposerModel() => UsesWindowsExecution() ? WindowsNativeModel + WindowsModelChoice().Model
-        : SelectedModel(_selectedChat is null ? NewChatModelBox : ChatModelBox);
+    private string SelectedComposerModel()
+    {
+        if (!UsesWindowsExecution())
+            return SelectedModel(_selectedChat is null ? NewChatModelBox : ChatModelBox);
+        var choice = WindowsModelChoice().Model;
+        return IsWindowsApiModel(choice) ? choice : WindowsNativeModel + choice;
+    }
 
     private async void ExecutionEnvironment_Changed(object sender, SelectionChangedEventArgs e)
     {
@@ -1288,7 +1300,7 @@ public partial class MainWindow : Window
         await SaveWindowsExecutionSelectionAsync(project.Id, _selectedChat?.Id, enabled, choice.Model, choice.Effort);
         if (_selectedProject?.Id != project.Id)
             return;
-        if (UsesWindowsExecution() && _windowsModels is null)
+        if (UsesWindowsExecution() && !_windowsModels.ContainsKey(WindowsProviderForChoice(WindowsModelChoice().Model)))
             _ = RefreshWindowsModelsAsync();
         if (_selectedChat is null)
             _ = RefreshUsageCapacityAsync();
@@ -1296,14 +1308,42 @@ public partial class MainWindow : Window
 
     private async void WindowsModelBox_DropDownOpened(object sender, EventArgs e) => await RefreshWindowsModelsAsync();
 
+    private async void WindowsProviderBox_DropDownOpened(object sender, EventArgs e)
+    {
+        try
+        {
+            _windowsApiConfigured = (await _client.GetWindowsProvidersAsync())?.OpenAiApiConfigured == true;
+            UpdateCommandButtonState();
+        }
+        catch (Exception ex)
+        {
+            StatusText.Text = $"Windowsプロバイダを確認できません | {ShortError(ex)}";
+        }
+    }
+
+    private async void WindowsProviderSelection_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (_updatingExecutionEnvironment || !UsesWindowsExecution() || _selectedProject is not { } project
+            || sender is not ComboBox { IsEnabled: true, SelectedItem: ComboBoxItem { Tag: string provider } }
+            || provider == WindowsProviderForChoice(WindowsModelChoice().Model))
+            return;
+        await SaveWindowsExecutionSelectionAsync(project.Id, _selectedChat?.Id, true,
+            provider == "windows-openai-api" ? WindowsApiModel : "", "");
+        if (_selectedProject?.Id == project.Id && UsesWindowsExecution())
+            await RefreshWindowsModelsAsync();
+    }
+
     private async Task RefreshWindowsModelsAsync()
     {
         if (_loadingWindowsModels || !_client.HasEndpoint)
             return;
         _loadingWindowsModels = true;
+        var provider = WindowsProviderForChoice(WindowsModelChoice().Model);
         try
         {
-            _windowsModels = await _client.GetWindowsModelsAsync();
+            _windowsApiConfigured = (await _client.GetWindowsProvidersAsync())?.OpenAiApiConfigured == true;
+            if (await _client.GetWindowsModelsAsync(provider) is { } models)
+                _windowsModels[provider] = models;
             _windowsSelectorsContext = null;
             UpdateCommandButtonState();
         }
@@ -1312,11 +1352,11 @@ public partial class MainWindow : Window
             if (UsesWindowsExecution())
                 StatusText.Text = $"Windowsのモデル一覧を取得できません | {ShortError(ex)}";
         }
-        finally { _loadingWindowsModels = false; }
+        finally { _loadingWindowsModels = false; UpdateCommandButtonState(); }
     }
 
     private IReadOnlyList<string> WindowsReasoningEfforts(string model) =>
-        _windowsModels?.ReasoningEffortsByModel.GetValueOrDefault(model) ?? Array.Empty<string>();
+        _windowsModels.GetValueOrDefault(WindowsProviderForChoice(model))?.ReasoningEffortsByModel.GetValueOrDefault(WindowsModelId(model)) ?? Array.Empty<string>();
 
     private void PopulateWindowsSelectors()
     {
@@ -1327,11 +1367,11 @@ public partial class MainWindow : Window
             return;
         _windowsSelectorsContext = context;
         var (model, effort) = WindowsModelChoice();
-        var models = new[] { "" }.Concat(_windowsModels?.AvailableModels ?? Array.Empty<string>()).Append(model).Distinct(StringComparer.Ordinal);
+        var models = new[] { "" }.Concat(_windowsModels.GetValueOrDefault(WindowsProviderForChoice(model))?.AvailableModels ?? Array.Empty<string>()).Append(WindowsModelId(model)).Distinct(StringComparer.Ordinal);
         var modelBox = _selectedChat is null ? NewChatWindowsModelBox : ChatWindowsModelBox;
         var effortBox = _selectedChat is null ? NewChatWindowsEffortBox : ChatWindowsEffortBox;
         PopulateModelChoices(modelBox, models.Select(value => new ModelChoice(value, "", false)));
-        SelectModel(modelBox, model);
+        SelectModel(modelBox, WindowsModelId(model));
         PopulateReasoningEffortChoices(effortBox, new[] { "" }.Concat(WindowsReasoningEfforts(model)).Append(effort));
         SelectReasoningEffort(effortBox, effort);
     }
@@ -1343,7 +1383,7 @@ public partial class MainWindow : Window
             return;
         var modelBox = _selectedChat is null ? NewChatWindowsModelBox : ChatWindowsModelBox;
         var effortBox = _selectedChat is null ? NewChatWindowsEffortBox : ChatWindowsEffortBox;
-        var model = SelectedModel(modelBox);
+        var model = (IsWindowsApiModel(WindowsModelChoice().Model) ? WindowsApiModel : "") + SelectedModel(modelBox);
         var effort = SelectedReasoningEffort(effortBox);
         if (ReferenceEquals(sender, modelBox))
         {
@@ -1368,6 +1408,7 @@ public partial class MainWindow : Window
         {
             _windowsExecutionChoices[key] = enabled;
             _windowsModelChoices[key] = (model, effort);
+            _windowsSelectorsContext = null;
             RefreshSendTransportReadiness();
             return;
         }
@@ -3910,8 +3951,8 @@ public partial class MainWindow : Window
     private void SetUsageProviderText(string provider)
     {
         var isDeepSeek = string.Equals(provider, "deepseek", StringComparison.OrdinalIgnoreCase);
-        UsageProviderText.Text = isDeepSeek ? "提供元: DeepSeek" : provider == "opencode" ? "提供元: OpenCode / OpenAI API" : provider == "openai-api" ? "提供元: OpenAI API" : provider == "windows-openai" ? "提供元: OpenAI / Codex (Windows)" : "提供元: OpenAI / Codex";
-        UsageBalanceBorder.Visibility = provider is "openai-api" or "opencode" ? Visibility.Collapsed : Visibility.Visible;
+        UsageProviderText.Text = isDeepSeek ? "提供元: DeepSeek" : provider == "opencode" ? "提供元: OpenCode / OpenAI API" : provider == "openai-api" ? "提供元: OpenAI API" : provider == "windows-openai-api" ? "提供元: OpenAI API (Windows)" : provider == "windows-openai" ? "提供元: OpenAI / Codex (Windows)" : "提供元: OpenAI / Codex";
+        UsageBalanceBorder.Visibility = provider is "openai-api" or "windows-openai-api" or "opencode" ? Visibility.Collapsed : Visibility.Visible;
         CodexCreditsPanel.Visibility = IsSubscriptionUsageProvider(provider) ? Visibility.Visible : Visibility.Collapsed;
         DeepSeekBalancePanel.Visibility = isDeepSeek ? Visibility.Visible : Visibility.Collapsed;
         Grid.SetColumn(isDeepSeek ? DeepSeekBalancePanel : CodexCreditsPanel, 0);
@@ -3930,7 +3971,7 @@ public partial class MainWindow : Window
     private string CurrentUsageProvider()
     {
         if (UsesWindowsExecution())
-            return "windows-openai";
+            return WindowsProviderForChoice(WindowsModelChoice().Model);
         return NewChatProviderBox.SelectedValue as string ?? ProviderForModel(_runtimeSettings?.Model ?? "");
     }
 
@@ -6720,7 +6761,15 @@ public partial class MainWindow : Window
                 environment.SelectedIndex = native ? 1 : 0;
             }
             if (native)
+            {
+                var provider = WindowsProviderForChoice(WindowsModelChoice().Model);
+                foreach (var providerBox in new[] { NewChatWindowsProviderBox, ChatWindowsProviderBox })
+                {
+                    ((ComboBoxItem)providerBox.Items[1]).IsEnabled = _windowsApiConfigured;
+                    providerBox.SelectedIndex = provider == "windows-openai-api" ? 1 : 0;
+                }
                 PopulateWindowsSelectors();
+            }
         }
         finally { _updatingExecutionEnvironment = false; }
         NewChatEnvironmentBox.IsEnabled = newChat;
@@ -9019,7 +9068,7 @@ public partial class MainWindow : Window
             var native = IsWindowsModel(submission.Model);
             _windowsExecutionChoices[(project.Id, chat.Id)] = native;
             if (native)
-                _windowsModelChoices[(project.Id, chat.Id)] = (submission.Model[WindowsNativeModel.Length..], submission.ReasoningEffort ?? "");
+                _windowsModelChoices[(project.Id, chat.Id)] = (WindowsChoiceFromRunModel(submission.Model), submission.ReasoningEffort ?? "");
             AssignNewChatQueue(project.Id, chat.Id);
         }
         AddComposerHistory(chat.Id, content);
@@ -9112,7 +9161,7 @@ public partial class MainWindow : Window
                 else
                 {
                     _activeRunsByChat[chat.Id] = new ActiveUiRun(result.RunId, project.Id, chat.Id, runCts,
-                        IsWindowsModel(submission.Model) ? "windows-openai" : ProviderForModel(submission.Model));
+                        IsWindowsModel(submission.Model) ? WindowsProviderForChoice(submission.Model) : ProviderForModel(submission.Model));
                     _ = ContinueAcceptedRunAsync(result.RunId, project.Id, chat.Id, assistantMessageId, sendStartedAt, runToken);
                 }
             }
@@ -9216,7 +9265,7 @@ public partial class MainWindow : Window
                     SelectedReasoningEffort(NewChatReasoningEffortBox),
                     modeSettings.ApprovalsReviewer,
                     windowsExecution: native,
-                    windowsModel: native ? model[WindowsNativeModel.Length..] : null,
+                    windowsModel: native ? WindowsChoiceFromRunModel(model) : null,
                     windowsEffort: native ? reasoningEffort : null));
             if (created is null)
             {

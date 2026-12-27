@@ -1,6 +1,8 @@
+import json
+
 import pytest
 
-from codex_lite_daemon.windows_runtime import default_execution_environment, windows_path_to_wsl, windows_working_directory
+from codex_lite_daemon.windows_runtime import default_execution_environment, native_runtime_paths, windows_path_to_wsl, windows_working_directory
 
 
 @pytest.mark.parametrize(("path", "windows"), [
@@ -39,3 +41,18 @@ def test_windows_maps_wsl_projects_without_changing_execution_default(path, dist
 ])
 def test_windows_activity_paths_only_map_local_drives_and_this_distribution(path, mapped):
     assert windows_path_to_wsl(path, "Ubuntu") == mapped
+
+
+def test_windows_api_setup_does_not_reuse_the_subscription_profile(tmp_path, monkeypatch):
+    config = tmp_path / "windows-runtime.json"
+    monkeypatch.setenv("CODEX_LITE_WINDOWS_RUNTIME_CONFIG", str(config))
+    base = {"executable": "/mnt/c/Codex/codex.exe", "codexHome": "/mnt/c/Trial/subscription"}
+    config.write_text(json.dumps(base))
+    with pytest.raises(ValueError):
+        native_runtime_paths("windows-openai-api")
+    config.write_text(json.dumps(base | {"openAiApiHome": "/mnt/c/trial/SUBSCRIPTION/api"}))
+    with pytest.raises(ValueError, match="separate"):
+        native_runtime_paths("windows-openai-api")
+    config.write_text(json.dumps(base | {"openAiApiHome": "/mnt/c/Trial/api"}))
+    assert native_runtime_paths("windows-openai-api") == (base["executable"], "/mnt/c/Trial/api")
+    assert native_runtime_paths() == (base["executable"], base["codexHome"])

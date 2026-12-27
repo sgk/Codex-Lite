@@ -32,12 +32,12 @@ from .run_service import EventHub
 from .services import ChatService, MessageService, ProjectService
 from .transcript_import import JSONL_HISTORY_PROVIDERS, TranscriptImportService, TranscriptSession
 from .usage_tracking import UsageTrackingService
-from .windows_runtime import WINDOWS_CODEX_PROVIDER, WINDOWS_CODEX_MODEL_PREFIX, require_windows_working_directory, windows_history_home, windows_path_to_wsl
+from .windows_runtime import WINDOWS_CODEX_PROVIDER, WINDOWS_OPENAI_API_PROVIDER, WINDOWS_PROVIDERS, require_windows_working_directory, windows_history_home, windows_model_for_choice, windows_path_to_wsl
 from .util.ids import new_id
 from .util.time import utc_now
 
 
-EXACT_HISTORY_PROVIDERS = {OPENAI_API_PROVIDER, OPENCODE_PROVIDER, WINDOWS_CODEX_PROVIDER}
+EXACT_HISTORY_PROVIDERS = {OPENAI_API_PROVIDER, OPENCODE_PROVIDER, *WINDOWS_PROVIDERS}
 REASONING_PROGRESS_BATCH_SECONDS = 0.15
 REASONING_PROGRESS_MAX_BATCH_CHARS = 4096
 CANCEL_IDLE_WAIT_SECONDS = 15.0
@@ -541,8 +541,8 @@ class AppServerThreadService:
         for provider, thread_id, saved_path in sources:
             if provider == OPENCODE_PROVIDER:
                 continue
-            if provider == WINDOWS_CODEX_PROVIDER:
-                native = self.transcripts.windows_history_path(thread_id, saved_path, include_archived=archived)
+            if provider in WINDOWS_PROVIDERS:
+                native = self.transcripts.windows_history_path(thread_id, saved_path, include_archived=archived, provider=provider)
                 path = native[1] if native else None
             else:
                 path = self.transcripts.find_transcript_path(
@@ -696,8 +696,10 @@ class AppServerThreadService:
                     thread = self.chats.get_provider_thread(project_id, chat_id, provider)
                     if thread is None or thread["thread_id"] == thread_id:
                         self.chats.upsert_provider_thread(project_id, chat_id, provider, thread_id, restored[thread_id], history_initialized=True)
-                if any(provider == WINDOWS_CODEX_PROVIDER and thread_id == primary for provider, thread_id, _ in sources):
-                    self.chats.set_windows_execution(chat_id, True, "", "", only_if_missing=True)
+                primary_provider = next((provider for provider, thread_id, _ in sources if thread_id == primary), None)
+                if primary_provider in WINDOWS_PROVIDERS:
+                    choice = primary_provider + ":" if primary_provider == WINDOWS_OPENAI_API_PROVIDER else ""
+                    self.chats.set_windows_execution(chat_id, True, choice, "", only_if_missing=True)
                 db.executemany("DELETE FROM handoff_hidden_threads WHERE thread_id=?", [(thread_id,) for thread_id in restored])
                 db.execute("DELETE FROM handoff_cleanup WHERE archive_chat_id=?", (chat_id,))
         return self.chats.get_chat(project_id, chat_id)
@@ -869,9 +871,9 @@ class AppServerThreadService:
     def _resolve_transcript_path(self, project_id: str, project_path: str, chat_id: str, session_id: str, transcript_path: Any, provider: str) -> Path | None:
         if provider == OPENCODE_PROVIDER:
             return None
-        if provider == WINDOWS_CODEX_PROVIDER:
+        if provider in WINDOWS_PROVIDERS:
             if transcript_path:
-                native = self.transcripts.windows_history_path(session_id, str(transcript_path), search=False)
+                native = self.transcripts.windows_history_path(session_id, str(transcript_path), search=False, provider=provider)
                 return native[1] if native else None
             return None
         saved_path = str(transcript_path) if transcript_path else None
@@ -1044,7 +1046,7 @@ class AppServerUsageService:
         self.usage_tracking = usage_tracking
 
     async def read_capacity(self, provider: str = "openai", *, sample_only: bool = False) -> dict:
-        if provider in {OPENAI_API_PROVIDER, OPENCODE_PROVIDER}:
+        if provider in {OPENAI_API_PROVIDER, WINDOWS_OPENAI_API_PROVIDER, OPENCODE_PROVIDER}:
             return {"provider": provider, "fiveHour": None, "weekly": None, "deepseekBalance": None,
                     "codexCredits": None, "fetchedAt": utc_now()}
         if provider == DEEPSEEK_PROVIDER:
@@ -1137,7 +1139,7 @@ def _app_server_for_provider(app_server: Any, provider: str) -> Any:
 
 
 def _validate_api_model(model: str) -> None:
-    if model.startswith(WINDOWS_CODEX_MODEL_PREFIX):
+    if model_provider_for_model(model) in WINDOWS_PROVIDERS:
         native_model = codex_model(model)
         if native_model and not OPENCODE_MODEL_ID.fullmatch(native_model):
             raise AppError("invalid_model", "Windows版Codexのモデル指定が無効です。", 422)
@@ -1249,7 +1251,7 @@ class AppServerRunService:
 
     def _schedule_finished_subagents(self, run_id: str, app_server: Any, run: AppServerActiveRun, item: dict[str, Any]) -> None:
         completed = _finished_subagents(item, run.thread_id)
-        if not completed or run.provider not in {"openai", WINDOWS_CODEX_PROVIDER}:
+        if not completed or run.provider not in {"openai", *WINDOWS_PROVIDERS}:
             return
         chat = self.chats.get_chat_row_by_id(run.chat_id)
         for thread_id in completed:
@@ -1290,7 +1292,7 @@ class AppServerRunService:
 
     async def reconcile_subagent_archives(self) -> None:
         db = self.chats.db
-        for provider in ("openai", WINDOWS_CODEX_PROVIDER):
+        for provider in ("openai", *sorted(WINDOWS_PROVIDERS)):
             rows = db.fetchall("""SELECT * FROM subagent_archive_queue WHERE done=0 AND provider=?
                 AND next_check_at<=? ORDER BY next_check_at, thread_id LIMIT 8""", (provider, int(time.time())))
             if not rows:
@@ -1328,7 +1330,7 @@ class AppServerRunService:
         try:
             project_id = queued["project_id"] if queued else str(self.chats.get_chat_row_by_id(run.chat_id)["project_id"])
             project = self.projects.get_project_row(project_id)
-            if run.provider == WINDOWS_CODEX_PROVIDER:
+            if run.provider in WINDOWS_PROVIDERS:
                 response = await app_server.request_if_running("thread/read", {"threadId": thread_id, "includeTurns": False})
                 child = response.get("thread")
                 if not isinstance(child, dict) or child.get("id") != thread_id or child.get("parentThreadId") != run.thread_id or _native_guardian(child):
@@ -1390,7 +1392,7 @@ class AppServerRunService:
         if execution and execution["enabled"]:
             return await self.submit_message(
                 project_id, chat_id, PREVIEW_PROMPT, request_id=request_id,
-                requested_model=WINDOWS_CODEX_MODEL_PREFIX + execution["model"], requested_effort=execution["reasoningEffort"],
+                requested_model=windows_model_for_choice(execution["model"]), requested_effort=execution["reasoningEffort"],
                 handoff_preview=True, remember_execution=False,
             )
         return await self.submit_message(project_id, chat_id, PREVIEW_PROMPT, request_id=request_id, handoff_preview=True)
@@ -1414,7 +1416,7 @@ class AppServerRunService:
         self.chats.get_chat_row(project_id, chat_id)
         preview = self.chats.db.fetchone("SELECT accepted_model, accepted_reasoning_effort FROM runs WHERE id=? AND chat_id=?", (preview_run_id, chat_id)) or {}
         model = preview.get("accepted_model")
-        native = model_provider_for_model(model or "") == WINDOWS_CODEX_PROVIDER
+        native = model_provider_for_model(model or "") in WINDOWS_PROVIDERS
         return await self.submit_message(
             project_id, chat_id, "", request_id=request_id, handoff_confirmation=(preview_run_id, action),
             requested_model=model if native else None,
@@ -1461,17 +1463,19 @@ class AppServerRunService:
         if requested_effort is not None:
             settings = replace(settings, reasoning_effort=requested_effort)
         _validate_api_model(settings.model)
-        if model_provider_for_model(settings.model) == WINDOWS_CODEX_PROVIDER:
+        provider = model_provider_for_model(settings.model)
+        if provider in WINDOWS_PROVIDERS:
             require_windows_working_directory(str(project["path"]), self.projects.config.wsl_distro_name)
             # Check installation before persisting a run or a user message.
-            _app_server_for_provider(self.app_server, WINDOWS_CODEX_PROVIDER).validate_native_launch()
+            _app_server_for_provider(self.app_server, provider).validate_native_launch()
         if (handoff_preview or handoff_confirmation is not None) and model_provider_for_model(settings.model) == OPENCODE_PROVIDER:
             raise AppError("opencode_handoff_not_supported", "OpenCodeでは履歴の置き換えを実行しません。通常送信で会話を引き継げます。", 409)
         run_id = new_id("run")
         handoff = None
         with self.chats.db.transaction():
-            if remember_execution and requested_effort is not None and model_provider_for_model(settings.model) == WINDOWS_CODEX_PROVIDER:
-                self.chats.set_windows_execution(chat_id, True, codex_model(settings.model), settings.reasoning_effort, only_if_missing=True)
+            if remember_execution and requested_effort is not None and provider in WINDOWS_PROVIDERS:
+                choice = settings.model if provider == WINDOWS_OPENAI_API_PROVIDER else codex_model(settings.model)
+                self.chats.set_windows_execution(chat_id, True, choice, settings.reasoning_effort, only_if_missing=True)
             if handoff_confirmation is not None:
                 handoff = confirmed_handoff(self.chats, chat_id, *handoff_confirmation)
                 content = handoff.instruction
@@ -1585,7 +1589,7 @@ class AppServerRunService:
         # A combination is considered recently used when a chat message is
         # actually sent, regardless of whether the user changed the dropdown
         # immediately beforehand.
-        if provider != WINDOWS_CODEX_PROVIDER:
+        if provider not in WINDOWS_PROVIDERS:
             self.chats.record_model_reasoning_choice(run_settings.model, run_settings.reasoning_effort)
         prior_context = ""
         provider_rows_before = self.chats.list_provider_threads(project_id, chat_id)
@@ -1616,7 +1620,7 @@ class AppServerRunService:
         thread_id: str | None = None
         try:
             async with self._provider_turn_start_locks.setdefault(provider, asyncio.Lock()):
-                if provider == WINDOWS_CODEX_PROVIDER:
+                if provider in WINDOWS_PROVIDERS:
                     run_settings = await _resolve_windows_model_settings(app_server, run_settings)
                 if handoff is None:
                     provider_thread = await self.threads.ensure_provider_thread(project_id, chat_id, project["path"], run_settings)
@@ -1734,7 +1738,7 @@ class AppServerRunService:
 
     def _build_provider_input(self, provider: str, content: str, attachments: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
         return _build_turn_input(content, attachments or [], include_file_paths=provider != OPENCODE_PROVIDER,
-                                 windows_distro=self.projects.config.wsl_distro_name if provider == WINDOWS_CODEX_PROVIDER else None)
+                                 windows_distro=self.projects.config.wsl_distro_name if provider in WINDOWS_PROVIDERS else None)
 
     async def _start_turn(self, app_server: Any, thread_id: str, project_path: str, input_items: list[dict[str, Any]], settings: AppServerRuntimeSettings, *, opencode_message_id: str | None = None) -> dict:
         if model_provider_for_model(settings.model) == OPENCODE_PROVIDER:
@@ -2149,9 +2153,9 @@ class AppServerRunService:
         if previous["status"] == "running":
             if live := self.runs.get(run_id):
                 explicit_provider = model_provider_for_model(requested_model) if requested_model is not None else None
-                if require_explicit_api and live.provider == WINDOWS_CODEX_PROVIDER:
+                if require_explicit_api and live.provider in WINDOWS_PROVIDERS:
                     raise AppError("windows_runtime_unsupported", "Windows実行の試作への追加指示はローカル送信専用です。", 422)
-                if explicit_provider is not None and explicit_provider != live.provider and WINDOWS_CODEX_PROVIDER in {explicit_provider, live.provider}:
+                if explicit_provider is not None and explicit_provider != live.provider and WINDOWS_PROVIDERS & {explicit_provider, live.provider}:
                     raise AppError("run_already_active_in_chat", "実行中は実行環境を切り替えられません。", 409)
             result = await self._steer_run_reserved(run_id, content, attachments, request_id)
             return result | {"runId": run_id}
@@ -2199,7 +2203,7 @@ class AppServerRunService:
         app_server = _app_server_for_provider(self.app_server, run.provider)
         chat_row = self.chats.get_chat_row_by_id(run.chat_id)
         run_settings = run.settings or self.threads.settings_for_chat(str(chat_row["project_id"]), run.chat_id)
-        if run.provider != WINDOWS_CODEX_PROVIDER:
+        if run.provider not in WINDOWS_PROVIDERS:
             self.chats.record_model_reasoning_choice(run_settings.model, run_settings.reasoning_effort)
         if run.provider == OPENCODE_PROVIDER:
             request_id = request_id or new_id("steer")
@@ -3541,7 +3545,7 @@ async def _resolve_windows_model_settings(app_server: AppServerClient, settings:
     row = next((row for row in rows if (row.get("id") == requested if requested else row.get("isDefault") is True)), None)
     if not row or not isinstance(row.get("id"), str):
         raise AppError("windows_model_unavailable", "選択したモデルをWindows版Codexの一覧で確認できませんでした。", 422)
-    return replace(settings, model=WINDOWS_CODEX_MODEL_PREFIX + row["id"],
+    return replace(settings, model=model_provider_for_model(settings.model) + ":" + row["id"],
                    reasoning_effort=settings.reasoning_effort or str(row.get("defaultReasoningEffort") or ""))
 
 
@@ -3657,7 +3661,7 @@ def _persisted_run_activity_messages(db: Database, chat_id: str, after: datetime
             if item_type == "imageView":
                 rendered_details = _inline_activity_image(
                     item, str(row.get("project_path") or ""),
-                    wsl_distro if row.get("provider") == WINDOWS_CODEX_PROVIDER else None,
+                    wsl_distro if row.get("provider") in WINDOWS_PROVIDERS else None,
                 )
             if rendered_details:
                 state["base_details"] = rendered_details

@@ -16,7 +16,7 @@ from .deepseek import model_provider_for_model
 from .openai_api import OPENAI_API_PROVIDER
 from .opencode import OPENCODE_PROVIDER
 from .util.time import utc_now
-from .windows_runtime import WINDOWS_CODEX_PROVIDER
+from .windows_runtime import WINDOWS_PROVIDERS
 
 
 REMOTE_OPERATIONS = {"send_message", "create_chat", "steer_run", "cancel_run", "resolve_approval", "get_artifact"}
@@ -282,7 +282,7 @@ class RemoteGateway:
 
     async def _execute_once(self, operation: str, payload: dict[str, Any], *, task_id: str | None = None) -> dict[str, Any]:
         requested_model = _required_text(payload["model"], "model", 0, 120) if "model" in payload else None
-        if model_provider_for_model(requested_model or "") == WINDOWS_CODEX_PROVIDER:
+        if model_provider_for_model(requested_model or "") in WINDOWS_PROVIDERS:
             raise AppError("windows_runtime_unsupported", "Windows実行の試作はローカル送信専用です。", 422)
         if operation == "send_message":
             project_id = _required_text(payload.get("projectId"), "projectId")

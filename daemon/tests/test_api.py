@@ -3321,7 +3321,8 @@ async def test_app_server_run_routes_each_run_to_selected_provider(linux_tmp_pat
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("create_locally", [False, True])
-async def test_windows_runtime_roundtrip_reuses_each_thread_in_one_chat(linux_tmp_path: Path, create_locally: bool) -> None:
+@pytest.mark.parametrize("native_provider", ["windows-openai", "windows-openai-api"])
+async def test_windows_runtime_roundtrip_reuses_each_thread_in_one_chat(linux_tmp_path: Path, create_locally: bool, native_provider: str) -> None:
     folder = linux_tmp_path / "project"
     folder.mkdir()
     cfg = replace(make_test_config(linux_tmp_path), wsl_distro_name="TestDistro")
@@ -3352,7 +3353,7 @@ async def test_windows_runtime_roundtrip_reuses_each_thread_in_one_chat(linux_tm
             return await super().request(method, params)
 
     wsl, native = Server("wsl-thread"), Server("windows-thread")
-    pool = SimpleNamespace(client_for_provider=lambda provider: {"openai": wsl, "windows-openai": native}[provider])
+    pool = SimpleNamespace(client_for_provider=lambda provider: {"openai": wsl, native_provider: native}[provider])
     settings = make_runtime_settings()
     threads = AppServerThreadService(projects, chats, messages, transcripts, pool, settings)
     runs = AppServerRunService(projects, threads, messages, pool, 1, settings, db=db)
@@ -3393,9 +3394,9 @@ async def test_windows_runtime_roundtrip_reuses_each_thread_in_one_chat(linux_tm
     try:
         if create_locally:
             assert not wsl.requests
-        await turn(native, "windows-openai:native-other", "Windows one", "Native answer", "xhigh", attach=True)
+        await turn(native, native_provider + ":native-other", "Windows one", "Native answer", "xhigh", attach=True)
         await turn(wsl, "", "WSL two", "Linux answer")
-        await turn(native, "windows-openai:", "Windows three", "Native again", "")
+        await turn(native, native_provider + ":", "Windows three", "Native again", "")
         assert sum(method == "thread/start" for method, _ in native.requests) == 1
         assert sum(method == "thread/start" for method, _ in wsl.requests) == 1
         native_turns = [params for method, params in native.requests if method == "turn/start"]

@@ -43,7 +43,7 @@ from .runner.fake_runner import FakeRunner
 from .services import ChatService, MessageService, ProjectService
 from .transcript_import import TranscriptImportService
 from .usage_tracking import UsageTrackingService, run_hourly_capacity_sampler
-from .windows_runtime import WINDOWS_CODEX_PROVIDER, WINDOWS_CODEX_MODEL_PREFIX, require_windows_working_directory, windows_history_home
+from .windows_runtime import WINDOWS_CODEX_PROVIDER, WINDOWS_OPENAI_API_PROVIDER, WINDOWS_OPENAI_API_MODEL_PREFIX, WINDOWS_PROVIDERS, require_windows_working_directory, windows_history_home, windows_model_for_choice
 from .thread_diagnostics import thread_snapshot
 
 
@@ -90,7 +90,7 @@ def create_app(config: Config | None = None) -> Starlette:
             # An explicit Windows automation can use its chat's remembered
             # Windows choices even while manual sends are set to WSL.
             return await app_runs.submit_message(
-                project_id, chat_id, content, requested_model=WINDOWS_CODEX_MODEL_PREFIX + (execution["model"] if execution else ""),
+                project_id, chat_id, content, requested_model=windows_model_for_choice(execution["model"] if execution else ""),
                 requested_effort=execution["reasoningEffort"] if execution else "",
                 remember_execution=False,
             )
@@ -276,11 +276,17 @@ def create_app(config: Config | None = None) -> Starlette:
             efforts_by_model.update({OPENCODE_PREFIX + model: levels for model, levels in opencode_efforts.items()})
         return _model_list_out(models, efforts_by_model, app_settings.model, dynamic=bool(models))
 
+    @get("/models/windows/providers")
+    async def windows_providers() -> dict:
+        return {"openaiApiConfigured": use_app_server and windows_history_home(WINDOWS_OPENAI_API_PROVIDER) is not None}
+
     @get("/models/windows")
-    async def list_windows_models() -> dict:
+    async def list_windows_models(provider: str = WINDOWS_CODEX_PROVIDER) -> dict:
         if not use_app_server:
             raise AppError("windows_runtime_unavailable", "このデーモンの実行モードではWindows版Codexを利用できません。", 409)
-        response = await app_servers.client_for_provider(WINDOWS_CODEX_PROVIDER).request("model/list", {})
+        if provider not in WINDOWS_PROVIDERS:
+            raise _validation_error("Unknown Windows provider.", {"field": "provider"})
+        response = await app_servers.client_for_provider(provider).request("model/list", {})
         models, efforts = _model_catalog_from_response(response)
         default = next((row.get("id") for row in response.get("data", []) if isinstance(row, dict) and row.get("isDefault")), None)
         if default in efforts:
@@ -296,8 +302,8 @@ def create_app(config: Config | None = None) -> Starlette:
             raise AppError("provider_model_required", "選択したプロバイダのモデルを選んでください。", 422)
         if use_app_server:
             await app_servers.client_for_provider(provider).prepare()
-        elif provider in {OPENCODE_PROVIDER, WINDOWS_CODEX_PROVIDER}:
-            if provider == WINDOWS_CODEX_PROVIDER:
+        elif provider in {OPENCODE_PROVIDER, *WINDOWS_PROVIDERS}:
+            if provider in WINDOWS_PROVIDERS:
                 raise AppError("windows_runtime_unavailable", "このデーモンの実行モードではWindows版Codexを利用できません。", 409)
             raise AppError("opencode_unavailable", "このデーモンの実行モードではOpenCodeを利用できません。", 409)
         return {"ready": True, "provider": provider}
@@ -308,7 +314,7 @@ def create_app(config: Config | None = None) -> Starlette:
             raise AppError("usage_unavailable", "Codex usage capacity requires app-server mode.", 503)
         if provider is None:
             provider = model_provider_for_model(app_settings.model)
-        elif provider not in {"openai", OPENAI_API_PROVIDER, DEEPSEEK_PROVIDER, OPENCODE_PROVIDER, WINDOWS_CODEX_PROVIDER}:
+        elif provider not in {"openai", OPENAI_API_PROVIDER, DEEPSEEK_PROVIDER, OPENCODE_PROVIDER, *WINDOWS_PROVIDERS}:
             raise _validation_error("Unknown usage provider.", {"field": "provider"})
         capacity = await app_usage.read_capacity(provider)
         return capacity | {"provider": provider}
@@ -339,7 +345,7 @@ def create_app(config: Config | None = None) -> Starlette:
         requested_model: str | None = None
         if "model" in body:
             requested_model = _normalized_model(str(body.get("model") or ""))
-            if model_provider_for_model(requested_model) == WINDOWS_CODEX_PROVIDER:
+            if model_provider_for_model(requested_model) in WINDOWS_PROVIDERS:
                 raise AppError("windows_runtime_unsupported", "試験中のWindows実行は送信ごとに明示指定してください。", 422)
         if "permissionProfile" in body:
             app_settings.permission_profile = _normalized_permission_profile(str(body.get("permissionProfile") or ""))
@@ -431,7 +437,7 @@ def create_app(config: Config | None = None) -> Starlette:
     @post("/projects/{project_id}/chats")
     async def create_chat(project_id: str, body: dict) -> dict:
         requested_settings = _runtime_settings_from_body(app_settings, body)
-        if model_provider_for_model(requested_settings.model) == WINDOWS_CODEX_PROVIDER:
+        if model_provider_for_model(requested_settings.model) in WINDOWS_PROVIDERS:
             raise AppError("windows_runtime_unsupported", "試験中のWindows実行は、作成済みチャットへの送信ごとに明示指定してください。", 422)
         chats.record_model_reasoning_choice(requested_settings.model, requested_settings.reasoning_effort)
         if body.get("windowsExecution") is True:
@@ -441,7 +447,7 @@ def create_app(config: Config | None = None) -> Starlette:
             require_windows_working_directory(str(project["path"]), cfg.wsl_distro_name)
             native_model = _normalized_windows_model(_optional_str(body, "windowsModel") or "")
             native_effort = _normalized_reasoning_effort(_optional_str(body, "windowsEffort") or "")
-            await app_servers.client_for_provider(WINDOWS_CODEX_PROVIDER).prepare()
+            await app_servers.client_for_provider(model_provider_for_model(windows_model_for_choice(native_model))).prepare()
             with db.transaction():
                 chat = chats.create_chat(project_id, _optional_str(body, "title"), _runtime_settings_values(requested_settings))
                 chats.set_windows_execution(chat["id"], True, native_model, native_effort)
@@ -547,7 +553,7 @@ def create_app(config: Config | None = None) -> Starlette:
     async def update_chat_settings(project_id: str, chat_id: str, body: dict) -> dict:
         current = _runtime_settings_for_chat(app_settings, chats.get_chat_settings_row(project_id, chat_id))
         settings = _runtime_settings_from_body(current, body)
-        if model_provider_for_model(settings.model) == WINDOWS_CODEX_PROVIDER:
+        if model_provider_for_model(settings.model) in WINDOWS_PROVIDERS:
             raise AppError("windows_runtime_unsupported", "試験中のWindows実行は送信ごとに明示指定してください。", 422)
         if settings != current and (
             db.fetchone("SELECT 1 FROM runs WHERE chat_id=? AND status IN ('queued', 'running') LIMIT 1", (chat_id,))
@@ -673,7 +679,7 @@ def create_app(config: Config | None = None) -> Starlette:
                 result = await app_runs.submit_message(project_id, chat_id, content, _attachments(body), _optional_str(body, "requestId"), requested_model=requested_model, requested_effort=requested_effort)
         else:
             provider = model_provider_for_model(requested_model if requested_model is not None else app_threads.settings_for_chat(project_id, chat_id).model)
-            if provider == WINDOWS_CODEX_PROVIDER:
+            if provider in WINDOWS_PROVIDERS:
                 raise AppError("windows_runtime_unavailable", "このデーモンの実行モードではWindows版Codexを利用できません。", 409)
             if provider == OPENCODE_PROVIDER:
                 raise AppError("opencode_unavailable", "このデーモンの実行モードではOpenCodeを利用できません。", 409)
@@ -782,8 +788,8 @@ def create_app(config: Config | None = None) -> Starlette:
                     source = db.fetchone("SELECT provider, accepted_model, accepted_reasoning_effort, thread_id, turn_id FROM runs WHERE id = ?", (source_run_id,)) or {}
                     accepted_model = source.get("accepted_model")
                     accepted_provider = model_provider_for_model(accepted_model or "")
-                    if source.get("provider") == WINDOWS_CODEX_PROVIDER or accepted_provider == WINDOWS_CODEX_PROVIDER:
-                        if accepted_provider != WINDOWS_CODEX_PROVIDER or source.get("accepted_reasoning_effort") is None:
+                    if source.get("provider") in WINDOWS_PROVIDERS or accepted_provider in WINDOWS_PROVIDERS:
+                        if accepted_provider not in WINDOWS_PROVIDERS or source.get("accepted_reasoning_effort") is None or (source.get("provider") and source["provider"] != accepted_provider):
                             raise AppError("resume_provider_unknown", "Windows実行時のモデルと思考レベルを確認できないため自動再開しません。", 409)
                         accepted_effort = source["accepted_reasoning_effort"]
                         resume_request_id = f"resume:{source_run_id}"
@@ -1134,7 +1140,8 @@ def _normalized_model(value: str) -> str:
 
 def _normalized_windows_model(value: str) -> str:
     model = value.strip()
-    if model and not MODEL_ID.fullmatch(model):
+    model_id = model.removeprefix(WINDOWS_OPENAI_API_MODEL_PREFIX)
+    if model_id and not MODEL_ID.fullmatch(model_id):
         raise AppError("invalid_model", "Windows版Codexのモデル指定が無効です。", 422)
     return model
 

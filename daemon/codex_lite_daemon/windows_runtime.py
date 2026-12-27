@@ -12,15 +12,34 @@ from .errors import AppError
 
 WINDOWS_CODEX_PROVIDER = "windows-openai"
 WINDOWS_CODEX_MODEL_PREFIX = WINDOWS_CODEX_PROVIDER + ":"
+WINDOWS_OPENAI_API_PROVIDER = "windows-openai-api"
+WINDOWS_OPENAI_API_MODEL_PREFIX = WINDOWS_OPENAI_API_PROVIDER + ":"
+WINDOWS_PROVIDERS = frozenset({WINDOWS_CODEX_PROVIDER, WINDOWS_OPENAI_API_PROVIDER})
 
 
-def native_runtime_paths() -> tuple[str, str]:
+def native_runtime_paths(provider: str = WINDOWS_CODEX_PROVIDER) -> tuple[str, str]:
     if config_path := os.environ.get("CODEX_LITE_WINDOWS_RUNTIME_CONFIG"):
         options = json.loads(Path(config_path).read_text(encoding="utf-8"))
-        if not isinstance(options, dict) or not all(isinstance(options.get(key), str) and options[key] for key in ("executable", "codexHome")):
+        home_key = "openAiApiHome" if provider == WINDOWS_OPENAI_API_PROVIDER else "codexHome"
+        if not isinstance(options, dict) or not all(isinstance(options.get(key), str) and options[key] for key in ("executable", home_key)):
             raise ValueError("Expected executable and codexHome paths.")
-        return options["executable"], options["codexHome"]
+        if provider == WINDOWS_OPENAI_API_PROVIDER:
+            subscription = options.get("codexHome")
+            if isinstance(subscription, str) and subscription:
+                api_home = Path(options[home_key]).resolve()
+                subscription_home = Path(subscription).resolve()
+                api_windows = PureWindowsPath(windows_working_directory(str(api_home)) or ".")
+                subscription_windows = PureWindowsPath(windows_working_directory(str(subscription_home)) or ".")
+                if api_windows.is_relative_to(subscription_windows) or subscription_windows.is_relative_to(api_windows):
+                    raise ValueError("The Windows API and subscription homes must be separate.")
+        return options["executable"], options[home_key]
+    if provider == WINDOWS_OPENAI_API_PROVIDER:
+        raise ValueError("Configure openAiApiHome in windows-runtime.json.")
     return os.environ["CODEX_LITE_WINDOWS_CODEX"], os.environ["CODEX_LITE_WINDOWS_CODEX_HOME"]
+
+
+def windows_model_for_choice(model: str) -> str:
+    return model if model.startswith(WINDOWS_OPENAI_API_MODEL_PREFIX) else WINDOWS_CODEX_MODEL_PREFIX + model
 
 
 def native_app_server_launch(executable: str, home: str) -> tuple[str, dict[str, str]]:
@@ -38,9 +57,9 @@ def native_app_server_launch(executable: str, home: str) -> tuple[str, dict[str,
     return str(target), env
 
 
-def windows_history_home() -> Path | None:
+def windows_history_home(provider: str = WINDOWS_CODEX_PROVIDER) -> Path | None:
     try:
-        _, configured = native_runtime_paths()
+        _, configured = native_runtime_paths(provider)
         home = Path(configured)
         if home.is_absolute():
             home = home.resolve(strict=True)

@@ -123,16 +123,38 @@ make debug-build
 
 既存の試験版だけを更新して起動する場合は、`scripts/install-native-trial.ps1 -Update -Restart` を実行します。ビルド成功後に試験版だけを正常終了し、配置を確認して再起動します。通常版は閉じません。`-Restart` を省略した場合は、試験版を手動で閉じてから更新します。既存の `windows-runtime.json` は上書きしません。
 
-Windows実行を使う場合は、`CodexLite.exe` の隣に `windows-runtime.json` を置きます。値は実在するファイル・専用ホームのWSL絶対パスに置き換えてください。専用ホームにはWindows版CodexでChatGPTへのログインが必要です。このJSONにはキーやトークンを書きません。
+Windows実行を使う場合は、`CodexLite.exe` の隣に `windows-runtime.json` を置きます。現行試験版はCodex LiteのデーモンがWSL上で動くため、Windowsのファイルも `/mnt/c/...` 形式で指定します。Windowsだけでデーモンを起動する構成は未対応です。このJSONにはキーやトークンを書きません。
 
 ```json
 {
   "executable": "/mnt/c/path/to/codex.exe",
-  "codexHome": "/mnt/c/path/to/codex-lite-native-home"
+  "codexHome": "/mnt/c/path/to/codex-lite-native-home",
+  "openAiApiHome": "/mnt/c/path/to/codex-lite-native-api-home"
 }
 ```
 
-入力欄の「実行環境」でWSLとWindowsを切り替えられます。既定値はプロジェクトの保存先に合わせますが、WSL内のプロジェクトでもWindowsを選べます。その場合は `\\wsl.localhost\<ディストリビューション名>\…` 経由で同じフォルダーを使用します。WindowsのOpenAIサブスクでもファイル添付・画像貼り付け・追加指示ができ、モデルと思考レベルはWindows版Codexが返す候補から選べます。プロジェクトの使用状況は選んだ実行環境のアカウントから取得します。他のプロバイダはグレー表示とし、WSLへの自動切替は行いません。
+入力欄の「実行環境」でWSLとWindowsを切り替えられます。WSL内のプロジェクトをWindowsで実行する場合は、`\\wsl.localhost\<ディストリビューション名>\…` 経由で同じフォルダーを使います。Windows版Codexのモデルと思考レベルは、選んだプロバイダから取得します。
+
+### 実行環境・プロバイダごとの認証設定
+
+| プロバイダ | WSL実行 | Windows実行（試験版） |
+|---|---|---|
+| OpenAIサブスク | WSL用のCodexホームで `codex login` | `windows-runtime.json` の `codexHome` を `CODEX_HOME` にしてWindows版 `codex.exe login` |
+| OpenAI API | WSL用ホームの `.config/codex-lite/openai.env` に `OPENAI_API_KEY` | `openAiApiHome` を `CODEX_HOME` にしてWindows版 `codex.exe login --with-api-key`。キーは標準入力から渡す |
+| DeepSeek API | WSL用ホームの `.config/codex-lite/deepseek.env` に `DEEPSEEK_API_KEY` | 未実装 |
+| OpenCode | WSL版OpenCodeの `/connect` で設定 | 未実装 |
+
+`openAiApiHome` はOpenAI APIを使うときだけ指定します。サブスク用の `codexHome` と同じフォルダーや、その親・子フォルダーを指定しないでください。APIキーを設定するときは、Windows PowerShellで `CODEX_HOME` にWindows形式の専用ホームを指定し、キーを貼り付ける箇所は `Read-Host -AsSecureString` にします。
+
+```powershell
+$env:CODEX_HOME = 'C:\path\to\codex-lite-native-api-home'
+$codex = 'C:\path\to\codex.exe'
+$key = Read-Host 'OpenAI API key' -AsSecureString
+[System.Net.NetworkCredential]::new('', $key).Password | & $codex login --with-api-key
+Remove-Variable key
+```
+
+WSL・Windows間で認証情報は共有しません。認証できない場合も、別の環境・プロバイダへ切り替えません。
 
 WSL版Codexをnvmなどでインストールしていて試験版が見つけられない場合は、試験版の専用ホーム（`~/.local/share/codex-lite-native-trial/home`）内の `.config/codex-lite/config.toml` に `codex_path = "/絶対パス/bin/codex"` を設定します。通常のWSLホームから認証情報はコピーしません。
 

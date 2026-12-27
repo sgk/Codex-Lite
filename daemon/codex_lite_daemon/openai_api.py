@@ -2,7 +2,7 @@ import os
 import stat
 from pathlib import Path
 
-from .windows_runtime import WINDOWS_CODEX_MODEL_PREFIX
+from .windows_runtime import WINDOWS_CODEX_MODEL_PREFIX, WINDOWS_OPENAI_API_MODEL_PREFIX
 
 
 OPENAI_API_PROVIDER = "openai-api"
@@ -34,6 +34,7 @@ def api_home(app_data_dir: Path) -> Path:
 
 
 def codex_model(model: str) -> str:
-    if model.startswith(WINDOWS_CODEX_MODEL_PREFIX):
-        return model.removeprefix(WINDOWS_CODEX_MODEL_PREFIX)
+    for prefix in (WINDOWS_CODEX_MODEL_PREFIX, WINDOWS_OPENAI_API_MODEL_PREFIX):
+        if model.startswith(prefix):
+            return model.removeprefix(prefix)
     return model.removeprefix(OPENAI_API_MODEL_PREFIX)

@@ -398,6 +398,7 @@ public sealed record AppSettingsDto(
     WindowsExecutionDto? WindowsExecution = null);
 
 public sealed record WindowsExecutionDto(bool Enabled, string Model, string ReasoningEffort);
+public sealed record WindowsProvidersDto(bool OpenAiApiConfigured);
 
 public sealed record RecentModelReasoningChoiceDto(string Model, string ReasoningEffort);
 

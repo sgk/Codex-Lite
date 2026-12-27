@@ -775,9 +775,12 @@ public sealed class DaemonClient
     public Task<AppSettingsDto?> GetSettingsAsync(CancellationToken cancellationToken = default) =>
         _http.GetFromJsonAsync<AppSettingsDto>("/settings", JsonOptions, cancellationToken);
 
-    public async Task<ModelListDto?> GetWindowsModelsAsync()
+    public Task<WindowsProvidersDto?> GetWindowsProvidersAsync() =>
+        _http.GetFromJsonAsync<WindowsProvidersDto>("/models/windows/providers", JsonOptions);
+
+    public async Task<ModelListDto?> GetWindowsModelsAsync(string provider)
     {
-        using var response = await _http.GetAsync("/models/windows");
+        using var response = await _http.GetAsync($"/models/windows?provider={Uri.EscapeDataString(provider)}");
         if (!response.IsSuccessStatusCode)
             throw DaemonRequestException.FromResponse(response.StatusCode, await response.Content.ReadAsStringAsync());
         return await response.Content.ReadFromJsonAsync<ModelListDto>(JsonOptions);
