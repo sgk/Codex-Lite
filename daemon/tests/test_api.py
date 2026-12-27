@@ -1048,6 +1048,35 @@ async def test_restart_prepare_ignores_final_but_keeps_later_instruction(linux_t
 
 
 @pytest.mark.asyncio
+async def test_windows_restart_keeps_the_accepted_model_and_effort(linux_tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    app = create_app(replace(make_test_config(linux_tmp_path), runner_mode="app-server"))
+    gateway = app.state.remote_gateway
+    project = gateway.projects.create_project(str(linux_tmp_path))
+    chat = gateway.chats.create_chat(project["id"], "Windows restart")
+    app.state.db.execute(
+        "INSERT INTO runs(id, chat_id, status, provider, accepted_model, accepted_reasoning_effort) VALUES ('native-original', ?, 'running', 'windows-openai', 'windows-openai:test', 'xhigh')",
+        (chat["id"],),
+    )
+    assert gateway.chats.mark_resume_on_start(["native-original"]) == 1
+    app.state.db.execute("UPDATE runs SET status = 'failed', terminal_reason = 'daemon_restarted' WHERE id = 'native-original'")
+    calls = []
+
+    async def submit(*args, **kwargs):
+        calls.append((args, kwargs))
+        return {"runId": "new", "status": "running"}
+
+    monkeypatch.setattr(gateway.app_runs, "submit_message", submit)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post("/runs/resume-after-app-restart")
+        assert len(response.json()["resumed"]) == 1
+        repeated = await client.post("/runs/resume-after-app-restart")
+        assert repeated.json()["resumed"] == []
+    assert calls == [((project["id"], chat["id"], "つづけて"), {
+        "requested_model": "windows-openai:test", "requested_effort": "xhigh", "request_id": "resume:native-original",
+    })]
+
+
+@pytest.mark.asyncio
 async def test_startup_completion_does_not_clear_a_new_shutdown_marker(linux_tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     project_dir = linux_tmp_path / "project"
     project_dir.mkdir()
@@ -3261,9 +3290,14 @@ async def test_windows_runtime_roundtrip_reuses_each_thread_in_one_chat(linux_tm
     runs = AppServerRunService(projects, threads, messages, pool, 1, settings, db=db)
     project = projects.create_project(str(folder))["id"]
     chat = (chats.create_chat(project, "Exercise") if create_locally else await threads.create_chat(project, "Exercise"))["id"]
+    file = folder / "fixture note.txt"
+    file.write_text("test", encoding="utf-8")
+    picture = folder / "fixture.png"
+    picture.touch()
+    attachments = [{"path": str(file), "kind": "file"}, {"path": str(picture), "kind": "image"}]
 
-    async def turn(server, model, prompt, reply, effort=None):
-        result = await runs.submit_message(project, chat, prompt, requested_model=model, requested_effort=effort)
+    async def turn(server, model, prompt, reply, effort=None, attach=False):
+        result = await runs.submit_message(project, chat, prompt, attachments if attach else None, requested_model=model, requested_effort=effort)
         run_id = result["runId"]
         async with asyncio.timeout(3):
             while runs.get_run(run_id)["status"] == "queued":
@@ -3276,6 +3310,8 @@ async def test_windows_runtime_roundtrip_reuses_each_thread_in_one_chat(linux_tm
                 with pytest.raises(AppError) as remote_blocked:
                     await runs.submit_followup(run_id, "Do not steer from Web", require_explicit_api=True)
                 assert remote_blocked.value.code == "windows_runtime_unsupported"
+                if attach:
+                    await runs.submit_followup(run_id, "Check these attachments too", attachments, requested_model=model)
             common = {"threadId": server.thread_id, "turnId": "turn_1"}
             server.subscribers[-1].put_nowait(AppServerNotification("item/completed", common | {
                 "item": {"id": run_id, "type": "agentMessage", "phase": "final_answer", "text": reply},
@@ -3289,13 +3325,22 @@ async def test_windows_runtime_roundtrip_reuses_each_thread_in_one_chat(linux_tm
     try:
         if create_locally:
             assert not wsl.requests
-        await turn(native, "windows-openai:native-other", "Windows one", "Native answer", "xhigh")
+        await turn(native, "windows-openai:native-other", "Windows one", "Native answer", "xhigh", attach=True)
         await turn(wsl, "", "WSL two", "Linux answer")
         await turn(native, "windows-openai:", "Windows three", "Native again", "")
         assert sum(method == "thread/start" for method, _ in native.requests) == 1
         assert sum(method == "thread/start" for method, _ in wsl.requests) == 1
         native_turns = [params for method, params in native.requests if method == "turn/start"]
         assert {params["threadId"] for params in native_turns} == {"windows-thread"}
+        steered = [params for method, params in native.requests if method == "turn/steer"]
+        expected_file = "\\\\wsl.localhost\\TestDistro" + str(file).replace("/", "\\")
+        expected_image = "\\\\wsl.localhost\\TestDistro" + str(picture).replace("/", "\\")
+        for submitted in (native_turns[0], steered[0]):
+            assert expected_file in submitted["input"][0]["text"]
+            assert submitted["input"][1:] == [
+                {"type": "mention", "name": file.name, "path": expected_file},
+                {"type": "localImage", "path": expected_image},
+            ]
         context = native_turns[-1]["input"][0]["text"]
         assert "WSL two" in context and "Linux answer" in context and "Windows one" not in context
         native_settings = [params for method, params in native.requests if method == "thread/settings/update"]

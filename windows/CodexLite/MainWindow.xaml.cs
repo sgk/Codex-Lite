@@ -1287,6 +1287,8 @@ public partial class MainWindow : Window
         RefreshSendTransportReadiness();
         if (UsesWindowsExecution() && _windowsModels is null)
             _ = RefreshWindowsModelsAsync();
+        if (_selectedChat is null)
+            _ = RefreshUsageCapacityAsync();
     }
 
     private async void WindowsModelBox_DropDownOpened(object sender, EventArgs e) => await RefreshWindowsModelsAsync();
@@ -3568,16 +3570,17 @@ public partial class MainWindow : Window
         var projectId = _selectedProject.Id;
         var modelRefreshTask = RefreshModelListAsync(cts.Token);
         var provider = CurrentUsageProvider();
+        var isSubscription = IsSubscriptionUsageProvider(provider);
         WritePerformanceLog("usage-refresh-start", $"projectId={LogText(projectId)} provider={LogText(provider)}");
         SetUsageProviderText(provider);
         var openCodeRefreshTask = provider == "opencode" ? RefreshOpenCodeUsageAsync(projectId, cts.Token) : Task.CompletedTask;
         _fiveHourUsageWindow = null;
         _weeklyUsageWindow = null;
         SetUsageCapacityText(
-            provider == "openai" ? "取得中..." : "サブスク選択時に表示",
-            provider == "openai" ? "取得中..." : "サブスク選択時に表示");
+            isSubscription ? "取得中..." : "サブスク選択時に表示",
+            isSubscription ? "取得中..." : "サブスク選択時に表示");
         SetUsageBalanceText(
-            provider == "openai" ? "取得中..." : "OpenAI選択時に表示",
+            isSubscription ? "取得中..." : "OpenAI選択時に表示",
             provider == "deepseek" ? "取得中..." : "DeepSeek選択時に表示",
             "");
         try
@@ -3596,7 +3599,7 @@ public partial class MainWindow : Window
             _codexCredits = usage?.CodexCredits;
             _deepSeekBalance = usage?.DeepSeekBalance;
             ApplyUsageBreakdown(usage?.Breakdown);
-            if (provider == "openai")
+            if (isSubscription)
             {
                 SetUsageCapacityText(FormatUsageWindow(_fiveHourUsageWindow), FormatUsageWindow(_weeklyUsageWindow));
                 SetUsageBalanceText(FormatCodexCredits(_codexCredits), "DeepSeek選択時に表示", "");
@@ -3871,13 +3874,13 @@ public partial class MainWindow : Window
     private void SetUsageProviderText(string provider)
     {
         var isDeepSeek = string.Equals(provider, "deepseek", StringComparison.OrdinalIgnoreCase);
-        UsageProviderText.Text = isDeepSeek ? "提供元: DeepSeek" : provider == "opencode" ? "提供元: OpenCode / OpenAI API" : provider == "openai-api" ? "提供元: OpenAI API" : "提供元: OpenAI / Codex";
+        UsageProviderText.Text = isDeepSeek ? "提供元: DeepSeek" : provider == "opencode" ? "提供元: OpenCode / OpenAI API" : provider == "openai-api" ? "提供元: OpenAI API" : provider == "windows-openai" ? "提供元: OpenAI / Codex (Windows)" : "提供元: OpenAI / Codex";
         UsageBalanceBorder.Visibility = provider is "openai-api" or "opencode" ? Visibility.Collapsed : Visibility.Visible;
-        CodexCreditsPanel.Visibility = provider == "openai" ? Visibility.Visible : Visibility.Collapsed;
+        CodexCreditsPanel.Visibility = IsSubscriptionUsageProvider(provider) ? Visibility.Visible : Visibility.Collapsed;
         DeepSeekBalancePanel.Visibility = isDeepSeek ? Visibility.Visible : Visibility.Collapsed;
         Grid.SetColumn(isDeepSeek ? DeepSeekBalancePanel : CodexCreditsPanel, 0);
         Grid.SetColumnSpan(isDeepSeek ? DeepSeekBalancePanel : CodexCreditsPanel, 2);
-        OpenAiUsagePanel.Visibility = provider == "openai" ? Visibility.Visible : Visibility.Collapsed;
+        OpenAiUsagePanel.Visibility = IsSubscriptionUsageProvider(provider) ? Visibility.Visible : Visibility.Collapsed;
         OpenCodeUsagePanel.Visibility = provider == "opencode" ? Visibility.Visible : Visibility.Collapsed;
     }
 
@@ -3890,8 +3893,12 @@ public partial class MainWindow : Window
 
     private string CurrentUsageProvider()
     {
+        if (UsesWindowsExecution())
+            return "windows-openai";
         return NewChatProviderBox.SelectedValue as string ?? ProviderForModel(_runtimeSettings?.Model ?? "");
     }
+
+    private static bool IsSubscriptionUsageProvider(string provider) => provider is "openai" or "windows-openai";
 
     private static string FormatCodexCredits(CodexCreditsDto? credits)
     {
@@ -4186,11 +4193,9 @@ public partial class MainWindow : Window
             && hasChatComposerContent
             && !isCancellingSelectedRun
             && !externalProcessing
-            && (!UsesWindowsExecution() || _pendingAttachments.Count == 0)
             && (isViewingActiveRunChat || (!_isApplyingRuntimeSetting && CanUseProviderModel(SelectedComposerModel())));
         var canCreateAndSend = canStartNewChat
-            && hasNewChatComposerContent && !_isApplyingRuntimeSetting && CanUseProviderModel(SelectedComposerModel())
-            && (!UsesWindowsExecution() || _pendingAttachments.Count == 0);
+            && hasNewChatComposerContent && !_isApplyingRuntimeSetting && CanUseProviderModel(SelectedComposerModel());
         OpenProjectExplorerButton.IsEnabled = hasProjectContext;
         OpenProjectCodeButton.IsEnabled = hasProjectContext;
         OpenFileInCodeButton.IsEnabled = hasProjectContext && _currentFilePath.Length > 0;
@@ -4204,8 +4209,6 @@ public partial class MainWindow : Window
         SendButton.IsEnabled = canSendOrSteer;
         SendButton.ToolTip = !canContinueChat
             ? "このチャットはCodex Liteから継続できません。"
-            : UsesWindowsExecution() && _pendingAttachments.Count != 0
-            ? "Windows実行はテキストのみです。添付を外すか、WSLに切り替えてください。"
             : !isViewingActiveRunChat && !CanUseProviderModel(SelectedComposerModel())
             ? "利用できるプロバイダとモデルを選択してください。"
             : !_isDaemonHttpReady
@@ -4225,8 +4228,6 @@ public partial class MainWindow : Window
         NewChatSendButton.IsEnabled = canCreateAndSend;
         NewChatSendButton.ToolTip = !canStartNewChat
             ? "プロジェクトを選択してください。"
-            : UsesWindowsExecution() && _pendingAttachments.Count != 0
-            ? "Windows実行はテキストのみです。添付を外すか、WSLに切り替えてください。"
             : !CanUseProviderModel(SelectedComposerModel())
             ? "利用できるプロバイダとモデルを選択してください。"
             : !_isDaemonHttpReady
@@ -6833,9 +6834,9 @@ public partial class MainWindow : Window
                 box.SelectedValuePath = nameof(ComboBoxItem.Tag);
                 box.Items.Clear();
                 box.Items.Add(new ComboBoxItem { Tag = "openai", Content = "OpenAIサブスク" });
-                box.Items.Add(new ComboBoxItem { Tag = "openai-api", Content = openAi ? "OpenAI API" : "OpenAI API（未設定）", IsEnabled = openAi });
-                box.Items.Add(new ComboBoxItem { Tag = "deepseek", Content = deepSeek ? "DeepSeek API" : "DeepSeek API（未設定）", IsEnabled = deepSeek });
-                box.Items.Add(new ComboBoxItem { Tag = "opencode", Content = openCode ? "OpenCode / OpenAI API" : "OpenCode（未導入）", IsEnabled = openCode });
+                box.Items.Add(new ComboBoxItem { Tag = "openai-api", Content = "OpenAI API", IsEnabled = openAi });
+                box.Items.Add(new ComboBoxItem { Tag = "deepseek", Content = "DeepSeek API", IsEnabled = deepSeek });
+                box.Items.Add(new ComboBoxItem { Tag = "opencode", Content = "OpenCode / OpenAI API", IsEnabled = openCode });
                 box.SelectedValue = selected;
             }
         }
@@ -8860,7 +8861,7 @@ public partial class MainWindow : Window
 
     private bool CanAttachToComposer()
     {
-        if (_selectedProject is null || UsesWindowsExecution() || _isPreparingSend || SelectedHandoff() is not null || IsLikelyExternalProcessing())
+        if (_selectedProject is null || _isPreparingSend || SelectedHandoff() is not null || IsLikelyExternalProcessing())
         {
             return false;
         }

@@ -885,7 +885,7 @@ class AppServerUsageService:
         self.usage_tracking = usage_tracking
 
     async def read_capacity(self, provider: str = "openai", *, sample_only: bool = False) -> dict:
-        if provider in EXACT_HISTORY_PROVIDERS:
+        if provider in {OPENAI_API_PROVIDER, OPENCODE_PROVIDER}:
             return {"provider": provider, "fiveHour": None, "weekly": None, "deepseekBalance": None,
                     "codexCredits": None, "fetchedAt": utc_now()}
         if provider == DEEPSEEK_PROVIDER:
@@ -1277,8 +1277,8 @@ class AppServerRunService:
         _validate_api_model(settings.model)
         if model_provider_for_model(settings.model) == WINDOWS_CODEX_PROVIDER:
             require_windows_working_directory(str(project["path"]), self.projects.config.wsl_distro_name)
-            if attachments or handoff_preview or handoff_confirmation is not None:
-                raise AppError("windows_runtime_unsupported", "Windows実行の試作ではテキストのみ送信できます。", 422)
+            if handoff_preview or handoff_confirmation is not None:
+                raise AppError("windows_runtime_unsupported", "Windows実行での履歴の置き換えには未対応です。", 422)
             # Check installation before persisting a run or a user message.
             _app_server_for_provider(self.app_server, WINDOWS_CODEX_PROVIDER).validate_native_launch()
         if (handoff_preview or handoff_confirmation is not None) and model_provider_for_model(settings.model) == OPENCODE_PROVIDER:
@@ -1289,7 +1289,7 @@ class AppServerRunService:
             if handoff_confirmation is not None:
                 handoff = confirmed_handoff(self.chats, chat_id, *handoff_confirmation)
                 content = handoff.instruction
-            self._insert_run_row(run_id, chat_id, settings.model)
+            self._insert_run_row(run_id, chat_id, settings.model, settings.reasoning_effort)
             if handoff_preview or handoff is not None:
                 self.chats.db.execute("INSERT INTO handoff_runs VALUES (?, ?)", (run_id, "confirm" if handoff else "preview"))
             message = self.messages.insert_message(chat_id, "user", _content_with_attachment_summary(content, attachments or []), run_id=run_id, kind="instruction", attachments=attachments)
@@ -1413,7 +1413,7 @@ class AppServerRunService:
                 exclude_message_id=accepted_message.get("id") if accepted_message else None,
             )
         if accepted_run_id is None:
-            self._insert_run_row(run_id, chat_id, run_settings.model)
+            self._insert_run_row(run_id, chat_id, run_settings.model, run_settings.reasoning_effort)
         try:
             user_message = accepted_message if accepted_message is not None else self.messages.insert_message(chat_id, "user", _content_with_attachment_summary(content, attachments or []), run_id=run_id, kind="instruction", attachments=attachments)
         except Exception as exc:
@@ -1439,7 +1439,7 @@ class AppServerRunService:
                         app_server, provider, project["path"], run_settings, chat["title"], handoff_staging=True,
                     )
                     provider_thread = {"thread_id": new_thread_id, "history_initialized": True}
-                input_items = _build_turn_input(content, attachments or [], include_file_paths=provider != OPENCODE_PROVIDER)
+                input_items = self._build_provider_input(provider, content, attachments)
                 if prior_context and (not bool(provider_thread.get("history_initialized")) or (last_provider is not None and last_provider != provider)):
                     input_items[0]["text"] = _provider_context_prompt(prior_context, str(input_items[0].get("text") or ""))
                 candidate_thread_ids = [str(provider_thread["thread_id"])]
@@ -1545,6 +1545,10 @@ class AppServerRunService:
                     (utc_now(), run_id, row["provider"], row["thread_id"]),
                 )
         remove_deleted_handoff_archive(db, run_id)
+
+    def _build_provider_input(self, provider: str, content: str, attachments: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+        return _build_turn_input(content, attachments or [], include_file_paths=provider != OPENCODE_PROVIDER,
+                                 windows_distro=self.projects.config.wsl_distro_name if provider == WINDOWS_CODEX_PROVIDER else None)
 
     async def _start_turn(self, app_server: Any, thread_id: str, project_path: str, input_items: list[dict[str, Any]], settings: AppServerRuntimeSettings, *, opencode_message_id: str | None = None) -> dict:
         if model_provider_for_model(settings.model) == OPENCODE_PROVIDER:
@@ -1807,12 +1811,12 @@ class AppServerRunService:
             )
         return result
 
-    def _insert_run_row(self, run_id: str, chat_id: str, accepted_model: str | None = None) -> None:
+    def _insert_run_row(self, run_id: str, chat_id: str, accepted_model: str | None = None, accepted_reasoning_effort: str | None = None) -> None:
         if self.db is None:
             return
         self.db.execute(
-            "INSERT INTO runs(id, chat_id, status, watcher_state, accepted_model) VALUES (?, ?, 'queued', 'starting', ?)",
-            (run_id, chat_id, accepted_model),
+            "INSERT INTO runs(id, chat_id, status, watcher_state, accepted_model, accepted_reasoning_effort) VALUES (?, ?, 'queued', 'starting', ?, ?)",
+            (run_id, chat_id, accepted_model, accepted_reasoning_effort),
         )
 
     def _start_run_row(self, run_id: str, thread_id: str, turn_id: str, provider: str, adopted: bool = False) -> None:
@@ -1997,8 +2001,6 @@ class AppServerRunService:
                 return recovered
         if run.status != "running":
             raise AppError("steer_run_finished", "Run has already finished.", 409)
-        if run.provider == WINDOWS_CODEX_PROVIDER and attachments:
-            raise AppError("windows_runtime_unsupported", "Windows実行の試作ではテキストのみ送信できます。", 422)
         if run.handoff is not None or run.handoff_preview:
             raise AppError("handoff_in_progress", "引き継ぎの処理が終わってから指示を送ってください。", 409)
         if run.overload_retry_waiting:
@@ -2006,12 +2008,13 @@ class AppServerRunService:
         clean_content = content.strip()
         if not clean_content:
             raise AppError("validation_error", "Steer content must not be empty.", 400)
-        input_items = _build_turn_input(clean_content, attachments or [], include_file_paths=run.provider != OPENCODE_PROVIDER)
+        input_items = self._build_provider_input(run.provider, clean_content, attachments)
         accepted_at = utc_now()
         app_server = _app_server_for_provider(self.app_server, run.provider)
         chat_row = self.chats.get_chat_row_by_id(run.chat_id)
         run_settings = run.settings or self.threads.settings_for_chat(str(chat_row["project_id"]), run.chat_id)
-        self.chats.record_model_reasoning_choice(run_settings.model, run_settings.reasoning_effort)
+        if run.provider != WINDOWS_CODEX_PROVIDER:
+            self.chats.record_model_reasoning_choice(run_settings.model, run_settings.reasoning_effort)
         if run.provider == OPENCODE_PROVIDER:
             request_id = request_id or new_id("steer")
             self.chats.db.execute(
@@ -3232,24 +3235,25 @@ def _candidate_thread_ids(chat_id: str, codex_session_id: Any) -> list[str]:
     return candidates
 
 
-def _build_turn_input(content: str, attachments: list[dict[str, Any]], *, include_file_paths: bool = True) -> list[dict[str, Any]]:
+def _build_turn_input(content: str, attachments: list[dict[str, Any]], *, include_file_paths: bool = True, windows_distro: str | None = None) -> list[dict[str, Any]]:
     input_items: list[dict[str, Any]] = [{"type": "text", "text": content}]
-    file_paths: list[Path] = []
+    file_paths: list[str] = []
     for attachment in attachments:
         path = _validated_attachment_path(attachment)
         name = str(attachment.get("name") or path.name)
         kind = str(attachment.get("kind") or "file")
+        input_path = str(path) if windows_distro is None else require_windows_working_directory(str(path), windows_distro)
         if kind == "image" or _looks_like_image(path):
-            input_items.append({"type": "localImage", "path": str(path)})
+            input_items.append({"type": "localImage", "path": input_path})
         else:
-            input_items.append({"type": "mention", "name": name, "path": str(path)})
-            file_paths.append(path)
+            input_items.append({"type": "mention", "name": name, "path": input_path})
+            file_paths.append(input_path)
     if file_paths and include_file_paths:
         input_items[0]["text"] = _content_with_direct_attachment_instruction(content, file_paths)
     return input_items
 
 
-def _content_with_direct_attachment_instruction(content: str, file_paths: list[Path]) -> str:
+def _content_with_direct_attachment_instruction(content: str, file_paths: list[str]) -> str:
     lines = [
         content.rstrip(),
         "",

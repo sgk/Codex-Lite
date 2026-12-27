@@ -282,7 +282,7 @@ def create_app(config: Config | None = None) -> Starlette:
             raise AppError("usage_unavailable", "Codex usage capacity requires app-server mode.", 503)
         if provider is None:
             provider = model_provider_for_model(app_settings.model)
-        elif provider not in {"openai", OPENAI_API_PROVIDER, DEEPSEEK_PROVIDER, OPENCODE_PROVIDER}:
+        elif provider not in {"openai", OPENAI_API_PROVIDER, DEEPSEEK_PROVIDER, OPENCODE_PROVIDER, WINDOWS_CODEX_PROVIDER}:
             raise _validation_error("Unknown usage provider.", {"field": "provider"})
         capacity = await app_usage.read_capacity(provider)
         return capacity | {"provider": provider}
@@ -713,12 +713,17 @@ def create_app(config: Config | None = None) -> Starlette:
                 continue
             try:
                 accepted_model = None
+                accepted_effort = None
                 resume_request_id = None
                 if use_app_server:
-                    source = db.fetchone("SELECT provider, accepted_model, thread_id, turn_id FROM runs WHERE id = ?", (source_run_id,)) or {}
+                    source = db.fetchone("SELECT provider, accepted_model, accepted_reasoning_effort, thread_id, turn_id FROM runs WHERE id = ?", (source_run_id,)) or {}
                     accepted_model = source.get("accepted_model")
-                    if source.get("provider") == WINDOWS_CODEX_PROVIDER or model_provider_for_model(accepted_model or "") == WINDOWS_CODEX_PROVIDER:
-                        raise AppError("windows_runtime_unsupported", "Windows実行の試作では自動再開しません。", 409)
+                    accepted_provider = model_provider_for_model(accepted_model or "")
+                    if source.get("provider") == WINDOWS_CODEX_PROVIDER or accepted_provider == WINDOWS_CODEX_PROVIDER:
+                        if accepted_provider != WINDOWS_CODEX_PROVIDER or source.get("accepted_reasoning_effort") is None:
+                            raise AppError("resume_provider_unknown", "Windows実行時のモデルと思考レベルを確認できないため自動再開しません。", 409)
+                        accepted_effort = source["accepted_reasoning_effort"]
+                        resume_request_id = f"resume:{source_run_id}"
                     if source.get("provider") == OPENCODE_PROVIDER or model_provider_for_model(accepted_model or "") == OPENCODE_PROVIDER:
                         if model_provider_for_model(accepted_model or "") != OPENCODE_PROVIDER:
                             raise AppError("resume_provider_unknown", "OpenCodeの元のモデルを確認できないため自動再開しません。", 409)
@@ -745,7 +750,7 @@ def create_app(config: Config | None = None) -> Starlette:
                         if current_provider != (original_provider or "openai"):
                             raise AppError("resume_provider_unknown", "元の実行設定を確認できないため自動再開しません。", 409)
                 result = (
-                    await app_runs.submit_message(project_id, chat_id, "つづけて", request_id=resume_request_id, requested_model=accepted_model)
+                    await app_runs.submit_message(project_id, chat_id, "つづけて", request_id=resume_request_id, requested_model=accepted_model, requested_effort=accepted_effort)
                     if use_app_server
                     else runs.start_message_run(project_id, chat_id, "つづけて")
                 )
