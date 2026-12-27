@@ -134,6 +134,8 @@ Windows実行を使う場合は、`CodexLite.exe` の隣に `windows-runtime.jso
 
 入力欄の「実行環境」でWSLとWindowsを切り替えられます。WindowsはWindowsドライブ上のプロジェクトでのみ選択でき、OpenAIサブスク・既定モデル・テキスト送信専用です。
 
+WSL版Codexをnvmなどでインストールしていて試験版が見つけられない場合は、試験版の専用ホーム（`~/.local/share/codex-lite-native-trial/home`）内の `.config/codex-lite/config.toml` に `codex_path = "/絶対パス/bin/codex"` を設定します。通常のWSLホームから認証情報はコピーしません。
+
 デプロイ時は実行用と退避2世代の計最大3世代をフォルダーごと保持し、最古の退避1世代だけを削除します。各世代には `daemon/`、`remote-agent/`、設定済みの場合は `cloud-sync.json` を含む一式と、準備時刻・クライアント版・SHA256の `deployment-info.json` を残します。自動ロールバックはせず、配置失敗はログへ明示して停止します。
 
 実行用・退避・更新準備・復旧手順は、すべて既存の `Codex Lite` フォルダー内に置き、デスクトップ直下に新たな項目を増やしません。旧来の親直下にEXEがある配置は、新方式の初回デプロイ時に内側へ移行し、ショートカットを `current/CodexLite.exe` へ更新します。
