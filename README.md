@@ -121,7 +121,7 @@ make debug-build
 
 通常版を動かしたまま試験版を別置きする場合は、Windows PowerShellで `scripts/install-native-trial.ps1` を実行します。Remote Agentのビルド成果物が必要ですが、試験版にはAgentもクラウド同期設定も入れません。デスクトップの `Codex Lite Native Trial` に新規配置するだけで、どちらのアプリも終了・起動しません。試験版は専用のWindows UI状態とWSLホームを使用し、通常版の会話やログイン設定を引き継ぎません。
 
-既存の試験版だけを更新する場合は、試験版のウィンドウを閉じてから `scripts/install-native-trial.ps1 -Update` を実行します。通常版を閉じる必要はありません。試験版が開いていれば、スクリプトはファイルを差し替えずに停止します。既存の `windows-runtime.json` は上書きしません。
+既存の試験版だけを更新して起動する場合は、`scripts/install-native-trial.ps1 -Update -Restart` を実行します。ビルド成功後に試験版だけを正常終了し、配置を確認して再起動します。通常版は閉じません。`-Restart` を省略した場合は、試験版を手動で閉じてから更新します。既存の `windows-runtime.json` は上書きしません。
 
 Windows実行を使う場合は、`CodexLite.exe` の隣に `windows-runtime.json` を置きます。値は実在するファイル・専用ホームのWSL絶対パスに置き換えてください。専用ホームにはWindows版CodexでChatGPTへのログインが必要です。このJSONにはキーやトークンを書きません。
 

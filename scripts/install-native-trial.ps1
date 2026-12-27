@@ -1,7 +1,10 @@
 # Install a separate, offline test copy. Never changes the regular installation.
-param([switch]$Update, [switch]$BuildOnly)
+param([switch]$Update, [switch]$BuildOnly, [switch]$Restart)
 
 $ErrorActionPreference = "Stop"
+if ($Restart -and (-not $Update -or $BuildOnly)) {
+    throw "-Restart requires -Update and cannot be used with -BuildOnly."
+}
 $desktop = [Environment]::GetFolderPath("DesktopDirectory")
 if (-not $desktop -or -not (Test-Path -LiteralPath $desktop -PathType Container)) {
     throw "Windows desktop directory not found."
@@ -36,10 +39,30 @@ if ($BuildOnly) {
 }
 $trialExe = Join-Path $destination "CodexLite.exe"
 if ($Update) {
-    $runningTrial = Get-Process -Name CodexLite -ErrorAction SilentlyContinue |
-        Where-Object { $_.Path -eq $trialExe }
+    $runningTrial = @(Get-Process -Name CodexLite -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -eq $trialExe })
     if ($runningTrial) {
-        throw "Close the trial client before updating it: $trialExe"
+        if (-not $Restart) {
+            throw "Close the trial client before updating it: $trialExe"
+        }
+        $ancestors = @{}
+        $ancestorId = $PID
+        while ($ancestorId -and -not $ancestors.ContainsKey($ancestorId)) {
+            $procInfo = Get-CimInstance Win32_Process -Filter "ProcessId = $ancestorId"
+            if (-not $procInfo) { break }
+            $ancestors[$ancestorId] = $true
+            $ancestorId = [int]$procInfo.ParentProcessId
+        }
+        foreach ($process in $runningTrial) {
+            if ($ancestors.ContainsKey($process.Id)) {
+                throw "The trial client is a parent of this installer. No files were replaced."
+            }
+        }
+        foreach ($process in $runningTrial) {
+            if (-not $process.HasExited -and (-not $process.CloseMainWindow() -or -not $process.WaitForExit(30000))) {
+                throw "The trial client did not exit normally. No files were replaced."
+            }
+        }
     }
 } else {
     New-Item -ItemType Directory -Path $destination | Out-Null
@@ -59,3 +82,15 @@ foreach ($required in @("CodexLite.exe", "CodexLite.dll", "run-daemon.sh", "daem
     }
 }
 Write-Host "Installed and verified: $trialExe"
+if ($Restart) {
+    foreach ($forbidden in @("remote-agent", "cloud-sync.json", "remote-oauth.json", "remote-oauth.local.json")) {
+        if (Test-Path -LiteralPath (Join-Path $destination $forbidden)) {
+            throw "Unexpected cloud sync files in the trial. It was not started: $forbidden"
+        }
+    }
+    $process = Start-Process -FilePath $trialExe -WorkingDirectory $destination -PassThru
+    if (-not $process.WaitForInputIdle(15000) -or $process.HasExited) {
+        throw "Files were updated, but the trial window did not start."
+    }
+    Write-Host "Trial client restarted (PID $($process.Id))."
+}
