@@ -17,7 +17,7 @@ from .util.time import utc_now
 
 
 class AutomationRunner(Protocol):
-    async def start_message_run(self, project_id: str, chat_id: str, content: str) -> dict:
+    async def start_message_run(self, project_id: str, chat_id: str, content: str, *, execution_environment: str) -> dict:
         ...
 
 
@@ -53,6 +53,7 @@ class AutomationService:
         enabled: bool = True,
         schedule_kind: str = "interval_minutes",
         *,
+        execution_environment: str = "chat",
         weekdays: list[int] | None = None,
         start_minute: int | None = None,
         end_minute: int | None = None,
@@ -62,16 +63,17 @@ class AutomationService:
         clean_name = _clean_required(name, "Automation name must not be empty.")
         clean_prompt = _clean_prompt_required(prompt, "Automation prompt must not be empty.")
         kind, schedule_value = _validated_schedule(schedule_kind, interval_minutes)
+        environment = _validated_execution_environment(execution_environment)
         window = ScheduleWindow().updated(weekdays, start_minute, end_minute)
         automation_id = new_id("aut")
         self.db.execute(
             """
-            INSERT INTO automations(id, project_id, chat_id, name, prompt, schedule_kind, interval_minutes,
+            INSERT INTO automations(id, project_id, chat_id, name, prompt, schedule_kind, interval_minutes, execution_environment,
                                     weekday_mask, start_minute, end_minute, enabled, running,
                                     next_run_at, last_run_at, last_error, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, NULL, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, NULL, ?, ?)
             """,
-            (automation_id, project_id, chat_id, clean_name, clean_prompt, kind, schedule_value,
+            (automation_id, project_id, chat_id, clean_name, clean_prompt, kind, schedule_value, environment,
              window.weekday_mask, window.start_minute, window.end_minute, int(enabled),
              _next_run_at(kind, schedule_value, now, window) if enabled else None, now, now),
         )
@@ -99,11 +101,13 @@ class AutomationService:
         enabled: bool | None = None,
         schedule_kind: str | None = None,
         *,
+        execution_environment: str | None = None,
         weekdays: list[int] | None = None,
         start_minute: int | None = None,
         end_minute: int | None = None,
     ) -> dict:
         current = self._get_automation_row(project_id, chat_id, automation_id)
+        environment = _validated_execution_environment(current["execution_environment"] if execution_environment is None else execution_environment)
         new_enabled = bool(current["enabled"]) if enabled is None else bool(enabled)
         self._ensure_chat_can_automate(project_id, chat_id, new_enabled)
         clean_name = current["name"] if name is None else _clean_required(name, "Automation name must not be empty.")
@@ -122,11 +126,11 @@ class AutomationService:
         self.db.execute(
             """
             UPDATE automations
-            SET name = ?, prompt = ?, schedule_kind = ?, interval_minutes = ?, weekday_mask = ?, start_minute = ?, end_minute = ?,
+            SET name = ?, prompt = ?, schedule_kind = ?, interval_minutes = ?, execution_environment = ?, weekday_mask = ?, start_minute = ?, end_minute = ?,
                 enabled = ?, next_run_at = ?, last_error = CASE WHEN ? THEN NULL ELSE last_error END, updated_at = ?
             WHERE id = ?
             """,
-            (clean_name, clean_prompt, kind, schedule_value, window.weekday_mask, window.start_minute, window.end_minute,
+            (clean_name, clean_prompt, kind, schedule_value, environment, window.weekday_mask, window.start_minute, window.end_minute,
              int(new_enabled), next_run_at, int(new_enabled), now, automation_id),
         )
         self._notify_changed(chat_id)
@@ -264,7 +268,10 @@ async def _execute_automation(service: AutomationService, runner: AutomationRunn
         if not bool(chat.get("can_continue", 1)):
             service.disable(automation_id, str(chat.get("continue_disabled_reason") or "チャットを継続できないため無効化しました。"))
             return None
-        result = runner.start_message_run(str(automation["project_id"]), str(automation["chat_id"]), str(automation["prompt"]))
+        result = runner.start_message_run(
+            str(automation["project_id"]), str(automation["chat_id"]), str(automation["prompt"]),
+            execution_environment=automation["execution_environment"],
+        )
         if inspect.isawaitable(result):
             result = await result
         service.mark_finished(automation_id)
@@ -273,6 +280,12 @@ async def _execute_automation(service: AutomationService, runner: AutomationRunn
         service.mark_finished(automation_id, _short_error(exc))
         _log_scheduler_error("automation_run_error", exc, automation_id)
         return None
+
+
+def _validated_execution_environment(value: str) -> str:
+    if value not in {"chat", "wsl", "windows"}:
+        raise AppError("automation_invalid_execution_environment", "実行環境は「チャットに従う」「WSL」「Windows」から選択してください。", 422)
+    return value
 
 
 def _clean_required(value: str, message: str) -> str:

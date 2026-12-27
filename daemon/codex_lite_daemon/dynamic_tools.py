@@ -38,6 +38,11 @@ class CodexLiteDynamicTools:
     @property
     def specs(self) -> list[dict[str, Any]]:
         schedule_properties = {
+            "execution_environment": {
+                "type": "string",
+                "enum": ["chat", "wsl", "windows"],
+                "description": "実行環境。chat=チャットの設定に従う（既定）、wsl=WSL、windows=Windows。",
+            },
             "schedule_kind": {
                 "type": "string",
                 "enum": ["interval_minutes", "hourly_minute", "daily_time"],
@@ -166,6 +171,7 @@ class CodexLiteDynamicTools:
                     _required_integer(args, "schedule_value"),
                     _required_boolean(args, "enabled"),
                     _required_string(args, "schedule_kind", 40),
+                    execution_environment=_required_string(args, "execution_environment", 20) if "execution_environment" in args else "chat",
                     weekdays=args.get("weekdays"),
                     start_minute=_optional_integer(args, "start_minute"),
                     end_minute=_optional_integer(args, "end_minute"),
@@ -175,7 +181,7 @@ class CodexLiteDynamicTools:
             if tool == UPDATE_AUTOMATION_TOOL:
                 automation_id = _required_string(args, "automation_id", 200)
                 update_keys = {"name", "prompt", "schedule_kind", "schedule_value", "enabled",
-                               "weekdays", "start_minute", "end_minute"} & args.keys()
+                               "weekdays", "start_minute", "end_minute", "execution_environment"} & args.keys()
                 if not update_keys:
                     raise AppError("validation_error", "変更する項目がありません。", 400)
                 item = self.automations.update_automation(
@@ -187,6 +193,7 @@ class CodexLiteDynamicTools:
                     interval_minutes=_optional_integer(args, "schedule_value"),
                     enabled=_optional_boolean(args, "enabled"),
                     schedule_kind=_optional_string(args, "schedule_kind", 40),
+                    execution_environment=_optional_string(args, "execution_environment", 20),
                     weekdays=args.get("weekdays"),
                     start_minute=_optional_integer(args, "start_minute"),
                     end_minute=_optional_integer(args, "end_minute"),

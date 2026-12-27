@@ -1188,22 +1188,33 @@ async def test_automation_follows_the_saved_chat_execution_environment(linux_tmp
         automation = (await client.post(base + "/automations", json={
             "name": "schedule", "prompt": "scheduled task", "interval_minutes": 30,
         })).json()
-        run = base + f"/automations/{automation['id']}/run"
+        assert automation["executionEnvironment"] == "chat"
+        automation_url = base + f"/automations/{automation['id']}"
+        run = automation_url + "/run"
         assert (await client.get(base + "/settings")).json()["windowsExecution"] is None
         assert (await client.post(run)).status_code == 200
         setting = {"enabled": True, "model": "native", "reasoningEffort": "xhigh"}
         assert (await client.patch(base + "/windows-execution", json=setting)).json() == setting
         assert (await client.get(base + "/settings")).json()["windowsExecution"] == setting
         assert (await client.post(run)).status_code == 200
+        assert (await client.patch(automation_url, json={"execution_environment": "mac"})).status_code == 422
+        assert (await client.patch(automation_url, json={"execution_environment": "wsl"})).json()["executionEnvironment"] == "wsl"
+        assert (await client.post(run)).status_code == 200
         app.state.db.execute("INSERT INTO runs(id, chat_id, status) VALUES ('busy', ?, 'queued')", (chat["id"],))
         assert (await client.patch(base + "/windows-execution", json=setting | {"enabled": False})).status_code == 409
         app.state.db.execute("DELETE FROM runs WHERE id = 'busy'")
         assert (await client.patch(base + "/windows-execution", json=setting | {"enabled": False})).status_code == 200
+        assert (await client.patch(automation_url, json={"execution_environment": "windows"})).json()["executionEnvironment"] == "windows"
+        assert (await client.post(run)).status_code == 200
+        assert (await client.get(base + "/settings")).json()["windowsExecution"]["enabled"] is False
+        assert (await client.patch(automation_url, json={"execution_environment": "chat"})).json()["executionEnvironment"] == "chat"
         assert (await client.post(run)).status_code == 200
 
     assert [kwargs for _, kwargs in calls] == [
         {"requested_model": cfg.model},
-        {"requested_model": "windows-openai:native", "requested_effort": "xhigh"},
+        {"requested_model": "windows-openai:native", "requested_effort": "xhigh", "remember_execution": False},
+        {"requested_model": cfg.model},
+        {"requested_model": "windows-openai:native", "requested_effort": "xhigh", "remember_execution": False},
         {"requested_model": cfg.model},
     ]
     assert all(args == (project["id"], chat["id"], "scheduled task") for args, _ in calls)
@@ -1357,22 +1368,22 @@ async def test_chat_automation_due_run_uses_existing_chat(linux_tmp_path: Path) 
     project = projects.create_project(str(project_dir))
     chat = chats.create_chat(project["id"], "daily")
     prompt = "## Check\n\n- status\n- tests"
-    automation = automations.create_automation(project["id"], chat["id"], "check", prompt, 5, enabled=True)
+    automation = automations.create_automation(project["id"], chat["id"], "check", prompt, 5, enabled=True, execution_environment="windows")
     db.execute("UPDATE automations SET next_run_at = ? WHERE id = ?", ("2026-01-01T00:00:00Z", automation["id"]))
 
     class RecordingRunner:
         def __init__(self) -> None:
-            self.calls: list[tuple[str, str, str]] = []
+            self.calls: list[tuple[str, str, str, str]] = []
 
-        async def start_message_run(self, project_id: str, chat_id: str, content: str) -> dict:
-            self.calls.append((project_id, chat_id, content))
+        async def start_message_run(self, project_id: str, chat_id: str, content: str, *, execution_environment: str) -> dict:
+            self.calls.append((project_id, chat_id, content, execution_environment))
             return {"id": "run_1"}
 
     runner = RecordingRunner()
 
     await _run_due_automations(automations, runner)
 
-    assert runner.calls == [(project["id"], chat["id"], prompt)]
+    assert runner.calls == [(project["id"], chat["id"], prompt, "windows")]
     row = db.fetchone("SELECT running, enabled, last_run_at, next_run_at, last_error FROM automations WHERE id = ?", (automation["id"],))
     assert row is not None
     assert row["running"] == 0

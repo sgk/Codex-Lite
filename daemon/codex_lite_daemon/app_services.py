@@ -1238,7 +1238,7 @@ class AppServerRunService:
 
     async def submit_message(
         self, project_id: str, chat_id: str, content: str, attachments: list[dict[str, Any]] | None = None,
-        request_id: str | None = None, *, requested_model: str | None = None, requested_effort: str | None = None, handoff_preview: bool = False, handoff_confirmation: tuple[str, str] | None = None,
+        request_id: str | None = None, *, requested_model: str | None = None, requested_effort: str | None = None, handoff_preview: bool = False, handoff_confirmation: tuple[str, str] | None = None, remember_execution: bool = True,
     ) -> dict:
         """Save acceptance immediately; execution is owned by the daemon."""
         project = self.projects.get_project_row(project_id)
@@ -1286,7 +1286,7 @@ class AppServerRunService:
         run_id = new_id("run")
         handoff = None
         with self.chats.db.transaction():
-            if requested_effort is not None and model_provider_for_model(settings.model) == WINDOWS_CODEX_PROVIDER:
+            if remember_execution and requested_effort is not None and model_provider_for_model(settings.model) == WINDOWS_CODEX_PROVIDER:
                 self.chats.set_windows_execution(chat_id, True, codex_model(settings.model), settings.reasoning_effort, only_if_missing=True)
             if handoff_confirmation is not None:
                 handoff = confirmed_handoff(self.chats, chat_id, *handoff_confirmation)

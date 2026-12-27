@@ -80,17 +80,24 @@ def create_app(config: Config | None = None) -> Starlette:
     app_usage = AppServerUsageService(app_servers, usage_tracking=usage_tracking)
     runs.recover_stale_runs()
     use_app_server = cfg.runner_mode == "app-server"
-    async def submit_automation(project_id: str, chat_id: str, content: str) -> dict:
+    async def submit_automation(project_id: str, chat_id: str, content: str, *, execution_environment: str) -> dict:
+        if not use_app_server:
+            if execution_environment == "windows":
+                raise AppError("windows_runtime_unavailable", "このデーモンの実行モードではWindows版Codexを利用できません。", 409)
+            return runs.start_message_run(project_id, chat_id, content)
         execution = chats.get_windows_execution(chat_id)
-        if execution and execution["enabled"]:
+        if execution_environment == "windows" or (execution_environment == "chat" and execution and execution["enabled"]):
+            # An explicit Windows automation can use its chat's remembered
+            # Windows choices even while manual sends are set to WSL.
             return await app_runs.submit_message(
-                project_id, chat_id, content, requested_model=WINDOWS_CODEX_MODEL_PREFIX + execution["model"],
-                requested_effort=execution["reasoningEffort"],
+                project_id, chat_id, content, requested_model=WINDOWS_CODEX_MODEL_PREFIX + (execution["model"] if execution else ""),
+                requested_effort=execution["reasoningEffort"] if execution else "",
+                remember_execution=False,
             )
         settings = app_threads.settings_for_chat(project_id, chat_id)
         return await app_runs.submit_message(project_id, chat_id, content, requested_model=settings.model)
 
-    automation_runner = SimpleNamespace(start_message_run=submit_automation) if use_app_server else runs
+    automation_runner = SimpleNamespace(start_message_run=submit_automation)
     remote_gateway = RemoteGateway(db, projects, chats, app_threads, runs, app_runs, app_settings, transcript_import, use_app_server)
     automations.set_change_listener(remote_gateway.mark_catalog_changed)
     dynamic_tools.set_change_listener(remote_gateway.mark_catalog_changed)
@@ -561,6 +568,7 @@ def create_app(config: Config | None = None) -> Starlette:
 
     @post("/projects/{project_id}/chats/{chat_id}/automations")
     async def create_automation(project_id: str, chat_id: str, body: dict) -> dict:
+        execution_environment = _optional_str(body, "execution_environment")
         automation = automations.create_automation(
             project_id,
             chat_id,
@@ -569,6 +577,7 @@ def create_app(config: Config | None = None) -> Starlette:
             _required_int(body, "interval_minutes", minimum=0),
             _optional_bool(body, "enabled", True),
             _optional_str(body, "schedule_kind") or "interval_minutes",
+            execution_environment="chat" if execution_environment is None else execution_environment,
             weekdays=body.get("weekdays"),
             start_minute=_optional_int(body, "start_minute"),
             end_minute=_optional_int(body, "end_minute"),
@@ -586,6 +595,7 @@ def create_app(config: Config | None = None) -> Starlette:
             _optional_int(body, "interval_minutes", minimum=0),
             _optional_bool(body, "enabled", None),
             _optional_str(body, "schedule_kind"),
+            execution_environment=_optional_str(body, "execution_environment"),
             weekdays=body.get("weekdays"),
             start_minute=_optional_int(body, "start_minute"),
             end_minute=_optional_int(body, "end_minute"),

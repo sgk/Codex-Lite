@@ -1986,6 +1986,15 @@
                                 </Grid>
                                 <Border Grid.Row="2" Background="White" BorderBrush="#D6DCE5" BorderThickness="1" Padding="10" Margin="0,0,0,10">
                                     <StackPanel>
+                                        <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
+                                            <TextBlock Text="実行環境" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                            <ComboBox x:Name="AutomationExecutionEnvironmentBox" Width="148" SelectedValuePath="Tag"
+                                                      AutomationProperties.Name="実行環境" SelectionChanged="AutomationScheduleInput_Changed">
+                                                <ComboBoxItem Content="チャットに従う" Tag="chat"/>
+                                                <ComboBoxItem Content="WSL" Tag="wsl"/>
+                                                <ComboBoxItem Content="Windows" Tag="windows"/>
+                                            </ComboBox>
+                                        </StackPanel>
                                         <TextBlock Text="実行予定" FontWeight="SemiBold" Margin="0,0,0,8"/>
                                         <StackPanel Orientation="Horizontal" Margin="0,0,0,7">
                                             <RadioButton x:Name="AutomationIntervalRadio" GroupName="AutomationSchedule" Content="一定間隔" Width="110" IsChecked="True" Checked="AutomationScheduleKind_Changed"/>

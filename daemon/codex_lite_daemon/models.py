@@ -54,6 +54,7 @@ def automation_out(row: dict) -> dict:
         "name": row["name"],
         "prompt": row["prompt"],
         "scheduleKind": row["schedule_kind"],
+        "executionEnvironment": row.get("execution_environment", "chat"),
         "intervalMinutes": row["interval_minutes"],
         "weekdays": [day for day in range(1, 8) if row["weekday_mask"] & (1 << (day - 1))],
         "startMinute": row["start_minute"],

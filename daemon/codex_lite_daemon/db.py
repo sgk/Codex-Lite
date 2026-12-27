@@ -229,6 +229,7 @@ CREATE TABLE IF NOT EXISTS automations (
   name TEXT NOT NULL,
   prompt TEXT NOT NULL,
   schedule_kind TEXT NOT NULL CHECK(schedule_kind IN ('interval_minutes', 'hourly_minute', 'daily_time')),
+  execution_environment TEXT NOT NULL DEFAULT 'chat' CHECK(execution_environment IN ('chat', 'wsl', 'windows')),
   interval_minutes INTEGER NOT NULL,
   weekday_mask INTEGER NOT NULL DEFAULT 127 CHECK(weekday_mask BETWEEN 1 AND 127),
   start_minute INTEGER NOT NULL DEFAULT 0 CHECK(start_minute BETWEEN 0 AND 1439),
@@ -352,6 +353,11 @@ class Database:
             if "hourly_minute" not in automation_sql or "daily_time" not in automation_sql:
                 self._migrate_automation_schedule_kinds()
             automation_columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(automations)")}
+            if "execution_environment" not in automation_columns:
+                self._conn.execute(
+                    "ALTER TABLE automations ADD COLUMN execution_environment TEXT NOT NULL DEFAULT 'chat' "
+                    "CHECK(execution_environment IN ('chat', 'wsl', 'windows'))"
+                )
             for name, default, lower, upper in (
                 ("weekday_mask", 127, 1, 127), ("start_minute", 0, 0, 1439), ("end_minute", 1439, 0, 1439),
             ):

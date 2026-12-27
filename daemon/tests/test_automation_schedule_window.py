@@ -50,7 +50,8 @@ async def test_overdue_automation_does_not_run_outside_window_but_manual_run_is_
     calls = []
 
     class Runner:
-        async def start_message_run(self, project_id, chat_id, prompt):
+        async def start_message_run(self, project_id, chat_id, prompt, *, execution_environment):
+            assert execution_environment == "chat"
             calls.append(prompt)
             return {"id": "run"}
 

@@ -144,11 +144,18 @@ public sealed record AutomationDto(
     string UpdatedAt,
     int[] Weekdays,
     int StartMinute,
-    int EndMinute)
+    int EndMinute,
+    string ExecutionEnvironment = "chat")
 {
     public string DisplayNextRunAt => Enabled && NextRunAt is null ? "該当する予定なし" : FormatLocalTime(NextRunAt);
 
     public string DisplayWindow => $"{FormatWeekdays(Weekdays)} {FormatMinute(StartMinute)}〜{FormatMinute(EndMinute)}";
+    public string DisplayExecutionEnvironment => ExecutionEnvironment switch
+    {
+        "wsl" => "WSL",
+        "windows" => "Windows",
+        _ => "チャットに従う",
+    };
 
     internal static string FormatWeekdays(int[] days) =>
         days.Length == 7 ? "全曜日" : string.Join("・", days.Select(day => "月火水木金土日"[day - 1]));

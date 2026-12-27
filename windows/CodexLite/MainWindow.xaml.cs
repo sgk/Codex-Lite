@@ -6059,7 +6059,7 @@ public partial class MainWindow : Window
         }
         AutomationDetailsNameText.Text = automation.Name;
         AutomationDetailsStateText.Text = automation.DisplayState;
-        AutomationDetailsScheduleText.Text = $"{automation.DisplaySchedule} / {automation.DisplayWindow}";
+        AutomationDetailsScheduleText.Text = $"{automation.DisplaySchedule} / {automation.DisplayWindow} / 実行環境: {automation.DisplayExecutionEnvironment}";
         AutomationDetailsNextRunText.Text = $"次回実行: {automation.DisplayNextRunAt}";
         AutomationDetailsLastRunText.Text = $"最終実行: {automation.DisplayLastRunAt}";
         AutomationDetailsErrorText.Text = string.IsNullOrWhiteSpace(automation.LastError) ? "" : $"最終エラー: {automation.LastError}";
@@ -6088,6 +6088,7 @@ public partial class MainWindow : Window
         try
         {
             AutomationNameBox.Text = "";
+            AutomationExecutionEnvironmentBox.SelectedValue = "chat";
             SelectAutomationScheduleKind("interval_minutes");
             AutomationIntervalBox.Text = "60";
             AutomationMinuteBox.SelectedItem = 0;
@@ -6197,6 +6198,7 @@ public partial class MainWindow : Window
         {
             AutomationEditorTitleText.Text = automation is null ? "新しいオートメーション" : "オートメーションを編集";
             AutomationNameBox.Text = automation?.Name ?? "";
+            AutomationExecutionEnvironmentBox.SelectedValue = automation?.ExecutionEnvironment ?? "chat";
             SelectAutomationScheduleKind(automation?.ScheduleKind ?? "interval_minutes");
             AutomationIntervalBox.Text = (automation is { ScheduleKind: "interval_minutes" } ? automation.IntervalMinutes : 60).ToString(CultureInfo.InvariantCulture);
             AutomationMinuteBox.SelectedItem = automation is { ScheduleKind: "hourly_minute" } ? automation.IntervalMinutes : 0;
@@ -6241,7 +6243,7 @@ public partial class MainWindow : Window
         try
         {
             var created = await _client.CreateAutomationAsync(project.Id, chat.Id, name, prompt, scheduleKind, scheduleValue,
-                AutomationEnabledBox.IsChecked == true, window);
+                AutomationEnabledBox.IsChecked == true, window, SelectedAutomationExecutionEnvironment());
             if (created is not null)
             {
                 _automations.Add(created);
@@ -6307,7 +6309,7 @@ public partial class MainWindow : Window
                 return;
             }
             var updated = await _client.UpdateAutomationAsync(project.Id, chat.Id, _automationEditorTarget.Id, name, prompt,
-                scheduleKind, scheduleValue, AutomationEnabledBox.IsChecked == true, window);
+                scheduleKind, scheduleValue, AutomationEnabledBox.IsChecked == true, window, SelectedAutomationExecutionEnvironment());
             if (updated is not null)
             {
                 ReplaceAutomation(updated);
@@ -6534,11 +6536,14 @@ public partial class MainWindow : Window
         return new AutomationWindowInput(days, start.Hour * 60 + start.Minute, end.Hour * 60 + end.Minute);
     }
 
+    private string SelectedAutomationExecutionEnvironment() => AutomationExecutionEnvironmentBox.SelectedValue as string ?? "chat";
+
     private bool AutomationEditorHasChanges(AutomationDto automation, string scheduleKind, int scheduleValue, AutomationWindowInput window)
     {
         return CleanAutomationName(AutomationNameBox.Text) != automation.Name
             || CleanAutomationPrompt(AutomationPromptBox.Text) != automation.Prompt
             || scheduleKind != automation.ScheduleKind
+            || SelectedAutomationExecutionEnvironment() != automation.ExecutionEnvironment
             || scheduleValue != automation.IntervalMinutes
             || !window.Weekdays.SequenceEqual(automation.Weekdays)
             || window.StartMinute != automation.StartMinute
