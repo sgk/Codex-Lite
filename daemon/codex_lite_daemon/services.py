@@ -170,6 +170,10 @@ class ChatService:
         rows = self.db.fetchall(
             """
             SELECT c.*,
+                   COALESCE((SELECT COALESCE(parent.codex_session_id, parent.id)
+                        FROM chat_provider_threads t JOIN chats parent ON parent.id=t.chat_id
+                        WHERE t.thread_id=c.parent_thread_id AND t.provider='windows-openai'
+                          AND parent.project_id=c.project_id LIMIT 1), c.parent_thread_id) AS visible_parent_thread_id,
                    EXISTS(SELECT 1 FROM automations a WHERE a.project_id = c.project_id AND a.chat_id = c.id) AS has_automation,
                    EXISTS(SELECT 1 FROM automations a WHERE a.project_id = c.project_id AND a.chat_id = c.id AND a.enabled = 1) AS has_enabled_automation
             FROM chats c

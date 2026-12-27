@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
@@ -14,7 +13,7 @@ from .errors import AppError
 from .openai_api import OPENAI_API_PROVIDER, api_home, read_openai_api_key
 from .opencode import OPENCODE_PROVIDER, OpenCodeClient
 from .process_env import codex_process_env
-from .windows_runtime import WINDOWS_CODEX_PROVIDER, native_app_server_launch, require_windows_working_directory
+from .windows_runtime import WINDOWS_CODEX_PROVIDER, native_app_server_launch, native_runtime_paths, require_windows_working_directory
 from .runner.codex_runner import CodexRunner
 
 
@@ -312,12 +311,7 @@ class AppServerClient:
 
     def validate_native_launch(self) -> tuple[str, dict[str, str]]:
         try:
-            if config_path := os.environ.get("CODEX_LITE_WINDOWS_RUNTIME_CONFIG"):
-                options = json.loads(Path(config_path).read_text(encoding="utf-8"))
-                if not isinstance(options, dict) or not all(isinstance(options.get(key), str) and options[key] for key in ("executable", "codexHome")):
-                    raise ValueError("Expected executable and codexHome paths.")
-                return native_app_server_launch(options["executable"], options["codexHome"])
-            return native_app_server_launch(os.environ["CODEX_LITE_WINDOWS_CODEX"], os.environ["CODEX_LITE_WINDOWS_CODEX_HOME"])
+            return native_app_server_launch(*native_runtime_paths())
         except (OSError, KeyError, ValueError) as exc:
             raise AppError("windows_runtime_unavailable", "windows-runtime.json にWindows版Codexの実行ファイルと専用ホームを設定してください。", 409) from exc
 
@@ -520,8 +514,6 @@ class AppServerClient:
         return codex_process_env(self.config)
 
     def _command_args(self, codex: str, model_provider: str | None = None) -> list[str]:
-        if self.provider == WINDOWS_CODEX_PROVIDER:
-            return [codex, "-c", 'forced_login_method="chatgpt"', "app-server", "--listen", "stdio://"]
         args = [codex]
         if self.config.auto_compact_token_limit > 0:
             args.extend(
@@ -533,6 +525,8 @@ class AppServerClient:
                 ]
             )
         provider = model_provider or self.provider or self._desired_model_provider
+        if provider == WINDOWS_CODEX_PROVIDER:
+            args.extend(["-c", 'forced_login_method="chatgpt"'])
         if provider == OPENAI_API_PROVIDER:
             args.extend(["-c", 'cli_auth_credentials_store="ephemeral"', "-c", 'forced_login_method="api"',
                          "-c", 'model_provider="openai"', "-c", 'openai_base_url="https://api.openai.com/v1"'])

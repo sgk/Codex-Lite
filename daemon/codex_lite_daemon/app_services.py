@@ -30,9 +30,9 @@ from .openai_api import OPENAI_API_PROVIDER, codex_model, read_openai_api_key
 from .opencode import MODEL_ID as OPENCODE_MODEL_ID, OPENCODE_PREFIX, OPENCODE_PROVIDER
 from .run_service import EventHub
 from .services import ChatService, MessageService, ProjectService
-from .transcript_import import JSONL_HISTORY_PROVIDERS, TranscriptImportService
+from .transcript_import import JSONL_HISTORY_PROVIDERS, TranscriptImportService, TranscriptSession
 from .usage_tracking import UsageTrackingService
-from .windows_runtime import WINDOWS_CODEX_PROVIDER, WINDOWS_CODEX_MODEL_PREFIX, require_windows_working_directory
+from .windows_runtime import WINDOWS_CODEX_PROVIDER, WINDOWS_CODEX_MODEL_PREFIX, require_windows_working_directory, windows_history_home, windows_path_to_wsl
 from .util.ids import new_id
 from .util.time import utc_now
 
@@ -81,7 +81,35 @@ class AppServerThreadService:
         project = self.projects.get_project_row(project_id)
         if sync:
             await asyncio.to_thread(self.transcripts.index_project, project)
+            await self._index_running_windows_children(project)
         return self.chats.list_chats(project_id)
+
+    async def _index_running_windows_children(self, project: dict) -> None:
+        db = self.chats.db
+        project_id = project["id"]
+        roots = db.fetchall("""SELECT t.thread_id FROM chat_provider_threads t JOIN chats c ON c.id=t.chat_id
+                            WHERE t.provider=? AND c.project_id=? AND c.archived_at IS NULL""",
+                            (WINDOWS_CODEX_PROVIDER, project_id))
+        if not roots:
+            return
+        client = _app_server_for_provider(self.app_server, WINDOWS_CODEX_PROVIDER)
+        if not getattr(client, "is_running", False):
+            return
+        rows = await self._native_thread_list(project["path"], archived=False, subagents=True, running_only=True)
+        active = await asyncio.to_thread(self._windows_import_sessions, rows)
+        known = {row["thread_id"] for row in roots}
+        already_mapped = {row["thread_id"] for row in db.fetchall("SELECT thread_id FROM chat_provider_threads")}
+        children = []
+        pending = [session for session in active if session.id not in already_mapped]
+        while pending:
+            ready = [session for session in pending if session.parent_thread_id in known and session.id not in known]
+            if not ready:
+                break
+            children.extend(ready)
+            known.update(session.id for session in ready)
+            pending = [session for session in pending if session.id not in known]
+        if children:
+            await asyncio.to_thread(self.transcripts.index_project, project, {Path(project["path"]): children})
 
     def add_history_status(self, project_id: str, chats: list[dict]) -> None:
         if not chats:
@@ -313,11 +341,13 @@ class AppServerThreadService:
         return sorted(sources, key=lambda source: (source[1] != primary, source[0] != "openai"))
 
     async def _subagent_histories(self, project_id: str, sources: list[tuple[str, str, str | None]]) -> list[tuple[dict, list[tuple[str, str, str | None]], bool]]:
-        # Only the subscription state DB is indexed here; never infer provider or parent from a title.
+        windows_roots = {thread_id for provider, thread_id, _ in sources if provider == WINDOWS_CODEX_PROVIDER}
+        native_children = await self._native_subagent_histories(project_id, windows_roots) if windows_roots else []
+        # WSL uses its state metadata. Never infer provider or parent from a title.
         state = self.transcripts.codex_state
         roots = {thread_id for provider, thread_id, _ in sources if provider == "openai"}
         if state is None or not roots:
-            return []
+            return native_children
         project_path = Path(self.projects.get_project_row(project_id)["path"]).resolve()
         metadata = await asyncio.to_thread(state.list_threads)
         hidden_ids = {thread.id for thread in metadata if thread.hidden}
@@ -343,7 +373,110 @@ class AppServerThreadService:
         confirmed = seen | hidden_ids
         if any(row["parent_thread_id"] in seen and row["codex_session_id"] not in confirmed for row in known):
             raise AppError("subagent_history_unconfirmed", "子スレッドの履歴を確認できません。履歴を再確認してください。", 409)
-        return self._resolve_subagent_histories(project_id, reversed(ordered))
+        return [*self._resolve_subagent_histories(project_id, reversed(ordered)), *native_children]
+
+    async def _native_thread_list(self, project_path: str | None, *, archived: bool, subagents: bool = False, running_only: bool = False) -> list[dict]:
+        client = _app_server_for_provider(self.app_server, WINDOWS_CODEX_PROVIDER)
+        request = client.request_if_running if running_only else client.request
+        params = {"archived": archived, "limit": 100,
+                  "currentAccountOnly": True, "useStateDbOnly": True}
+        if project_path is not None:
+            params["cwd"] = project_path
+        if subagents:
+            params["sourceKinds"] = ["subAgent", "subAgentThreadSpawn", "subAgentOther"]
+        rows = []
+        seen_cursors = set()
+        while True:
+            response = await request("thread/list", params)
+            if not isinstance(response.get("data"), list):
+                raise AppError("windows_history_unconfirmed", "Windows側のスレッド一覧を確認できませんでした。", 502)
+            rows.extend(row for row in response["data"] if isinstance(row, dict))
+            cursor = response.get("nextCursor")
+            if cursor is None:
+                return rows
+            if not isinstance(cursor, str) or not cursor or cursor in seen_cursors:
+                raise AppError("windows_history_unconfirmed", "Windows側のスレッド一覧を最後まで確認できませんでした。", 502)
+            seen_cursors.add(cursor)
+            params["cursor"] = cursor
+
+    async def windows_import_candidates(self, project_paths: list[str] | None = None) -> list[TranscriptSession]:
+        rows = []
+        for project_path in ([None] if project_paths is None else project_paths):
+            rows.extend(await self._native_thread_list(project_path, archived=False))
+        return await asyncio.to_thread(self._windows_import_sessions, rows)
+
+    def _windows_import_sessions(self, rows: list[dict], archived: bool = False) -> list[TranscriptSession]:
+        result = []
+        distro = self.projects.config.wsl_distro_name
+        for row in rows:
+            thread_id, cwd, transcript = row.get("id"), row.get("cwd"), row.get("path")
+            if not all(isinstance(value, str) and value for value in (thread_id, cwd, transcript)) or row.get("ephemeral") or _native_guardian(row):
+                continue
+            mapped = windows_path_to_wsl(cwd, distro)
+            if mapped is None:
+                continue
+            try:
+                project = Path(mapped).resolve(strict=True)
+            except (OSError, ValueError, RuntimeError):
+                continue
+            if not project.is_dir() or (not self.projects.config.allow_mnt_c_projects and project.is_relative_to("/mnt/c")):
+                continue
+            history = self.transcripts.windows_history_path(thread_id, transcript, include_archived=archived, search=False)
+            if history is None:
+                continue
+            result.append(TranscriptSession(
+                thread_id, project, row.get("name") or row.get("preview") or "New Chat", history[1],
+                timestamp=_iso_from_epoch(row.get("recencyAt") or row.get("updatedAt")),
+                created_at=_iso_from_epoch(row.get("createdAt")),
+                archived=archived, archived_state_known=archived,
+                can_continue=True, continue_disabled_reason=None,
+                parent_thread_id=row.get("parentThreadId") if isinstance(row.get("parentThreadId"), str) else None,
+                provider=WINDOWS_CODEX_PROVIDER,
+            ))
+        return result
+
+    async def _native_subagent_histories(self, project_id: str, roots: set[str]):
+        project_path = str(self.projects.get_project_row(project_id)["path"])
+        distro = self.projects.config.wsl_distro_name
+        by_parent = {}
+        hidden = set()
+        for archived in (False, True):
+            for row in await self._native_thread_list(project_path, archived=archived, subagents=True):
+                thread_id, parent = row.get("id"), row.get("parentThreadId")
+                if not isinstance(thread_id, str) or not isinstance(parent, str) or thread_id == parent:
+                    continue
+                if not _native_thread_has_cwd(row, project_path, distro):
+                    continue
+                if _native_guardian(row):
+                    hidden.add(thread_id)
+                    continue
+                by_parent.setdefault(parent, []).append((row, archived))
+        seen, pending, ordered = set(roots), sorted(roots), []
+        while pending:
+            for row, archived in by_parent.get(pending.pop(), []):
+                thread_id = row["id"]
+                if thread_id not in seen:
+                    seen.add(thread_id)
+                    pending.append(thread_id)
+                    ordered.append((row, archived))
+        known = self.chats.db.fetchall(
+            "SELECT codex_session_id, parent_thread_id FROM chats WHERE project_id=? AND parent_thread_id IS NOT NULL",
+            (project_id,),
+        )
+        if any(row["parent_thread_id"] in seen and row["codex_session_id"] not in seen | hidden for row in known):
+            raise AppError("subagent_history_unconfirmed", "Windows側の子スレッドの履歴を確認できません。", 409)
+        result = []
+        for row, archived in reversed(ordered):
+            thread_id = row["id"]
+            owners = self.chats.db.fetchall("SELECT * FROM chats WHERE codex_session_id=? OR id=?", (thread_id, thread_id))
+            if len(owners) > 1 or (owners and (owners[0]["project_id"] != project_id or owners[0]["codex_session_id"] != thread_id)):
+                raise AppError("subagent_history_shared", "子スレッドの所属を一意に確認できません。", 409)
+            child = owners[0] if owners else {"id": thread_id, "codex_session_id": thread_id}
+            sources = self._history_sources(project_id, child) if owners else [(WINDOWS_CODEX_PROVIDER, thread_id, row.get("path"))]
+            if not any(provider == WINDOWS_CODEX_PROVIDER and candidate == thread_id for provider, candidate, _ in sources):
+                raise AppError("subagent_history_shared", "子スレッドの実行環境を確認できません。", 409)
+            result.append((child, sources, archived))
+        return result
 
     def _resolve_subagent_histories(self, project_id, threads):
         result = []
@@ -406,12 +539,15 @@ class AppServerThreadService:
         files = []
         counted = set()
         for provider, thread_id, saved_path in sources:
-            if provider in {OPENCODE_PROVIDER, WINDOWS_CODEX_PROVIDER}:
+            if provider == OPENCODE_PROVIDER:
                 continue
-            internal = provider != "openai"
-            path = self.transcripts.find_transcript_path(
-                project_path, thread_id, saved_path, include_internal=internal, include_archived=archived,
-            )
+            if provider == WINDOWS_CODEX_PROVIDER:
+                native = self.transcripts.windows_history_path(thread_id, saved_path, include_archived=archived)
+                path = native[1] if native else None
+            else:
+                path = self.transcripts.find_transcript_path(
+                    project_path, thread_id, saved_path, include_internal=provider != "openai", include_archived=archived,
+                )
             if path is None or path in counted:
                 continue
             try:
@@ -429,7 +565,7 @@ class AppServerThreadService:
             sources = self._history_sources(project_id, chat)
         return self._measure_history(project["path"], sources, chat["archived_at"] is not None)
 
-    def _archived_histories(self, project_id: str, project_path: str) -> dict[str, tuple[dict, list[tuple[str, str, str | None]]]]:
+    def _archived_histories(self, project_id: str, project_path: str, native_sessions: list[TranscriptSession] | None = None) -> dict[str, tuple[dict, list[tuple[str, str, str | None]]]]:
         db = self.chats.db
         with db._lock:
             rows = db.fetchall("SELECT * FROM chats WHERE project_id=? AND archived_at IS NOT NULL", (project_id,))
@@ -439,28 +575,41 @@ class AppServerThreadService:
                    UNION SELECT thread_id FROM handoff_hidden_threads""",
             )}
             result = {row["id"]: (row, self._history_sources(project_id, row)) for row in rows}
-        for session in self.transcripts.archived_sessions(project_path):
+        for session in [*self.transcripts.archived_sessions(project_path), *(native_sessions or [])]:
             if session.id not in known:
                 result[session.id] = (
                     {"id": session.id, "title": session.title, "archived_at": session.archived_at or session.timestamp,
                      "codex_session_id": session.id, "created_at": session.created_at, "updated_at": session.timestamp},
-                    [("openai", session.id, str(session.transcript_path) if session.transcript_path else None)],
+                    [(session.provider, session.id, str(session.transcript_path) if session.transcript_path else None)],
                 )
         return result
 
-    def list_archived_histories(self, project_id: str) -> list[dict]:
+    def list_archived_histories(self, project_id: str, native_sessions: list[TranscriptSession] | None = None) -> list[dict]:
         project_path = self.projects.get_project_row(project_id)["path"]
         result = [
             {"id": row["id"], "title": row["title"], "archivedAt": row["archived_at"],
              **self._measure_history(project_path, sources, archived=True)}
-            for row, sources in self._archived_histories(project_id, project_path).values()
+            for row, sources in self._archived_histories(project_id, project_path, native_sessions).values()
         ]
         return sorted(result, key=lambda row: (-row["totalBytes"], row["title"], row["id"]))
+
+    async def windows_archived_histories(self, project_path: str) -> list[TranscriptSession]:
+        if windows_history_home() is None:
+            return []
+        rows = await self._native_thread_list(project_path, archived=True)
+        return await asyncio.to_thread(self._windows_import_sessions, rows, True)
+
+    async def _find_archived_history(self, project_id: str, chat_id: str, project_path: str):
+        known = await asyncio.to_thread(self._archived_histories, project_id, project_path)
+        if chat_id in known:
+            return known[chat_id]
+        native = await self.windows_archived_histories(project_path)
+        return (await asyncio.to_thread(self._archived_histories, project_id, project_path, native)).get(chat_id)
 
     async def delete_archived_history(self, project_id: str, chat_id: str) -> dict:
         project_path = self.projects.get_project_row(project_id)["path"]
         async with self._archive_operation_lock:
-            entry = (await asyncio.to_thread(self._archived_histories, project_id, project_path)).get(chat_id)
+            entry = await self._find_archived_history(project_id, chat_id, project_path)
             if entry is None:
                 raise AppError("archive_not_found", "アーカイブ済み履歴が見つかりません。", 404)
             children = await self._delete_family(project_id, chat_id, entry[1], archived_only=True)
@@ -487,7 +636,7 @@ class AppServerThreadService:
     async def restore_archived_history(self, project_id: str, chat_id: str) -> dict:
         project_path = self.projects.get_project_row(project_id)["path"]
         async with self._archive_operation_lock:
-            entry = (await asyncio.to_thread(self._archived_histories, project_id, project_path)).get(chat_id)
+            entry = await self._find_archived_history(project_id, chat_id, project_path)
             if entry is None:
                 raise AppError("archive_not_found", "アーカイブ済み履歴が見つかりません。", 404)
             chat, sources = entry
@@ -547,6 +696,8 @@ class AppServerThreadService:
                     thread = self.chats.get_provider_thread(project_id, chat_id, provider)
                     if thread is None or thread["thread_id"] == thread_id:
                         self.chats.upsert_provider_thread(project_id, chat_id, provider, thread_id, restored[thread_id], history_initialized=True)
+                if any(provider == WINDOWS_CODEX_PROVIDER and thread_id == primary for provider, thread_id, _ in sources):
+                    self.chats.set_windows_execution(chat_id, True, "", "", only_if_missing=True)
                 db.executemany("DELETE FROM handoff_hidden_threads WHERE thread_id=?", [(thread_id,) for thread_id in restored])
                 db.execute("DELETE FROM handoff_cleanup WHERE archive_chat_id=?", (chat_id,))
         return self.chats.get_chat(project_id, chat_id)
@@ -661,7 +812,10 @@ class AppServerThreadService:
             states = {tuple(json.loads(row["state_key"])): json.loads(row["payload"]) for row in self.messages.db.fetchall(
                 "SELECT state_key, payload FROM history_activity_state WHERE chat_id = ?", (chat_id,))}
         upper = self.messages.db.fetchone("SELECT COALESCE(MAX(rowid), 0) AS n FROM run_events")["n"]
-        run_activity_messages, _ = _persisted_run_activity_messages(self.messages.db, chat_id, states=states, event_after=event_offset, event_until=upper)
+        run_activity_messages, _ = _persisted_run_activity_messages(
+            self.messages.db, chat_id, states=states, event_after=event_offset, event_until=upper,
+            wsl_distro=self.projects.config.wsl_distro_name,
+        )
         run_activity_windows = [(_parse_message_timestamp(str(row["started_at"] or "")),
                                 _parse_message_timestamp(str(row["finished_at"])) if row["finished_at"] else datetime.now(timezone.utc))
                                for row in self.messages.db.fetchall("""SELECT started_at, finished_at FROM runs
@@ -713,7 +867,12 @@ class AppServerThreadService:
             return self.history.page(chat_id, max(1, min(limit, 500)), before_id)
 
     def _resolve_transcript_path(self, project_id: str, project_path: str, chat_id: str, session_id: str, transcript_path: Any, provider: str) -> Path | None:
-        if provider in {OPENCODE_PROVIDER, WINDOWS_CODEX_PROVIDER}:
+        if provider == OPENCODE_PROVIDER:
+            return None
+        if provider == WINDOWS_CODEX_PROVIDER:
+            if transcript_path:
+                native = self.transcripts.windows_history_path(session_id, str(transcript_path), search=False)
+                return native[1] if native else None
             return None
         saved_path = str(transcript_path) if transcript_path else None
         include_internal = provider != "openai"
@@ -1090,7 +1249,7 @@ class AppServerRunService:
 
     def _schedule_finished_subagents(self, run_id: str, app_server: Any, run: AppServerActiveRun, item: dict[str, Any]) -> None:
         completed = _finished_subagents(item, run.thread_id)
-        if not completed or run.provider != "openai":
+        if not completed or run.provider not in {"openai", WINDOWS_CODEX_PROVIDER}:
             return
         chat = self.chats.get_chat_row_by_id(run.chat_id)
         for thread_id in completed:
@@ -1131,15 +1290,18 @@ class AppServerRunService:
 
     async def reconcile_subagent_archives(self) -> None:
         db = self.chats.db
-        client = _app_server_for_provider(self.app_server, "openai")
-        if not client.is_running:
-            return
-        rows = db.fetchall("""SELECT * FROM subagent_archive_queue WHERE done=0 AND provider='openai'
-            AND next_check_at<=? ORDER BY next_check_at, thread_id LIMIT 8""", (int(time.time()),))
-        for row in rows:
-            if row["thread_id"] not in self._subagent_archive_tasks:
-                run = AppServerActiveRun(row["parent_thread_id"], "", row["parent_chat_id"], provider=row["provider"])
-                self._start_subagent_archive(client, run, row["thread_id"])
+        for provider in ("openai", WINDOWS_CODEX_PROVIDER):
+            rows = db.fetchall("""SELECT * FROM subagent_archive_queue WHERE done=0 AND provider=?
+                AND next_check_at<=? ORDER BY next_check_at, thread_id LIMIT 8""", (provider, int(time.time())))
+            if not rows:
+                continue
+            client = _app_server_for_provider(self.app_server, provider)
+            if not client.is_running:
+                continue
+            for row in rows:
+                if row["thread_id"] not in self._subagent_archive_tasks:
+                    run = AppServerActiveRun(row["parent_thread_id"], "", row["parent_chat_id"], provider=provider)
+                    self._start_subagent_archive(client, run, row["thread_id"])
 
     async def retry_subagent_archives(self) -> None:
         try:
@@ -1164,17 +1326,27 @@ class AppServerRunService:
         db.execute("UPDATE subagent_archive_queue SET next_check_at=? WHERE thread_id=?", (int(time.time()) + 120, thread_id))
         _acquire_run_lease(app_server)
         try:
-            state_service = self.threads.transcripts.codex_state
-            if state_service is None:
-                return
-            metadata = await asyncio.to_thread(state_service.list_threads)
-            child = next((thread for thread in metadata if thread.id == thread_id), None)
-            if child is None or child.parent_thread_id != run.thread_id or getattr(child, "hidden", False):
-                return
             project_id = queued["project_id"] if queued else str(self.chats.get_chat_row_by_id(run.chat_id)["project_id"])
             project = self.projects.get_project_row(project_id)
-            if child.path != Path(project["path"]).resolve():
-                return
+            if run.provider == WINDOWS_CODEX_PROVIDER:
+                response = await app_server.request_if_running("thread/read", {"threadId": thread_id, "includeTurns": False})
+                child = response.get("thread")
+                if not isinstance(child, dict) or child.get("id") != thread_id or child.get("parentThreadId") != run.thread_id or _native_guardian(child):
+                    return
+                if not _native_thread_has_cwd(child, str(project["path"]), self.projects.config.wsl_distro_name):
+                    return
+                archived = False
+            else:
+                state_service = self.threads.transcripts.codex_state
+                if state_service is None:
+                    return
+                metadata = await asyncio.to_thread(state_service.list_threads)
+                child = next((thread for thread in metadata if thread.id == thread_id), None)
+                if child is None or child.parent_thread_id != run.thread_id or getattr(child, "hidden", False):
+                    return
+                if child.path != Path(project["path"]).resolve():
+                    return
+                archived = child.archived
             async with self.threads._archive_operation_lock, self._provider_turn_start_locks.setdefault(run.provider, asyncio.Lock()):
                 if db.fetchone("SELECT 1 FROM handoff_hidden_threads WHERE thread_id=?", (thread_id,)):
                     db.execute("UPDATE subagent_archive_queue SET done=1 WHERE thread_id=?", (thread_id,))
@@ -1190,7 +1362,7 @@ class AppServerRunService:
                 owner = owners[0]["id"] if owners else thread_id
                 ensure_unshared_history(db, owner, thread_id, active_only=False)
                 with self.threads._hold_history_chats({owner}):
-                    if not child.archived:
+                    if not archived:
                         result = await app_server.request_if_running("thread/read", {"threadId": thread_id, "includeTurns": False})
                         status = (result.get("thread") or {}).get("status") or {}
                         if status.get("type") != "idle":
@@ -1214,6 +1386,13 @@ class AppServerRunService:
             await _release_run_lease(app_server)
 
     async def start_handoff_preview(self, project_id: str, chat_id: str, request_id: str | None = None) -> dict:
+        execution = self.chats.get_windows_execution(chat_id)
+        if execution and execution["enabled"]:
+            return await self.submit_message(
+                project_id, chat_id, PREVIEW_PROMPT, request_id=request_id,
+                requested_model=WINDOWS_CODEX_MODEL_PREFIX + execution["model"], requested_effort=execution["reasoningEffort"],
+                handoff_preview=True, remember_execution=False,
+            )
         return await self.submit_message(project_id, chat_id, PREVIEW_PROMPT, request_id=request_id, handoff_preview=True)
 
     async def delete_chat_permanently(self, project_id: str, chat_id: str) -> dict:
@@ -1232,8 +1411,15 @@ class AppServerRunService:
     async def confirm_handoff(self, project_id: str, chat_id: str, preview_run_id: str, action: str, request_id: str | None = None) -> dict:
         if action not in {"archive", "delete"}:
             raise AppError("validation_error", "古い履歴の扱いを選択してください。", 400)
+        self.chats.get_chat_row(project_id, chat_id)
+        preview = self.chats.db.fetchone("SELECT accepted_model, accepted_reasoning_effort FROM runs WHERE id=? AND chat_id=?", (preview_run_id, chat_id)) or {}
+        model = preview.get("accepted_model")
+        native = model_provider_for_model(model or "") == WINDOWS_CODEX_PROVIDER
         return await self.submit_message(
             project_id, chat_id, "", request_id=request_id, handoff_confirmation=(preview_run_id, action),
+            requested_model=model if native else None,
+            requested_effort=preview.get("accepted_reasoning_effort") if native else None,
+            remember_execution=False,
         )
 
     async def submit_message(
@@ -1277,8 +1463,6 @@ class AppServerRunService:
         _validate_api_model(settings.model)
         if model_provider_for_model(settings.model) == WINDOWS_CODEX_PROVIDER:
             require_windows_working_directory(str(project["path"]), self.projects.config.wsl_distro_name)
-            if handoff_preview or handoff_confirmation is not None:
-                raise AppError("windows_runtime_unsupported", "Windows実行での履歴の置き換えには未対応です。", 422)
             # Check installation before persisting a run or a user message.
             _app_server_for_provider(self.app_server, WINDOWS_CODEX_PROVIDER).validate_native_launch()
         if (handoff_preview or handoff_confirmation is not None) and model_provider_for_model(settings.model) == OPENCODE_PROVIDER:
@@ -2839,6 +3023,21 @@ def _raw_agent_message_text(item: dict[str, Any]) -> str:
     return "".join(parts)
 
 
+def _native_guardian(thread: dict) -> bool:
+    source = thread.get("source")
+    agent = source.get("subAgent") if isinstance(source, dict) else None
+    return isinstance(agent, dict) and agent.get("other") == "guardian"
+
+
+def _native_thread_has_cwd(thread: dict, project_path: str, distro: str) -> bool:
+    cwd = thread.get("cwd")
+    converted = windows_path_to_wsl(cwd, distro) if isinstance(cwd, str) else None
+    try:
+        return converted is not None and Path(converted).resolve() == Path(project_path).resolve()
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
 def _finished_subagents(item: Any, parent_thread_id: str) -> list[str]:
     if not isinstance(item, dict) or item.get("type") != "collabAgentToolCall" or item.get("senderThreadId") != parent_thread_id:
         return []
@@ -3373,12 +3572,12 @@ def _chat_out(project_id: str, thread: dict[str, Any]) -> dict:
     }
 
 
-def _persisted_run_activity_messages(db: Database, chat_id: str, after: datetime | None = None, *, states: dict | None = None, event_after: int = 0, event_until: int = 9223372036854775807) -> tuple[list[dict], list[tuple[datetime, datetime]]]:
+def _persisted_run_activity_messages(db: Database, chat_id: str, after: datetime | None = None, *, states: dict | None = None, event_after: int = 0, event_until: int = 9223372036854775807, wsl_distro: str = "") -> tuple[list[dict], list[tuple[datetime, datetime]]]:
     rows = db.fetchall(
         """
         SELECT re.run_id, re.sequence, re.data_json, re.created_at,
                p.path AS project_path,
-               r.started_at, r.finished_at, r.status
+               r.started_at, r.finished_at, r.status, r.provider
         FROM runs r
         CROSS JOIN run_events re ON re.run_id = r.id
         JOIN chats c ON c.id = r.chat_id
@@ -3456,7 +3655,10 @@ def _persisted_run_activity_messages(db: Database, chat_id: str, after: datetime
             state["method"] = method
             rendered_details = _notification_details(notification)
             if item_type == "imageView":
-                rendered_details = _inline_activity_image(item, str(row.get("project_path") or ""))
+                rendered_details = _inline_activity_image(
+                    item, str(row.get("project_path") or ""),
+                    wsl_distro if row.get("provider") == WINDOWS_CODEX_PROVIDER else None,
+                )
             if rendered_details:
                 state["base_details"] = rendered_details
             continue
@@ -3505,11 +3707,15 @@ def _persisted_run_activity_messages(db: Database, chat_id: str, after: datetime
     return messages, list(windows_by_run.values())
 
 
-def _inline_activity_image(item: dict[str, Any], project_path: str) -> str:
+def _inline_activity_image(item: dict[str, Any], project_path: str, windows_distro: str | None = None) -> str:
     """Return a bounded data URL so both local and remote UIs can render it."""
     raw_path = str(item.get("path") or "").strip()
     if not raw_path or not project_path:
         return ""
+    if windows_distro is not None:
+        raw_path = windows_path_to_wsl(raw_path, windows_distro) or ""
+        if not raw_path:
+            return ""
     try:
         root = Path(project_path).resolve()
         image_path = Path(raw_path).resolve()

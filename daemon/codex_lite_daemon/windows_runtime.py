@@ -14,6 +14,15 @@ WINDOWS_CODEX_PROVIDER = "windows-openai"
 WINDOWS_CODEX_MODEL_PREFIX = WINDOWS_CODEX_PROVIDER + ":"
 
 
+def native_runtime_paths() -> tuple[str, str]:
+    if config_path := os.environ.get("CODEX_LITE_WINDOWS_RUNTIME_CONFIG"):
+        options = json.loads(Path(config_path).read_text(encoding="utf-8"))
+        if not isinstance(options, dict) or not all(isinstance(options.get(key), str) and options[key] for key in ("executable", "codexHome")):
+            raise ValueError("Expected executable and codexHome paths.")
+        return options["executable"], options["codexHome"]
+    return os.environ["CODEX_LITE_WINDOWS_CODEX"], os.environ["CODEX_LITE_WINDOWS_CODEX_HOME"]
+
+
 def native_app_server_launch(executable: str, home: str) -> tuple[str, dict[str, str]]:
     if not Path(executable).is_absolute() or not Path(home).is_absolute():
         raise ValueError("Windowsドライブ上のWSL絶対パスを指定してください。")
@@ -27,6 +36,19 @@ def native_app_server_launch(executable: str, home: str) -> tuple[str, dict[str,
     env = {key: os.environ[key] for key in ("WSL_INTEROP", "WSL_DISTRO_NAME") if key in os.environ}
     env.update(CODEX_HOME=windows_home, WSLENV="CODEX_HOME/w")
     return str(target), env
+
+
+def windows_history_home() -> Path | None:
+    try:
+        _, configured = native_runtime_paths()
+        home = Path(configured)
+        if home.is_absolute():
+            home = home.resolve(strict=True)
+            if home.is_dir() and windows_working_directory(str(home)) is not None:
+                return home
+    except (OSError, KeyError, ValueError):
+        pass
+    return None
 
 
 def _invalid_windows_component(part: str) -> bool:
@@ -56,6 +78,26 @@ def require_windows_working_directory(project_path: str, distro_name: str) -> st
     if path is None:
         raise AppError("windows_workspace_unsupported", "作業フォルダーのパスをWindows形式に変換できません。WSLのディストリビューション名とフォルダー名を確認してください。", 422)
     return path
+
+
+def windows_path_to_wsl(value: str, distro_name: str = "") -> str | None:
+    """Translate only local drives and the current distro, never other UNC shares."""
+    normalized = value.replace("\\", "/")
+    lowered = normalized.casefold()
+    if lowered.startswith("//?/unc/"):
+        normalized = "//" + normalized[8:]
+    elif lowered.startswith("//?/"):
+        normalized = normalized[4:]
+    lowered = normalized.casefold()
+    for prefix in ("//wsl.localhost/", "//wsl$/"):
+        if lowered.startswith(prefix):
+            distro, _, tail = normalized[len(prefix):].partition("/")
+            return "/" + tail if distro_name and distro.casefold() == distro_name.casefold() else None
+    drive = re.fullmatch(r"([a-zA-Z]):/(.*)", normalized)
+    if drive:
+        letter, tail = drive.groups()
+        return f"/mnt/{letter.lower()}/{tail}"
+    return None
 
 
 def default_execution_environment(project_path: str) -> str:

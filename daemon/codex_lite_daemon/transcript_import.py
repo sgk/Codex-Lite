@@ -18,6 +18,7 @@ from .openai_api import OPENAI_API_PROVIDER, api_home
 from .errors import AppError
 from .provider_context import visible_user_request
 from .services import ChatService, ProjectService
+from .windows_runtime import WINDOWS_CODEX_PROVIDER, windows_history_home, windows_path_to_wsl
 
 
 JSONL_HISTORY_PROVIDERS = frozenset({"openai", OPENAI_API_PROVIDER, DEEPSEEK_PROVIDER})
@@ -45,6 +46,7 @@ class TranscriptSession:
     continue_disabled_reason: str | None = "このチャットは取り込み済み履歴のため、Codex Liteからは継続できません。"
     hidden: bool = False
     parent_thread_id: str | None = None
+    provider: str = "openai"
 
 
 class TranscriptImportService:
@@ -56,11 +58,11 @@ class TranscriptImportService:
         self._tail_cursor_lock = threading.Lock()
         self._tail_cursors: OrderedDict = OrderedDict()
 
-    def list_project_candidates(self) -> list[dict]:
+    def list_project_candidates(self, native_sessions: list[TranscriptSession] | None = None) -> list[dict]:
         candidates: dict[Path, ProjectCandidate] = {}
         registered = {_path_key(Path(project["path"]).resolve()) for project in self.projects.list_projects()}
         known_ids = self._registered_session_ids()
-        for session in self._transcript_sessions():
+        for session in [*self._transcript_sessions(), *(native_sessions or [])]:
             if session.hidden or session.archived or not session.can_continue or session.id in known_ids or _path_key(session.path) in registered:
                 continue
             candidate = candidates.setdefault(session.path, ProjectCandidate(path=session.path))
@@ -78,14 +80,18 @@ class TranscriptImportService:
         ]
 
     def _registered_session_ids(self) -> set[str]:
-        return {str(value) for row in self.chats.db.fetchall("SELECT id, codex_session_id FROM chats")
-                for value in (row["id"], row["codex_session_id"]) if value}
+        return {str(row["thread_id"]) for row in self.chats.db.fetchall("""
+            SELECT id AS thread_id FROM chats UNION SELECT codex_session_id FROM chats
+            UNION SELECT thread_id FROM chat_provider_threads UNION SELECT thread_id FROM handoff_hidden_threads
+        """) if row["thread_id"]}
 
-    def import_project_candidates(self, paths: list[str]) -> list[dict]:
+    def import_project_candidates(self, paths: list[str], native_sessions: list[TranscriptSession] | None = None) -> list[dict]:
         if not paths:
             return []
         imported: list[dict] = []
         sessions_by_path = self._sessions_by_path()
+        for session in native_sessions or []:
+            sessions_by_path.setdefault(session.path, []).append(session)
         with self.chats.db.transaction():
             candidates = self._candidates_from_paths(paths)
             known_ids = self._registered_session_ids()
@@ -131,7 +137,7 @@ class TranscriptImportService:
             with self.chats.db._lock:
                 if self.chats.db.fetchone("SELECT 1 FROM handoff_hidden_threads WHERE thread_id=?", (session.id,)):
                     continue
-                self.chats.upsert_chat_index(
+                indexed_chat = self.chats.upsert_chat_index(
                     project["id"],
                     session.id,
                     session.title,
@@ -148,6 +154,12 @@ class TranscriptImportService:
                     "UPDATE chats SET parent_thread_id = ? WHERE project_id = ? AND codex_session_id = ? AND parent_thread_id IS NOT ?",
                     (session.parent_thread_id, project["id"], session.id, session.parent_thread_id),
                 )
+                if session.provider == WINDOWS_CODEX_PROVIDER:
+                    self.chats.upsert_provider_thread(
+                        project["id"], indexed_chat["id"], session.provider, session.id,
+                        str(session.transcript_path) if session.transcript_path is not None else None, history_initialized=True,
+                    )
+                    self.chats.set_windows_execution(indexed_chat["id"], True, "", "", only_if_missing=True)
             indexed += 1
         self.chats.archive_confirmed_imported_chats(project["id"], confirmed_hidden_ids)
         return indexed
@@ -466,6 +478,10 @@ class TranscriptImportService:
             return set()
 
     def locate_restorable_history(self, project_path: str, provider: str, thread_id: str, saved_path: str | None) -> tuple[Path, Path]:
+        if provider == WINDOWS_CODEX_PROVIDER:
+            if result := self.windows_history_path(thread_id, saved_path, include_archived=True):
+                return result
+            raise AppError("archive_restore_missing", "Windows側に戻せる履歴ファイルが見つかりません。", 409)
         internal = provider != "openai"
         home = self._provider_home(provider)
         if home is not None:
@@ -476,8 +492,40 @@ class TranscriptImportService:
                 return active_root, path
         raise AppError("archive_restore_missing", "戻せる履歴ファイルが見つかりません。", 409)
 
+    def windows_history_path(self, thread_id: str, saved_path: str | None, *, include_archived: bool = False, search: bool = True) -> tuple[Path, Path] | None:
+        home = windows_history_home()
+        if home is None or not re.fullmatch(r"[0-9a-fA-F-]{36}", thread_id):
+            return None
+        active = home / "sessions"
+        roots = (active, home / "archived_sessions") if include_archived else (active,)
+        suffix = f"-{thread_id}.jsonl"
+
+        def validate(candidate: Path) -> Path | None:
+            path = candidate.resolve()
+            if path.name.startswith("rollout-") and path.name.endswith(suffix) and any(path.is_relative_to(root) for root in roots) and path.is_file():
+                return path
+            return None
+
+        try:
+            if saved_path:
+                mapped = windows_path_to_wsl(saved_path, self.config.wsl_distro_name)
+                hint = Path(mapped or saved_path)
+                if hint.is_absolute() and (known := validate(hint)) is not None:
+                    return active, known
+            if not search:
+                return None
+            candidates = active.glob(f"*/*/*/rollout-*{suffix}")
+            found = {path for candidate in candidates if (path := validate(candidate)) is not None}
+            if include_archived:
+                found.update(path for candidate in roots[1].glob(f"rollout-*{suffix}") if (path := validate(candidate)) is not None)
+            if len(found) == 1:
+                return active, found.pop()
+        except (OSError, ValueError, RuntimeError):
+            return None
+        return None
+
     def confirms_history_deleted(self, provider: str, thread_id: str, saved_paths: tuple[str | None, ...]) -> bool:
-        if provider == OPENAI_API_PROVIDER:
+        if provider in {OPENAI_API_PROVIDER, WINDOWS_CODEX_PROVIDER}:
             return False  # Do not read the separate profile's private DB to infer deletion.
         home = self.config.codex_home
         state = self.codex_state

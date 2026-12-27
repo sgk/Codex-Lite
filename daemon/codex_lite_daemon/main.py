@@ -43,7 +43,7 @@ from .runner.fake_runner import FakeRunner
 from .services import ChatService, MessageService, ProjectService
 from .transcript_import import TranscriptImportService
 from .usage_tracking import UsageTrackingService, run_hourly_capacity_sampler
-from .windows_runtime import WINDOWS_CODEX_PROVIDER, WINDOWS_CODEX_MODEL_PREFIX, require_windows_working_directory
+from .windows_runtime import WINDOWS_CODEX_PROVIDER, WINDOWS_CODEX_MODEL_PREFIX, require_windows_working_directory, windows_history_home
 from .thread_diagnostics import thread_snapshot
 
 
@@ -106,12 +106,24 @@ def create_app(config: Config | None = None) -> Starlette:
     app_runs.events.set_lifecycle_listener(remote_gateway.mark_catalog_changed)
     app_runs.subagent_archive_listener = remote_gateway.mark_catalog_changed
 
+    async def sample_windows_capacity() -> dict:
+        # Do not start an unused optional runtime just to sample its account.
+        enabled = db.fetchone(
+            "SELECT 1 WHERE EXISTS (SELECT 1 FROM usage_windows WHERE provider=?) OR "
+            "EXISTS (SELECT 1 FROM chat_windows_execution WHERE enabled=1) OR "
+            "EXISTS (SELECT 1 FROM automations WHERE enabled=1 AND execution_environment='windows')",
+            (WINDOWS_CODEX_PROVIDER,),
+        )
+        if not enabled:
+            return {}
+        return await app_usage.read_capacity(WINDOWS_CODEX_PROVIDER, sample_only=True)
+
     @asynccontextmanager
     async def lifespan(_: Starlette):
         scheduler_stop = asyncio.Event()
         scheduler_task: asyncio.Task | None = None
         maintenance_task: asyncio.Task | None = None
-        capacity_task: asyncio.Task | None = None
+        capacity_tasks: list[asyncio.Task] = []
         subagent_task: asyncio.Task | None = None
         try:
             if use_app_server:
@@ -120,18 +132,19 @@ def create_app(config: Config | None = None) -> Starlette:
             maintenance_task = asyncio.create_task(run_history_maintenance(db, scheduler_stop))
             if use_app_server:
                 subagent_task = asyncio.create_task(app_runs.retry_subagent_archives())
-                capacity_task = asyncio.create_task(
-                    run_hourly_capacity_sampler(lambda: app_usage.read_capacity(sample_only=True))
-                )
+                capacity_tasks.extend((
+                    asyncio.create_task(run_hourly_capacity_sampler(lambda: app_usage.read_capacity(sample_only=True))),
+                    asyncio.create_task(run_hourly_capacity_sampler(sample_windows_capacity)),
+                ))
             yield
         finally:
             scheduler_stop.set()
             if subagent_task is not None:
                 subagent_task.cancel()
                 await asyncio.gather(subagent_task, return_exceptions=True)
-            if capacity_task is not None:
+            for capacity_task in capacity_tasks:
                 capacity_task.cancel()
-                await asyncio.gather(capacity_task, return_exceptions=True)
+            await asyncio.gather(*capacity_tasks, return_exceptions=True)
             if scheduler_task is not None:
                 scheduler_task.cancel()
                 try:
@@ -388,14 +401,18 @@ def create_app(config: Config | None = None) -> Starlette:
 
     @get("/project-candidates")
     async def list_project_candidates() -> list[dict]:
-        return await asyncio.to_thread(transcript_import.list_project_candidates)
+        native_sessions = await app_threads.windows_import_candidates() if use_app_server and windows_history_home() is not None else None
+        return await asyncio.to_thread(transcript_import.list_project_candidates, native_sessions)
 
     @post("/project-candidates/import")
     async def import_project_candidates(body: dict) -> list[dict]:
         paths = _optional_str_list(body, "paths")
         if paths is None:
             raise _validation_error("読み込むプロジェクトのpathsを明示してください。", {"field": "paths"})
-        projects_created = await asyncio.to_thread(transcript_import.import_project_candidates, paths)
+        if not paths:
+            return []
+        native_sessions = await app_threads.windows_import_candidates(paths) if use_app_server and windows_history_home() is not None else None
+        projects_created = await asyncio.to_thread(transcript_import.import_project_candidates, paths, native_sessions)
         if projects_created:
             remote_gateway.mark_catalog_changed()
         return projects_created
@@ -439,7 +456,9 @@ def create_app(config: Config | None = None) -> Starlette:
 
     @get("/projects/{project_id}/archived-histories")
     async def list_archived_histories(project_id: str) -> list[dict]:
-        return await asyncio.to_thread(app_threads.list_archived_histories, project_id)
+        project = projects.get_project_row(project_id)
+        native = await app_threads.windows_archived_histories(project["path"]) if use_app_server else None
+        return await asyncio.to_thread(app_threads.list_archived_histories, project_id, native)
 
     @get("/projects/{project_id}/chats/{chat_id}/subagents")
     async def list_chat_subagent_targets(project_id: str, chat_id: str) -> dict:

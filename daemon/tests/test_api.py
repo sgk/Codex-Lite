@@ -263,6 +263,9 @@ def test_app_server_command_enables_auto_compaction(linux_tmp_path: Path) -> Non
         "--listen",
         "stdio://",
     ]
+    native = AppServerClient(cfg, CodexRunner(cfg), "windows-openai")
+    assert native._command_args("codex.exe")[1:5] == args[1:5]
+    assert 'forced_login_method="chatgpt"' in native._command_args("codex.exe")
 
 
 @pytest.mark.asyncio
@@ -1910,6 +1913,9 @@ def test_inline_activity_image_is_project_scoped_and_data_url(linux_tmp_path: Pa
     rendered = _inline_activity_image({"path": str(image)}, str(project))
     assert rendered.startswith("![画像](data:image/png;base64,")
     assert _inline_activity_image({"path": str(project.parent / "preview.png")}, str(project)) == ""
+    unc = "\\\\wsl.localhost\\TestDistro" + str(image).replace("/", "\\")
+    assert _inline_activity_image({"path": unc}, str(project), "TestDistro") == rendered
+    assert _inline_activity_image({"path": unc}, str(project), "OtherDistro") == ""
 
 
 def test_remote_attachments_accept_only_agent_temporary_directory(linux_tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -4188,6 +4194,147 @@ async def test_chat_handoff_uses_confirmed_summary_and_keeps_automation(
         await runs.close_watchers()
         await runs.flush_events()
         db.close()
+
+
+@pytest.mark.asyncio
+async def test_windows_history_import_size_and_restore_use_only_the_configured_home(linux_tmp_path: Path, monkeypatch) -> None:
+    cfg = replace(make_test_config(linux_tmp_path), wsl_distro_name="TestDistro")
+    project_path = linux_tmp_path / "native-project"
+    project_path.mkdir()
+    home = linux_tmp_path / "windows-home"
+    monkeypatch.setattr("codex_lite_daemon.transcript_import.windows_history_home", lambda: home)
+    thread_id = "00000000-0000-0000-0000-000000000001"
+    folder = home / "sessions" / "2026" / "12" / "27"
+    folder.mkdir(parents=True)
+    active = folder / f"rollout-test-{thread_id}.jsonl"
+    active.write_text(json_line({"type": "session_meta", "payload": {"id": thread_id, "cwd": str(project_path)}}), encoding="utf-8")
+    archived = home / "archived_sessions" / active.name
+    archived.parent.mkdir()
+
+    def unc(path):
+        return "\\\\wsl.localhost\\TestDistro" + str(path).replace("/", "\\")
+
+    class Server(TurnStartAppServer):
+        async def request(self, method, params):
+            if method == "thread/list":
+                return {"data": [{"id": thread_id, "cwd": unc(project_path), "name": "Imported native", "path": unc(active)}]}
+            if method == "thread/unarchive":
+                assert params == {"threadId": thread_id}
+                archived.rename(active)
+                return {"thread": {"id": thread_id, "path": unc(active)}}
+            return await super().request(method, params)
+
+    db = Database(cfg.database_path)
+    db.migrate()
+    projects = ProjectService(db, cfg)
+    chats = ChatService(db, projects)
+    transcripts = TranscriptImportService(cfg, projects, chats)
+    native_server = Server()
+    pool = SimpleNamespace(client_for_provider=lambda provider: {"windows-openai": native_server}[provider])
+    threads = AppServerThreadService(projects, chats, MessageService(db, chats), transcripts, pool, make_runtime_settings())
+    try:
+        native = await threads.windows_import_candidates([str(project_path)])
+        assert transcripts.list_project_candidates(native)[0]["path"] == str(project_path)
+        assert projects.list_projects() == []
+        project = transcripts.import_project_candidates([str(project_path)], native)[0]["id"]
+        assert chats.get_provider_thread(project, thread_id, "windows-openai")["thread_id"] == thread_id
+        assert chats.get_windows_execution(thread_id)["enabled"]
+        assert threads.history_size(project, thread_id)["totalBytes"] == active.stat().st_size
+        chats.archive_chat(project, thread_id)
+        active.rename(archived)
+        assert threads.list_archived_histories(project)[0]["totalBytes"] == archived.stat().st_size
+        assert (await threads.restore_archived_history(project, thread_id))["canContinue"]
+        assert active.exists()
+        escaped = folder / "rollout-external-00000000-0000-0000-0000-000000000002.jsonl"
+        escaped.symlink_to(Path(__file__))
+        assert transcripts.windows_history_path("00000000-0000-0000-0000-000000000002", str(escaped)) is None
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_windows_subagent_projection_and_safe_archive_use_native_metadata(linux_tmp_path: Path, monkeypatch) -> None:
+    cfg = replace(make_test_config(linux_tmp_path), wsl_distro_name="TestDistro")
+    project_path = linux_tmp_path / "project"
+    project_path.mkdir()
+    home = linux_tmp_path / "windows-home"
+    monkeypatch.setattr("codex_lite_daemon.transcript_import.windows_history_home", lambda: home)
+    child_id = "00000000-0000-0000-0000-000000000003"
+    child_file = home / "sessions" / "2026" / "12" / "27" / f"rollout-test-{child_id}.jsonl"
+    child_file.parent.mkdir(parents=True)
+    child_file.touch()
+    def unc(path):
+        return "\\\\wsl.localhost\\TestDistro" + str(path).replace("/", "\\")
+
+    child = {"id": child_id, "parentThreadId": "native-parent", "cwd": unc(project_path), "path": unc(child_file),
+             "name": "Child", "status": {"type": "idle"}}
+
+    class Server(TurnStartAppServer):
+        is_running = True
+
+        async def request(self, method, params):
+            self.requests.append((method, params))
+            if method == "thread/list":
+                assert params["currentAccountOnly"] and params["sourceKinds"]
+                return {"data": [] if params["archived"] else [child]}
+            if method == "thread/read":
+                return {"thread": child}
+            if method == "thread/backgroundTerminals/list":
+                return {"data": []}
+            return {}
+
+        request_if_running = request
+
+    db = Database(cfg.database_path)
+    db.migrate()
+    projects = ProjectService(db, cfg)
+    chats = ChatService(db, projects)
+    messages = MessageService(db, chats)
+    transcripts = TranscriptImportService(cfg, projects, chats)
+    server = Server()
+    pool = SimpleNamespace(client_for_provider=lambda provider: {"windows-openai": server}[provider])
+    settings = make_runtime_settings()
+    threads = AppServerThreadService(projects, chats, messages, transcripts, pool, settings)
+    runs = AppServerRunService(projects, threads, messages, pool, 1, settings, db=db)
+    try:
+        project = projects.create_project(str(project_path))["id"]
+        chat = chats.create_chat(project, "Parent")["id"]
+        chats.upsert_provider_thread(project, chat, "windows-openai", "native-parent")
+        visible = await threads.list_chats(project, sync=True)
+        assert next(row for row in visible if row["id"] == child_id)["parentThreadId"] == chat
+        assert await threads.chat_subagent_targets(project, chat) == {"archivableIds": [child_id], "deletableIds": [child_id]}
+        active = app_services.AppServerActiveRun("native-parent", "turn", chat, provider="windows-openai")
+        await runs._archive_finished_subagent(server, active, child_id)
+        assert ("thread/archive", {"threadId": child_id}) in server.requests
+        assert chats.get_chat_row(project, child_id)["archived_at"]
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_windows_handoff_keeps_the_preview_execution_settings(linux_tmp_path: Path, monkeypatch) -> None:
+    app = create_app(make_test_config(linux_tmp_path))
+    gateway = app.state.remote_gateway
+    project = gateway.projects.create_project(str(linux_tmp_path))
+    chat = gateway.chats.create_chat(project["id"], "Windows handoff")
+    gateway.chats.set_windows_execution(chat["id"], True, "native", "high")
+    sent = []
+
+    async def submit(*args, **kwargs):
+        sent.append(kwargs)
+        return {}
+
+    monkeypatch.setattr(gateway.app_runs, "submit_message", submit)
+    await gateway.app_runs.start_handoff_preview(project["id"], chat["id"])
+    app.state.db.execute(
+        "INSERT INTO runs(id, chat_id, status, accepted_model, accepted_reasoning_effort) VALUES ('native-preview', ?, 'succeeded', 'windows-openai:native', 'high')",
+        (chat["id"],),
+    )
+    gateway.chats.set_windows_execution(chat["id"], False, "other", "low")
+    await gateway.app_runs.confirm_handoff(project["id"], chat["id"], "native-preview", "archive")
+    assert all(entry["requested_model"] == "windows-openai:native" and entry["requested_effort"] == "high" for entry in sent)
+    assert sent[0]["handoff_preview"] is True
+    assert sent[1]["handoff_confirmation"] == ("native-preview", "archive")
 
 
 @pytest.mark.asyncio

@@ -1,6 +1,6 @@
 import pytest
 
-from codex_lite_daemon.windows_runtime import default_execution_environment, windows_working_directory
+from codex_lite_daemon.windows_runtime import default_execution_environment, windows_path_to_wsl, windows_working_directory
 
 
 @pytest.mark.parametrize(("path", "windows"), [
@@ -28,3 +28,14 @@ def test_windows_maps_wsl_projects_without_changing_execution_default(path, dist
     assert windows_working_directory(path, distro) == windows
     if path.startswith("/home/"):
         assert default_execution_environment(path) == "wsl"
+
+
+@pytest.mark.parametrize(("path", "mapped"), [
+    (r"D:\project\image.png", "/mnt/d/project/image.png"),
+    (r"\\?\C:\project\image.png", "/mnt/c/project/image.png"),
+    (r"\\?\UNC\wsl.localhost\Ubuntu\home\user\image.png", "/home/user/image.png"),
+    (r"\\wsl$\Other\home\user\image.png", None),
+    (r"\\fileserver\share\image.png", None),
+])
+def test_windows_activity_paths_only_map_local_drives_and_this_distribution(path, mapped):
+    assert windows_path_to_wsl(path, "Ubuntu") == mapped
