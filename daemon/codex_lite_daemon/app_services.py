@@ -32,7 +32,7 @@ from .run_service import EventHub
 from .services import ChatService, MessageService, ProjectService
 from .transcript_import import JSONL_HISTORY_PROVIDERS, TranscriptImportService
 from .usage_tracking import UsageTrackingService
-from .windows_runtime import WINDOWS_CODEX_PROVIDER, WINDOWS_CODEX_MODEL_PREFIX, windows_working_directory
+from .windows_runtime import WINDOWS_CODEX_PROVIDER, WINDOWS_CODEX_MODEL_PREFIX, require_windows_working_directory
 from .util.ids import new_id
 from .util.time import utc_now
 
@@ -1272,8 +1272,7 @@ class AppServerRunService:
             settings = replace(settings, model=requested_model, reasoning_effort="")
         _validate_api_model(settings.model)
         if model_provider_for_model(settings.model) == WINDOWS_CODEX_PROVIDER:
-            if windows_working_directory(str(project["path"])) is None:
-                raise AppError("windows_workspace_unsupported", "Windows実行には /mnt/<drive> 配下のプロジェクトが必要です。", 422)
+            require_windows_working_directory(str(project["path"]), self.projects.config.wsl_distro_name)
             if attachments or handoff_preview or handoff_confirmation is not None:
                 raise AppError("windows_runtime_unsupported", "Windows実行の試作ではテキストのみ送信できます。", 422)
             # Check installation before persisting a run or a user message.

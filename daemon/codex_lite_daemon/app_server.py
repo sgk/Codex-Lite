@@ -14,7 +14,7 @@ from .errors import AppError
 from .openai_api import OPENAI_API_PROVIDER, api_home, read_openai_api_key
 from .opencode import OPENCODE_PROVIDER, OpenCodeClient
 from .process_env import codex_process_env
-from .windows_runtime import WINDOWS_CODEX_PROVIDER, native_app_server_launch, windows_working_directory
+from .windows_runtime import WINDOWS_CODEX_PROVIDER, native_app_server_launch, require_windows_working_directory
 from .runner.codex_runner import CodexRunner
 
 
@@ -108,9 +108,7 @@ class AppServerClient:
 
     async def _request_started(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         if self.provider == WINDOWS_CODEX_PROVIDER and params is not None and "cwd" in params:
-            path = windows_working_directory(str(params["cwd"]))
-            if path is None:
-                raise AppError("windows_workspace_unsupported", "Windows実行には /mnt/<drive> 配下のプロジェクトが必要です。", 422)
+            path = require_windows_working_directory(str(params["cwd"]), self.config.wsl_distro_name)
             params = params | {"cwd": path}
         assert self._process is not None
         assert self._process.stdin is not None

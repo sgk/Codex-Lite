@@ -43,7 +43,7 @@ from .runner.fake_runner import FakeRunner
 from .services import ChatService, MessageService, ProjectService
 from .transcript_import import TranscriptImportService
 from .usage_tracking import UsageTrackingService, run_hourly_capacity_sampler
-from .windows_runtime import WINDOWS_CODEX_PROVIDER, windows_working_directory
+from .windows_runtime import WINDOWS_CODEX_PROVIDER, require_windows_working_directory
 from .thread_diagnostics import thread_snapshot
 
 
@@ -397,8 +397,7 @@ def create_app(config: Config | None = None) -> Starlette:
             if not use_app_server:
                 raise AppError("windows_runtime_unavailable", "このデーモンの実行モードではWindows版Codexを利用できません。", 409)
             project = projects.get_project_row(project_id)
-            if windows_working_directory(str(project["path"])) is None:
-                raise AppError("windows_workspace_unsupported", "Windows実行には /mnt/<drive> 配下のプロジェクトが必要です。", 422)
+            require_windows_working_directory(str(project["path"]), cfg.wsl_distro_name)
             await app_servers.client_for_provider(WINDOWS_CODEX_PROVIDER).prepare()
             chat = chats.create_chat(project_id, _optional_str(body, "title"), _runtime_settings_values(requested_settings))
         elif use_app_server:

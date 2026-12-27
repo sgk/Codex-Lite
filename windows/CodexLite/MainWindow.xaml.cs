@@ -1255,13 +1255,13 @@ public partial class MainWindow : Window
     private readonly Dictionary<(string ProjectId, string? ChatId), bool> _windowsExecutionChoices = new();
     private bool _updatingExecutionEnvironment;
 
-    private bool WindowsExecutionSupported() => _selectedProject is { } project
-        && System.Text.RegularExpressions.Regex.IsMatch(project.Path, @"^/mnt/[a-zA-Z](?:/|$)");
+    private static bool DefaultsToWindowsExecution(ProjectDto project) =>
+        System.Text.RegularExpressions.Regex.IsMatch(project.Path, @"^/mnt/[a-zA-Z](?:/|$)");
 
-    private bool UsesWindowsExecution() => _selectedProject is { } project && WindowsExecutionSupported()
+    private bool UsesWindowsExecution() => _selectedProject is { } project
         && (SelectedActiveRun()?.Provider is { } provider
             ? provider == "windows-openai"
-            : _windowsExecutionChoices.GetValueOrDefault((project.Id, _selectedChat?.Id), true));
+            : _windowsExecutionChoices.GetValueOrDefault((project.Id, _selectedChat?.Id), DefaultsToWindowsExecution(project)));
 
     private string SelectedComposerModel() => UsesWindowsExecution() ? WindowsNativeModel
         : SelectedModel(_selectedChat is null ? NewChatModelBox : ChatModelBox);
@@ -6586,7 +6586,6 @@ public partial class MainWindow : Window
         {
             foreach (var environment in new[] { NewChatEnvironmentBox, ChatEnvironmentBox })
             {
-                ((ComboBoxItem)environment.Items[1]).IsEnabled = WindowsExecutionSupported();
                 environment.SelectedIndex = native ? 1 : 0;
             }
         }

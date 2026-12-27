@@ -14,3 +14,17 @@ from codex_lite_daemon.windows_runtime import default_execution_environment, win
 def test_project_windows_path_mapping(path, windows):
     assert windows_working_directory(path) == windows
     assert default_execution_environment(path) == ("windows" if windows else "wsl")
+
+
+@pytest.mark.parametrize(("path", "distro", "windows"), [
+    ("/home/user/日本語 workspace", "Ubuntu-24.04", r"\\wsl.localhost\Ubuntu-24.04\home\user\日本語 workspace"),
+    ("/home/user/project", "Development Linux", r"\\wsl.localhost\Development Linux\home\user\project"),
+    ("/mnt/d/project", "Ubuntu-24.04", r"D:\project"),
+    ("/home/user/../project", "Ubuntu-24.04", None),
+    ("/home/user/project", r"bad\share", None),
+    ("//server/share", "Ubuntu-24.04", None),
+])
+def test_windows_maps_wsl_projects_without_changing_execution_default(path, distro, windows):
+    assert windows_working_directory(path, distro) == windows
+    if path.startswith("/home/"):
+        assert default_execution_environment(path) == "wsl"

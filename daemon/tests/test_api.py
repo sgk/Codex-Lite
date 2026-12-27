@@ -3224,17 +3224,16 @@ async def test_app_server_run_routes_each_run_to_selected_provider(linux_tmp_pat
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("create_locally", [False, True])
-async def test_windows_runtime_roundtrip_reuses_each_thread_in_one_chat(linux_tmp_path: Path, monkeypatch, create_locally: bool) -> None:
+async def test_windows_runtime_roundtrip_reuses_each_thread_in_one_chat(linux_tmp_path: Path, create_locally: bool) -> None:
     folder = linux_tmp_path / "project"
     folder.mkdir()
-    cfg = make_test_config(linux_tmp_path)
+    cfg = replace(make_test_config(linux_tmp_path), wsl_distro_name="TestDistro")
     db = Database(cfg.database_path)
     db.migrate()
     projects = ProjectService(db, cfg)
     chats = ChatService(db, projects)
     messages = MessageService(db, chats)
     transcripts = TranscriptImportService(cfg, projects, chats)
-    monkeypatch.setattr(app_services, "windows_working_directory", lambda _: "C:\\test")
 
     class Server(TurnStartAppServer):
         def __init__(self, thread_id):

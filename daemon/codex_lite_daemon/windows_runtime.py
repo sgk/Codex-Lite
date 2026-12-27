@@ -6,7 +6,9 @@ import asyncio
 import json
 import os
 import re
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from pathlib import Path, PureWindowsPath
+
+from .errors import AppError
 
 WINDOWS_CODEX_PROVIDER = "windows-openai"
 WINDOWS_CODEX_MODEL_PREFIX = WINDOWS_CODEX_PROVIDER + ":"
@@ -27,17 +29,33 @@ def native_app_server_launch(executable: str, home: str) -> tuple[str, dict[str,
     return str(target), env
 
 
-def windows_working_directory(project_path: str) -> str | None:
-    """Map the same project directory, never a second copy or a guessed UNC path."""
+def _invalid_windows_component(part: str) -> bool:
+    return (not part or part in {".", ".."} or part.endswith((" ", "."))
+            or bool(re.search(r'[:\\<>"|?*\x00-\x1f]', part)) or PureWindowsPath(part).is_reserved())
+
+
+def windows_working_directory(project_path: str, distro_name: str = "") -> str | None:
+    """Map a project to the same directory on a Windows drive or the named WSL share."""
     match = re.fullmatch(r"/mnt/([a-zA-Z])(?:/(.*))?", project_path)
-    if not match:
+    if match:
+        drive, tail = match.groups()
+        root = f"{drive.upper()}:\\"
+    elif project_path.startswith("/") and "/" not in distro_name and not _invalid_windows_component(distro_name):
+        tail = project_path[1:]
+        root = f"\\\\wsl.localhost\\{distro_name}\\"
+    else:
         return None
-    drive, tail = match.groups()
     parts = tail.split("/") if tail else []
-    if any(not part or part in {".", ".."} or part.endswith((" ", "."))
-           or re.search(r'[:\\<>"|?*\x00-\x1f]', part) or PureWindowsPath(part).is_reserved() for part in parts):
+    if any(_invalid_windows_component(part) for part in parts):
         return None
-    return str(PureWindowsPath(f"{drive.upper()}:\\", *parts))
+    return str(PureWindowsPath(root, *parts))
+
+
+def require_windows_working_directory(project_path: str, distro_name: str) -> str:
+    path = windows_working_directory(project_path, distro_name)
+    if path is None:
+        raise AppError("windows_workspace_unsupported", "作業フォルダーのパスをWindows形式に変換できません。WSLのディストリビューション名とフォルダー名を確認してください。", 422)
+    return path
 
 
 def default_execution_environment(project_path: str) -> str:
