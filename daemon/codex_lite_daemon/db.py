@@ -47,6 +47,13 @@ CREATE TABLE IF NOT EXISTS chats (
   resume_run_id TEXT
 );
 
+CREATE TABLE IF NOT EXISTS chat_windows_execution (
+  chat_id TEXT PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE,
+  enabled INTEGER NOT NULL CHECK(enabled IN (0, 1)),
+  model TEXT NOT NULL,
+  reasoning_effort TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS messages (
   id TEXT PRIMARY KEY,
   chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,

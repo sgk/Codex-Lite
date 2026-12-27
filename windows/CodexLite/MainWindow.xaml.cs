@@ -1278,13 +1278,16 @@ public partial class MainWindow : Window
     private string SelectedComposerModel() => UsesWindowsExecution() ? WindowsNativeModel + WindowsModelChoice().Model
         : SelectedModel(_selectedChat is null ? NewChatModelBox : ChatModelBox);
 
-    private void ExecutionEnvironment_Changed(object sender, SelectionChangedEventArgs e)
+    private async void ExecutionEnvironment_Changed(object sender, SelectionChangedEventArgs e)
     {
         if (_updatingExecutionEnvironment || _selectedProject is not { } project
             || sender is not ComboBox { IsEnabled: true } box)
             return;
-        _windowsExecutionChoices[(project.Id, _selectedChat?.Id)] = box.SelectedIndex == 1;
-        RefreshSendTransportReadiness();
+        var enabled = box.SelectedIndex == 1;
+        var choice = WindowsModelChoice();
+        await SaveWindowsExecutionSelectionAsync(project.Id, _selectedChat?.Id, enabled, choice.Model, choice.Effort);
+        if (_selectedProject?.Id != project.Id)
+            return;
         if (UsesWindowsExecution() && _windowsModels is null)
             _ = RefreshWindowsModelsAsync();
         if (_selectedChat is null)
@@ -1333,7 +1336,7 @@ public partial class MainWindow : Window
         SelectReasoningEffort(effortBox, effort);
     }
 
-    private void WindowsModelSelection_Changed(object sender, SelectionChangedEventArgs e)
+    private async void WindowsModelSelection_Changed(object sender, SelectionChangedEventArgs e)
     {
         if (_updatingExecutionEnvironment || !UsesWindowsExecution() || _selectedProject is not { } project
             || sender is not ComboBox { IsEnabled: true })
@@ -1355,8 +1358,41 @@ public partial class MainWindow : Window
             }
             finally { _updatingExecutionEnvironment = false; }
         }
-        _windowsModelChoices[(project.Id, _selectedChat?.Id)] = (model, effort);
-        RefreshSendTransportReadiness();
+        await SaveWindowsExecutionSelectionAsync(project.Id, _selectedChat?.Id, true, model, effort);
+    }
+
+    private async Task SaveWindowsExecutionSelectionAsync(string projectId, string? chatId, bool enabled, string model, string effort)
+    {
+        var key = (projectId, chatId);
+        if (chatId is null)
+        {
+            _windowsExecutionChoices[key] = enabled;
+            _windowsModelChoices[key] = (model, effort);
+            RefreshSendTransportReadiness();
+            return;
+        }
+        if (_isApplyingRuntimeSetting)
+            return;
+        _isApplyingRuntimeSetting = true;
+        UpdateCommandButtonState();
+        try
+        {
+            var saved = await _client.UpdateWindowsExecutionAsync(projectId, chatId, enabled, model, effort)
+                ?? throw new InvalidOperationException("実行環境の設定が返されませんでした。");
+            _windowsExecutionChoices[key] = saved.Enabled;
+            _windowsModelChoices[key] = (saved.Model, saved.ReasoningEffort);
+        }
+        catch (Exception ex)
+        {
+            if (_selectedChat?.Id == chatId)
+                StatusText.Text = $"実行環境を保存できませんでした | {ShortError(ex)}";
+        }
+        finally
+        {
+            _windowsSelectorsContext = null;
+            _isApplyingRuntimeSetting = false;
+            RefreshSendTransportReadiness();
+        }
     }
 
     private void StartUiWatchdog()
@@ -6606,6 +6642,13 @@ public partial class MainWindow : Window
 
     private void ApplyChatRuntimeSettingsSelection(AppSettingsDto settings)
     {
+        if (_selectedProject is { } project && _selectedChat is { } chat && settings.WindowsExecution is { } execution)
+        {
+            var key = (project.Id, chat.Id);
+            _windowsExecutionChoices[key] = execution.Enabled;
+            _windowsModelChoices[key] = (execution.Model, execution.ReasoningEffort);
+            _windowsSelectorsContext = null;
+        }
         SetProviderAvailability(settings.OpenAiApiConfigured, settings.DeepSeekConfigured, settings.OpenCodeInstalled);
         UpdateModelChoices(settings.AvailableModels, settings.RecentModelReasoningChoices);
         ApplyRuntimeSettingsToControls(settings, ChatPermissionModeBox, ChatModelBox, ChatReasoningEffortBox);
@@ -8956,7 +8999,7 @@ public partial class MainWindow : Window
         ChatDto? chat;
         using (EnterUiPhase("SendCurrentMessage/EnsureChat"))
         {
-            chat = await EnsureChatForSendAsync(project, content, submission.Model);
+            chat = await EnsureChatForSendAsync(project, content, submission.Model, submission.ReasoningEffort);
         }
         if (chat is null)
         {
@@ -9145,7 +9188,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private async Task<ChatDto?> EnsureChatForSendAsync(ProjectDto project, string firstMessage, string model)
+    private async Task<ChatDto?> EnsureChatForSendAsync(ProjectDto project, string firstMessage, string model, string? reasoningEffort)
     {
         if (_selectedChat is ChatDto selectedChat)
         {
@@ -9167,7 +9210,9 @@ public partial class MainWindow : Window
                     native ? SelectedModel(NewChatModelBox) : model,
                     SelectedReasoningEffort(NewChatReasoningEffortBox),
                     modeSettings.ApprovalsReviewer,
-                    windowsExecution: native));
+                    windowsExecution: native,
+                    windowsModel: native ? model[WindowsNativeModel.Length..] : null,
+                    windowsEffort: native ? reasoningEffort : null));
             if (created is null)
             {
                 return null;

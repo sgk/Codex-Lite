@@ -28,7 +28,7 @@ from .daemon_log import RedirectedDaemonLog, daemon_logging_config
 from .codex_state import CodexStateService
 from .deepseek import DEEPSEEK_PROVIDER, deepseek_model_ids, deepseek_reasoning_efforts, model_provider_for_model
 from .openai_api import OPENAI_API_MODEL_PREFIX, OPENAI_API_PROVIDER, read_openai_api_key
-from .opencode import OPENCODE_PREFIX, OPENCODE_PROVIDER, executable as opencode_executable
+from .opencode import MODEL_ID, OPENCODE_PREFIX, OPENCODE_PROVIDER, executable as opencode_executable
 from .db import Database
 from .dynamic_tools import CodexLiteDynamicTools
 from .errors import AppError
@@ -43,7 +43,7 @@ from .runner.fake_runner import FakeRunner
 from .services import ChatService, MessageService, ProjectService
 from .transcript_import import TranscriptImportService
 from .usage_tracking import UsageTrackingService, run_hourly_capacity_sampler
-from .windows_runtime import WINDOWS_CODEX_PROVIDER, require_windows_working_directory
+from .windows_runtime import WINDOWS_CODEX_PROVIDER, WINDOWS_CODEX_MODEL_PREFIX, require_windows_working_directory
 from .thread_diagnostics import thread_snapshot
 
 
@@ -81,6 +81,12 @@ def create_app(config: Config | None = None) -> Starlette:
     runs.recover_stale_runs()
     use_app_server = cfg.runner_mode == "app-server"
     async def submit_automation(project_id: str, chat_id: str, content: str) -> dict:
+        execution = chats.get_windows_execution(chat_id)
+        if execution and execution["enabled"]:
+            return await app_runs.submit_message(
+                project_id, chat_id, content, requested_model=WINDOWS_CODEX_MODEL_PREFIX + execution["model"],
+                requested_effort=execution["reasoningEffort"],
+            )
         settings = app_threads.settings_for_chat(project_id, chat_id)
         return await app_runs.submit_message(project_id, chat_id, content, requested_model=settings.model)
 
@@ -409,12 +415,18 @@ def create_app(config: Config | None = None) -> Starlette:
                 raise AppError("windows_runtime_unavailable", "このデーモンの実行モードではWindows版Codexを利用できません。", 409)
             project = projects.get_project_row(project_id)
             require_windows_working_directory(str(project["path"]), cfg.wsl_distro_name)
+            native_model = _normalized_windows_model(_optional_str(body, "windowsModel") or "")
+            native_effort = _normalized_reasoning_effort(_optional_str(body, "windowsEffort") or "")
             await app_servers.client_for_provider(WINDOWS_CODEX_PROVIDER).prepare()
-            chat = chats.create_chat(project_id, _optional_str(body, "title"), _runtime_settings_values(requested_settings))
+            with db.transaction():
+                chat = chats.create_chat(project_id, _optional_str(body, "title"), _runtime_settings_values(requested_settings))
+                chats.set_windows_execution(chat["id"], True, native_model, native_effort)
         elif use_app_server:
             chat = await app_threads.create_chat(project_id, _optional_str(body, "title"), requested_settings)
         else:
             chat = chats.create_chat(project_id, _optional_str(body, "title"), _runtime_settings_values(requested_settings))
+        if body.get("windowsExecution") is False:
+            chats.set_windows_execution(chat["id"], False, "", "")
         remote_gateway.mark_catalog_changed()
         return chat
 
@@ -503,7 +515,7 @@ def create_app(config: Config | None = None) -> Starlette:
         settings = _runtime_settings_for_chat(app_settings, stored)
         if any(value is None for value in stored.values()):
             chats.update_chat_settings(project_id, chat_id, _runtime_settings_values(settings))
-        return _settings_out(settings, _static_model_options(settings.model), chats.list_model_reasoning_history())
+        return _settings_out(settings, _static_model_options(settings.model), chats.list_model_reasoning_history()) | {"windowsExecution": chats.get_windows_execution(chat_id)}
 
     @patch("/projects/{project_id}/chats/{chat_id}/settings")
     async def update_chat_settings(project_id: str, chat_id: str, body: dict) -> dict:
@@ -519,7 +531,29 @@ def create_app(config: Config | None = None) -> Starlette:
             raise AppError("runtime_settings_busy", "送信待ちまたは実行中のチャットの設定は変更できません。", 409)
         chats.update_chat_settings(project_id, chat_id, _runtime_settings_values(settings))
         chats.record_model_reasoning_choice(settings.model, settings.reasoning_effort)
-        return _settings_out(settings, _static_model_options(settings.model), chats.list_model_reasoning_history())
+        return _settings_out(settings, _static_model_options(settings.model), chats.list_model_reasoning_history()) | {"windowsExecution": chats.get_windows_execution(chat_id)}
+
+    @patch("/projects/{project_id}/chats/{chat_id}/windows-execution")
+    async def update_windows_execution(project_id: str, chat_id: str, body: dict) -> dict:
+        chat = chats.get_chat_row(project_id, chat_id)
+        if chat.get("archived_at") or not chat["can_continue"]:
+            raise AppError("chat_read_only", "このチャットの実行設定は変更できません。", 409)
+        if db.fetchone("SELECT 1 FROM runs WHERE chat_id=? AND status IN ('queued', 'running') LIMIT 1", (chat_id,)) or any(
+            thread.get("chatId") == chat_id and thread.get("threadStatus") == "active" for thread in app_runs.list_untracked_threads()
+        ):
+            raise AppError("runtime_settings_busy", "送信待ちまたは実行中のチャットの設定は変更できません。", 409)
+        enabled = _optional_bool(body, "enabled", None)
+        if enabled is None:
+            raise _validation_error("Field is required: enabled", {"field": "enabled"})
+        model = _normalized_windows_model(_optional_str(body, "model") or "")
+        effort = _normalized_reasoning_effort(_optional_str(body, "reasoningEffort") or "")
+        if enabled:
+            if not use_app_server:
+                raise AppError("windows_runtime_unavailable", "このデーモンの実行モードではWindows版Codexを利用できません。", 409)
+            project = projects.get_project_row(project_id)
+            require_windows_working_directory(str(project["path"]), cfg.wsl_distro_name)
+        chats.set_windows_execution(chat_id, enabled, model, effort)
+        return {"enabled": enabled, "model": model, "reasoningEffort": effort}
 
     @get("/projects/{project_id}/chats/{chat_id}/automations")
     async def list_automations(project_id: str, chat_id: str) -> list[dict]:
@@ -1067,6 +1101,13 @@ def _normalized_model(value: str) -> str:
     if "\x00" in normalized or len(normalized) > 120:
         raise AppError("validation_error", "Model is invalid.", 400)
     return "" if normalized == "openai:select" else normalized
+
+
+def _normalized_windows_model(value: str) -> str:
+    model = value.strip()
+    if model and not MODEL_ID.fullmatch(model):
+        raise AppError("invalid_model", "Windows版Codexのモデル指定が無効です。", 422)
+    return model
 
 
 def _normalized_reasoning_effort(value: str) -> str:

@@ -1286,6 +1286,8 @@ class AppServerRunService:
         run_id = new_id("run")
         handoff = None
         with self.chats.db.transaction():
+            if requested_effort is not None and model_provider_for_model(settings.model) == WINDOWS_CODEX_PROVIDER:
+                self.chats.set_windows_execution(chat_id, True, codex_model(settings.model), settings.reasoning_effort, only_if_missing=True)
             if handoff_confirmation is not None:
                 handoff = confirmed_handoff(self.chats, chat_id, *handoff_confirmation)
                 content = handoff.instruction

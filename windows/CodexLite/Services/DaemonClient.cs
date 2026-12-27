@@ -546,8 +546,8 @@ public sealed class DaemonClient
     public Task<ChatDto?> CreateChatAsync(string projectId, string title, CancellationToken cancellationToken = default) =>
         PostAsync<ChatDto>($"/projects/{projectId}/chats", new { title }, cancellationToken);
 
-    public Task<ChatDto?> CreateChatAsync(string projectId, string title, string permissionProfile, string approvalPolicy, string model, string reasoningEffort, string approvalsReviewer = "user", CancellationToken cancellationToken = default, bool windowsExecution = false) =>
-        PostAsync<ChatDto>($"/projects/{projectId}/chats", new { title, permissionProfile, approvalPolicy, approvalsReviewer, model, reasoningEffort, windowsExecution }, cancellationToken);
+    public Task<ChatDto?> CreateChatAsync(string projectId, string title, string permissionProfile, string approvalPolicy, string model, string reasoningEffort, string approvalsReviewer = "user", CancellationToken cancellationToken = default, bool windowsExecution = false, string? windowsModel = null, string? windowsEffort = null) =>
+        PostAsync<ChatDto>($"/projects/{projectId}/chats", new { title, permissionProfile, approvalPolicy, approvalsReviewer, model, reasoningEffort, windowsExecution, windowsModel, windowsEffort }, cancellationToken);
 
     public Task<ChatDto?> RenameChatAsync(string projectId, string chatId, string title, CancellationToken cancellationToken = default) =>
         PatchAsync<ChatDto>($"/projects/{projectId}/chats/{chatId}", new { title }, cancellationToken);
@@ -605,6 +605,9 @@ public sealed class DaemonClient
 
     public Task<AppSettingsDto?> UpdateChatSettingsAsync(string projectId, string chatId, string permissionProfile, string approvalPolicy, string model, string reasoningEffort, string approvalsReviewer = "user", CancellationToken cancellationToken = default) =>
         PatchAsync<AppSettingsDto>($"/projects/{projectId}/chats/{chatId}/settings", new { permissionProfile, approvalPolicy, approvalsReviewer, model, reasoningEffort }, cancellationToken);
+
+    public Task<WindowsExecutionDto?> UpdateWindowsExecutionAsync(string projectId, string chatId, bool enabled, string model, string reasoningEffort) =>
+        PatchAsync<WindowsExecutionDto>($"/projects/{projectId}/chats/{chatId}/windows-execution", new { enabled, model, reasoningEffort }, CancellationToken.None);
 
     public Task<List<AutomationDto>?> ListAutomationsAsync(string projectId, string chatId, CancellationToken cancellationToken = default) =>
         _http.GetFromJsonAsync<List<AutomationDto>>($"/projects/{projectId}/chats/{chatId}/automations", JsonOptions, cancellationToken);

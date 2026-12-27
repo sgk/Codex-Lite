@@ -387,7 +387,10 @@ public sealed record AppSettingsDto(
     IReadOnlyList<RecentModelReasoningChoiceDto> RecentModelReasoningChoices,
     bool OpenAiApiConfigured = false,
     bool DeepSeekConfigured = false,
-    bool OpenCodeInstalled = false);
+    bool OpenCodeInstalled = false,
+    WindowsExecutionDto? WindowsExecution = null);
+
+public sealed record WindowsExecutionDto(bool Enabled, string Model, string ReasoningEffort);
 
 public sealed record RecentModelReasoningChoiceDto(string Model, string ReasoningEffort);
 

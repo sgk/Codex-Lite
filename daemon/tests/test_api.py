@@ -1159,6 +1159,57 @@ async def test_active_chat_is_marked_before_app_restart(linux_tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
+async def test_automation_follows_the_saved_chat_execution_environment(linux_tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = replace(make_test_config(linux_tmp_path), runner_mode="app-server", wsl_distro_name="TestDistro")
+    app = create_app(cfg)
+    gateway = app.state.remote_gateway
+    project = gateway.projects.create_project(str(linux_tmp_path))
+    chat = gateway.chats.create_chat(project["id"], "Scheduled")
+    base = f"/projects/{project['id']}/chats/{chat['id']}"
+    calls = []
+
+    async def submit(*args, **kwargs):
+        calls.append((args, kwargs))
+        return {"runId": "mocked", "status": "running"}
+
+    monkeypatch.setattr(gateway.app_runs, "submit_message", submit)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        async def prepare_native():
+            return None
+
+        monkeypatch.setattr(app.state.app_server.client_for_provider("windows-openai"), "prepare", prepare_native)
+        native_chat = await client.post(f"/projects/{project['id']}/chats", json={
+            "title": "Native first", "windowsExecution": True, "windowsModel": "native", "windowsEffort": "xhigh",
+        })
+        assert native_chat.status_code == 200
+        assert gateway.chats.get_windows_execution(native_chat.json()["id"]) == {
+            "enabled": True, "model": "native", "reasoningEffort": "xhigh",
+        }
+        automation = (await client.post(base + "/automations", json={
+            "name": "schedule", "prompt": "scheduled task", "interval_minutes": 30,
+        })).json()
+        run = base + f"/automations/{automation['id']}/run"
+        assert (await client.get(base + "/settings")).json()["windowsExecution"] is None
+        assert (await client.post(run)).status_code == 200
+        setting = {"enabled": True, "model": "native", "reasoningEffort": "xhigh"}
+        assert (await client.patch(base + "/windows-execution", json=setting)).json() == setting
+        assert (await client.get(base + "/settings")).json()["windowsExecution"] == setting
+        assert (await client.post(run)).status_code == 200
+        app.state.db.execute("INSERT INTO runs(id, chat_id, status) VALUES ('busy', ?, 'queued')", (chat["id"],))
+        assert (await client.patch(base + "/windows-execution", json=setting | {"enabled": False})).status_code == 409
+        app.state.db.execute("DELETE FROM runs WHERE id = 'busy'")
+        assert (await client.patch(base + "/windows-execution", json=setting | {"enabled": False})).status_code == 200
+        assert (await client.post(run)).status_code == 200
+
+    assert [kwargs for _, kwargs in calls] == [
+        {"requested_model": cfg.model},
+        {"requested_model": "windows-openai:native", "requested_effort": "xhigh"},
+        {"requested_model": cfg.model},
+    ]
+    assert all(args == (project["id"], chat["id"], "scheduled task") for args, _ in calls)
+
+
+@pytest.mark.asyncio
 async def test_chat_automation_crud(linux_tmp_path: Path) -> None:
     project_dir = linux_tmp_path / "project"
     project_dir.mkdir()

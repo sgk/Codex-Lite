@@ -304,6 +304,21 @@ class ChatService:
         )
         return self.get_chat(project_id, chat_id)
 
+    def get_windows_execution(self, chat_id: str) -> dict | None:
+        row = self.db.fetchone("SELECT enabled, model, reasoning_effort FROM chat_windows_execution WHERE chat_id = ?", (chat_id,))
+        if row is None:
+            return None
+        return {"enabled": bool(row["enabled"]), "model": row["model"], "reasoningEffort": row["reasoning_effort"]}
+
+    def set_windows_execution(self, chat_id: str, enabled: bool, model: str, effort: str, *, only_if_missing: bool = False) -> None:
+        on_conflict = ("DO NOTHING" if only_if_missing else
+                       "DO UPDATE SET enabled = excluded.enabled, model = excluded.model, reasoning_effort = excluded.reasoning_effort")
+        self.db.execute(
+            f"""INSERT INTO chat_windows_execution(chat_id, enabled, model, reasoning_effort) VALUES (?, ?, ?, ?)
+                ON CONFLICT(chat_id) {on_conflict}""",
+            (chat_id, int(enabled), model, effort),
+        )
+
     def get_chat_settings_row(self, project_id: str, chat_id: str) -> dict:
         row = self.get_chat_row(project_id, chat_id)
         return {
