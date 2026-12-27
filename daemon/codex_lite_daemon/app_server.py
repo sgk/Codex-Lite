@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
@@ -225,6 +226,8 @@ class AppServerClient:
                 await queue.put(notification)
 
     async def ensure_started(self) -> None:
+        if os.name == "nt" and self.provider not in WINDOWS_PROVIDERS:
+            raise AppError("windows_only_runtime", "Windows単体構成ではWSLの実行環境を起動できません。", 409)
         if self.is_running and self._active_model_provider == self._desired_model_provider:
             return
         async with self._start_lock:

@@ -123,7 +123,7 @@ make debug-build
 
 既存の試験版だけを更新して起動する場合は、`scripts/install-native-trial.ps1 -Update -Restart` を実行します。ビルド成功後に試験版だけを正常終了し、配置を確認して再起動します。通常版は閉じません。`-Restart` を省略した場合は、試験版を手動で閉じてから更新します。既存の `windows-runtime.json` は上書きしません。
 
-Windows実行を使う場合は、`CodexLite.exe` の隣に `windows-runtime.json` を置きます。現行試験版はCodex LiteのデーモンがWSL上で動くため、Windowsのファイルも `/mnt/c/...` 形式で指定します。Windowsだけでデーモンを起動する構成は未対応です。このJSONにはキーやトークンを書きません。
+WSLをデーモンとして使う試験版でWindows実行を使う場合は、`CodexLite.exe` の隣に `windows-runtime.json` を置きます。Windowsのファイルも `/mnt/c/...` 形式で指定します。このJSONにはキーやトークンを書きません。
 
 ```json
 {
@@ -155,6 +155,14 @@ Remove-Variable key
 ```
 
 WSL・Windows間で認証情報は共有しません。認証できない場合も、別の環境・プロバイダへ切り替えません。
+
+### WSLを使わないWindows単体版（x64試験版）
+
+Windows PowerShellで `scripts/install-native-trial.ps1 -WindowsOnly` を実行すると、既存の試験版フォルダー内に `Windows Only` を作ります。更新は `-WindowsOnly -Update -Restart` です。配布先のPCではこのフォルダー内の `CodexLite.exe` を直接開きます。起動時にWSLやシステム側のPythonは不要です。通常と同じくWindows Desktop Runtime (.NET 8) と、Windows版Codexが必要です。Pythonとデーモンの依存パッケージは同梱済みです。
+
+別PCに渡すZIPは `scripts/package-windows-only.ps1 -InstallationDirectory <Windows Onlyのパス> -Archive <出力ZIP>` で作成します。個別設定と認証情報は含みません。同梱Pythonには[公式のWindows向けNuGet配布](https://docs.python.org/3/using/windows.html#the-nuget-org-packages)を使います。
+
+`windows-only-runtime.example.json` を `windows-only-runtime.json` として保存し、`executable`、`codexHome`、必要な場合は `openAiApiHome` を `C:\\...` のようなWindows絶対パスで指定します。サブスクとAPIの認証手順は上の表と同じです。Windows単体版のDB・ログ・画面設定は `%LOCALAPPDATA%\CodexLiteWindows` に置き、WSL版とは共有しません。クラウド同期とWSL実行はこの構成では利用できません。
 
 WSL版Codexをnvmなどでインストールしていて試験版が見つけられない場合は、試験版の専用ホーム（`~/.local/share/codex-lite-native-trial/home`）内の `.config/codex-lite/config.toml` に `codex_path = "/絶対パス/bin/codex"` を設定します。通常のWSLホームから認証情報はコピーしません。
 

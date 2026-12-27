@@ -193,7 +193,7 @@ Windows側のOpenAI APIには `windows-runtime.json` の任意項目 `openAiApiH
 
 ## 5. デーモン
 
-Windowsのみでの利用を実装対象とする。現在の「Windows実行」はモデル実行先だけがWindowsであり、Codex Liteのデーモン起動はまだWSLに依存する。Windows単体構成では、WSLやディストリビューションを検出・起動せず、同梱したWindows用デーモンを起動する。DB・ログ・実行状態はWindowsのユーザー専用領域に分離する。localhost限定、プロセス間のDB所有者排他、終了待ち、ファイルAPIの読み取り専用・プロジェクト境界は維持する。WSLなしのPCではWSLの認証・依存ライブラリ・既存ホームを必要としない。
+Windows単体版は `windows-only` マーカーがある配布フォルダーから起動する。WSLやディストリビューションを検出せず、同梱PythonでWindowsデーモンを直接起動する。DB・ログ・画面設定は `%LOCALAPPDATA%\CodexLiteWindows` に分離する。ランタイム設定は `windows-only-runtime.json` にWindows絶対パスで指定する。WSL用デーモンとクラウド同期は起動しない。DB所有者はWindowsのファイルロックで排他し、後発クライアントは利用者専用領域に保存したトークンでlocalhostの制御接続を認証し、同じデーモンへ接続する。ファイルAPIは既存の読み取り専用・プロジェクト境界を維持する。
 
 ### 5.1 起動と終了
 

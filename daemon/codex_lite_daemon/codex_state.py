@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -321,6 +322,8 @@ def _safe_mtime(path: Path) -> float:
 
 
 def _windows_path_to_wsl(value: str) -> str:
+    if os.name == "nt":
+        return value.replace("\\", "/")
     if len(value) >= 3 and value[1] == ":" and value[2] in {"\\", "/"} and value[0].isalpha():
         drive = value[0].lower()
         rest = value[3:].replace("\\", "/").lstrip("/")

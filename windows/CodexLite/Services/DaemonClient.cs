@@ -264,6 +264,59 @@ public sealed class DaemonClient
         {
             _daemonErrors.Clear();
         }
+        var startInfo = InstallationProfile.IsWindowsOnly ? WindowsDaemonStartInfo() : WslDaemonStartInfo(distroName);
+        var process = Process.Start(startInfo) ?? throw new InvalidOperationException("failed to start daemon process");
+        process.ErrorDataReceived += (_, e) =>
+        {
+            if (e.Data is not null)
+            {
+                lock (_daemonErrors)
+                {
+                    _daemonErrors.AppendLine(e.Data);
+                }
+                PublishStatusForDaemonLine(e.Data);
+                Debug.WriteLine(e.Data);
+            }
+        };
+        process.BeginErrorReadLine();
+        return process;
+    }
+
+    private static ProcessStartInfo WindowsDaemonStartInfo()
+    {
+        var directory = AppContext.BaseDirectory;
+        var executable = Path.Combine(directory, "windows-python", "python.exe");
+        if (!File.Exists(executable))
+            throw new FileNotFoundException("Windows用の同梱Pythonが見つかりません。", executable);
+        var state = Path.Combine(InstallationProfile.WindowsStateDirectory, "state");
+        var info = new ProcessStartInfo
+        {
+            FileName = executable,
+            WorkingDirectory = Path.Combine(directory, "daemon"),
+            UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8,
+        };
+        foreach (var key in info.Environment.Keys.Where(key => key.StartsWith("CODEX_LITE_", StringComparison.OrdinalIgnoreCase)).ToArray())
+            info.Environment.Remove(key);
+        foreach (var arg in new[] { "-s", "-E", "-X", "utf8", "-m", "codex_lite_daemon.main" })
+            info.ArgumentList.Add(arg);
+        info.Environment["CODEX_LITE_CONFIG"] = Path.Combine(state, "config.toml");
+        info.Environment["CODEX_LITE_APP_DATA_DIR"] = state;
+        info.Environment["CODEX_LITE_DATABASE"] = Path.Combine(state, "codex-lite.db");
+        info.Environment["CODEX_LITE_RUN_LOG_DIR"] = Path.Combine(state, "runs");
+        info.Environment["CODEX_LITE_CODEX_HOME"] = Path.Combine(state, "codex-local-metadata");
+        info.Environment["CODEX_LITE_CODEX_SQLITE_HOME"] = Path.Combine(state, "codex-local-metadata", "sqlite");
+        info.Environment["CODEX_LITE_WINDOWS_RUNTIME_CONFIG"] = Path.Combine(directory, "windows-only-runtime.json");
+        info.Environment["CODEX_LITE_RUNNER"] = "app-server";
+        info.Environment["CODEX_LITE_HOST"] = "127.0.0.1";
+        info.Environment["CODEX_LITE_PORT"] = "0";
+        info.Environment["CODEX_LITE_WSL_DISTRO"] = "";
+        return info;
+    }
+
+    private ProcessStartInfo WslDaemonStartInfo(string distroName)
+    {
         var windowsHome = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         var appDirectory = AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         var daemonRunnerPath = Path.Combine(appDirectory, "run-daemon.sh");
@@ -307,21 +360,7 @@ public sealed class DaemonClient
         startInfo.ArgumentList.Add("-c");
         startInfo.ArgumentList.Add(command);
 
-        var process = Process.Start(startInfo) ?? throw new InvalidOperationException("failed to start daemon process");
-        process.ErrorDataReceived += (_, e) =>
-        {
-            if (e.Data is not null)
-            {
-                lock (_daemonErrors)
-                {
-                    _daemonErrors.AppendLine(e.Data);
-                }
-                PublishStatusForDaemonLine(e.Data);
-                Debug.WriteLine(e.Data);
-            }
-        };
-        process.BeginErrorReadLine();
-        return process;
+        return startInfo;
     }
 
     private string CodexHomeExport(string windowsHome)
@@ -722,6 +761,8 @@ public sealed class DaemonClient
 
     private static string AttachmentPathToWsl(string path)
     {
+        if (InstallationProfile.IsWindowsOnly)
+            return path;
         var normalized = (path ?? "").Replace('\\', '/');
         const string wslLocalhostPrefix = "//wsl.localhost/";
         const string wslLegacyPrefix = "//wsl$/";

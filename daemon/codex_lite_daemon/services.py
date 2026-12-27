@@ -12,6 +12,7 @@ from .errors import AppError
 from .models import chat_out, message_out, project_out
 from .util.ids import new_id
 from .util.time import utc_now
+from .windows_runtime import windows_working_directory
 
 
 
@@ -146,7 +147,9 @@ class ProjectService:
     def _validate_project_path(self, value: str) -> Path:
         if "\x00" in value:
             raise AppError("project_path_invalid", "Project path contains a NUL character.")
-        if "\\" in value or _looks_like_windows_path(value):
+        if os.name == "nt" and windows_working_directory(value) is None:
+            raise AppError("project_path_invalid", "Windowsのローカルドライブ上のフォルダーを指定してください。")
+        if os.name != "nt" and ("\\" in value or _looks_like_windows_path(value)):
             raise AppError("project_path_invalid", "Windows paths are not supported in MVP.")
         path = Path(os.path.expandvars(value)).expanduser()
         if not path.is_absolute():

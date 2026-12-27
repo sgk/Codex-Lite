@@ -1,15 +1,24 @@
 # Install a separate, offline test copy. Never changes the regular installation.
-param([switch]$Update, [switch]$BuildOnly, [switch]$Restart)
+param([switch]$Update, [switch]$BuildOnly, [switch]$Restart, [switch]$WindowsOnly, [switch]$ReuseWindowsPython)
 
 $ErrorActionPreference = "Stop"
 if ($Restart -and (-not $Update -or $BuildOnly)) {
     throw "-Restart requires -Update and cannot be used with -BuildOnly."
+}
+if ($ReuseWindowsPython -and (-not $WindowsOnly -or -not $Update)) {
+    throw "-ReuseWindowsPython requires -WindowsOnly and -Update."
 }
 $desktop = [Environment]::GetFolderPath("DesktopDirectory")
 if (-not $desktop -or -not (Test-Path -LiteralPath $desktop -PathType Container)) {
     throw "Windows desktop directory not found."
 }
 $destination = Join-Path $desktop "Codex Lite Native Trial"
+if ($WindowsOnly) {
+    if (-not (Test-Path -LiteralPath (Join-Path $destination "isolated-trial") -PathType Leaf)) {
+        throw "Install the trial container before adding the Windows-only edition."
+    }
+    $destination = Join-Path $destination "Windows Only"
+}
 if (Test-Path -LiteralPath $destination) {
     $installed = Get-Item -LiteralPath $destination -Force
     if ((-not $Update -and -not $BuildOnly) -or -not $installed.PSIsContainer -or
@@ -27,6 +36,21 @@ $build = Join-Path ([IO.Path]::GetTempPath()) ("CodexLiteNativeTrial-" + [Guid]:
 & $dotnet build $project -c Release -o $build '-p:CloudSyncConfigPath='
 if ($LASTEXITCODE -ne 0) {
     throw "Trial build failed. Output directory: $build"
+}
+if ($WindowsOnly) {
+    if ($ReuseWindowsPython) {
+        $installedRuntime = Join-Path $destination "windows-python"
+        if (-not (Test-Path -LiteralPath (Join-Path $installedRuntime "python.exe") -PathType Leaf) -or
+            (Get-FileHash -LiteralPath (Join-Path $destination "daemon\pyproject.toml")).Hash -ne
+            (Get-FileHash -LiteralPath (Join-Path $build "daemon\pyproject.toml")).Hash) {
+            throw "The installed Windows Python cannot be reused for this build."
+        }
+        Copy-Item -LiteralPath $installedRuntime -Destination (Join-Path $build "windows-python") -Recurse
+    } else {
+        & (Join-Path $repo "scripts\prepare-windows-python.ps1") -BuildDirectory $build
+    }
+    Copy-Item -LiteralPath (Join-Path $repo "windows-only-runtime.example.json") -Destination $build
+    New-Item -ItemType File -Path (Join-Path $build "windows-only") | Out-Null
 }
 foreach ($required in @("CodexLite.exe", "CodexLite.dll", "run-daemon.sh", "daemon\pyproject.toml")) {
     if (-not (Test-Path -LiteralPath (Join-Path $build $required) -PathType Leaf)) {
@@ -68,7 +92,7 @@ if ($Update) {
     New-Item -ItemType Directory -Path $destination | Out-Null
 }
 Get-ChildItem -LiteralPath $build | Where-Object {
-    $_.Name -notin @("remote-agent", "cloud-sync.json", "cloud-sync.example.json", "remote-oauth.json", "remote-oauth.local.json", "windows-runtime.json")
+    $_.Name -notin @("remote-agent", "cloud-sync.json", "cloud-sync.example.json", "remote-oauth.json", "remote-oauth.local.json", "windows-runtime.json", "windows-only-runtime.json")
 } | ForEach-Object {
     Copy-Item -LiteralPath $_.FullName -Destination $destination -Recurse -Force
 }

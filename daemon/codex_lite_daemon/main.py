@@ -81,12 +81,15 @@ def create_app(config: Config | None = None) -> Starlette:
     runs.recover_stale_runs()
     use_app_server = cfg.runner_mode == "app-server"
     async def submit_automation(project_id: str, chat_id: str, content: str, *, execution_environment: str) -> dict:
+        if os.name == "nt" and execution_environment == "wsl":
+            raise AppError("windows_only_runtime", "Windows単体構成ではWSLを指定したオートメーションを実行できません。", 409)
         if not use_app_server:
             if execution_environment == "windows":
                 raise AppError("windows_runtime_unavailable", "このデーモンの実行モードではWindows版Codexを利用できません。", 409)
             return runs.start_message_run(project_id, chat_id, content)
         execution = chats.get_windows_execution(chat_id)
-        if execution_environment == "windows" or (execution_environment == "chat" and execution and execution["enabled"]):
+        if execution_environment == "windows" or (execution_environment == "chat" and
+                ((execution and execution["enabled"]) or (os.name == "nt" and execution is None))):
             # An explicit Windows automation can use its chat's remembered
             # Windows choices even while manual sends are set to WSL.
             return await app_runs.submit_message(
@@ -133,9 +136,10 @@ def create_app(config: Config | None = None) -> Starlette:
             if use_app_server:
                 subagent_task = asyncio.create_task(app_runs.retry_subagent_archives())
                 capacity_tasks.extend((
-                    asyncio.create_task(run_hourly_capacity_sampler(lambda: app_usage.read_capacity(sample_only=True))),
                     asyncio.create_task(run_hourly_capacity_sampler(sample_windows_capacity)),
                 ))
+                if os.name != "nt":
+                    capacity_tasks.append(asyncio.create_task(run_hourly_capacity_sampler(lambda: app_usage.read_capacity(sample_only=True))))
             yield
         finally:
             scheduler_stop.set()
@@ -248,6 +252,9 @@ def create_app(config: Config | None = None) -> Starlette:
 
     @get("/models")
     async def list_models() -> dict:
+        if os.name == "nt":
+            return {"availableModels": [""], "reasoningEffortsByModel": {}, "dynamic": False,
+                    "openAiApiConfigured": False, "deepSeekConfigured": False, "openCodeInstalled": False}
         if not use_app_server:
             return _model_list_out(_static_model_options(app_settings.model), {}, app_settings.model, dynamic=False) | {"openCodeInstalled": False}
         async def catalog(provider: str) -> tuple[list[str], dict[str, list[str]]]:
@@ -1067,6 +1074,12 @@ def _attachments(body: dict) -> list[dict]:
 
 
 def _attachment_path_to_wsl(value: str) -> str:
+    if os.name == "nt":
+        from .windows_runtime import windows_working_directory
+        native = windows_working_directory(value)
+        if native is None:
+            raise _validation_error("Windowsのローカルドライブ上のファイルを添付してください。", {"field": "attachments"})
+        return native
     normalized = value.replace("\\", "/")
     for prefix in ("//wsl.localhost/", "//wsl$/"):
         if normalized.lower().startswith(prefix):

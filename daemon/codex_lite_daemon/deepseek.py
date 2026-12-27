@@ -129,6 +129,8 @@ def deepseek_api_key_configured() -> bool:
 
 
 def read_deepseek_api_key() -> str | None:
+    if os.name == "nt":
+        return None
     value = os.environ.get(DEEPSEEK_API_KEY_ENV)
     if value and value.startswith("sk-") and not any(char.isspace() for char in value):
         return value

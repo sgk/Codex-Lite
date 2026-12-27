@@ -11,6 +11,8 @@ OPENAI_API_MODEL_PREFIX = "openai-api:"
 
 def read_openai_api_key() -> str | None:
     """Read the one explicitly configured WSL secret without sourcing a shell file."""
+    if os.name == "nt":
+        return None
     path = Path.home() / ".config/codex-lite/openai.env"
     try:
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "r", encoding="utf-8") as file:

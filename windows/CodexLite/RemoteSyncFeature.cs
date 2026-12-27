@@ -13,6 +13,8 @@ internal static class RemoteSyncFeature
 
     static RemoteSyncFeature()
     {
+        if (Services.InstallationProfile.IsWindowsOnly)
+            return;
         try
         {
             Configuration = CloudSyncConfiguration.Load(Path.Combine(AppContext.BaseDirectory, "cloud-sync.json"));

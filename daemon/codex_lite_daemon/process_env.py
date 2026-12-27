@@ -82,6 +82,8 @@ def _login_shell_env() -> dict[str, str]:
 
 
 def _read_login_shell_env() -> dict[str, str]:
+    if os.name == "nt":
+        return {"PATH": os.environ.get("PATH", "")}
     command = "python3 -c 'import os,json; print(\"__CODEX_LITE_ENV__\" + json.dumps(dict(os.environ)))'"
     return _try_read_shell_env(["bash", "-lic", command]) or {"PATH": DEFAULT_PATH}
 

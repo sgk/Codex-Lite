@@ -52,6 +52,13 @@ def native_app_server_launch(executable: str, home: str) -> tuple[str, dict[str,
         raise ValueError("Windowsドライブ上の codex.exe を明示指定してください。")
     if not directory.is_dir() or not windows_home:
         raise ValueError("Windowsドライブ上に専用のCodexホームを用意してください。")
+    if os.name == "nt":
+        env = {key: os.environ[key] for key in (
+            "SystemRoot", "WINDIR", "PATH", "TEMP", "TMP", "USERPROFILE",
+            "LOCALAPPDATA", "APPDATA", "COMSPEC", "PATHEXT", "ProgramFiles", "ProgramData",
+        ) if key in os.environ}
+        env["CODEX_HOME"] = windows_home
+        return str(target), env
     env = {key: os.environ[key] for key in ("WSL_INTEROP", "WSL_DISTRO_NAME") if key in os.environ}
     env.update(CODEX_HOME=windows_home, WSLENV="CODEX_HOME/w")
     return str(target), env
@@ -77,6 +84,11 @@ def _invalid_windows_component(part: str) -> bool:
 
 def windows_working_directory(project_path: str, distro_name: str = "") -> str | None:
     """Map a project to the same directory on a Windows drive or the named WSL share."""
+    if os.name == "nt":
+        path = PureWindowsPath(project_path)
+        if not re.fullmatch(r"[a-zA-Z]:", path.drive) or not path.is_absolute() or any(_invalid_windows_component(part) for part in path.parts[1:]):
+            return None
+        return str(path)
     match = re.fullmatch(r"/mnt/([a-zA-Z])(?:/(.*))?", project_path)
     if match:
         drive, tail = match.groups()
@@ -107,6 +119,8 @@ def windows_path_to_wsl(value: str, distro_name: str = "") -> str | None:
         normalized = "//" + normalized[8:]
     elif lowered.startswith("//?/"):
         normalized = normalized[4:]
+    if os.name == "nt":
+        return windows_working_directory(normalized)
     lowered = normalized.casefold()
     for prefix in ("//wsl.localhost/", "//wsl$/"):
         if lowered.startswith(prefix):

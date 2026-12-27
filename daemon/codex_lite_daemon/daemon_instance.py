@@ -2,17 +2,23 @@
 from __future__ import annotations
 
 import errno
-import fcntl
 import json
 import logging
 import os
+import secrets
 import socket
 import stat
+import tempfile
 import threading
 import time
 from typing import Callable, TextIO
 
 from .config import Config
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 
 class DaemonInstance:
@@ -20,7 +26,7 @@ class DaemonInstance:
 
     def __init__(self, config: Config) -> None:
         self.config = config
-        self.path = config.app_data_dir / "daemon-control.sock"
+        self.path = config.app_data_dir / ("daemon-control.json" if os.name == "nt" else "daemon-control.sock")
         self.endpoint_path = config.app_data_dir / "daemon-endpoint.json"
         self._lock = None
         self._listener: socket.socket | None = None
@@ -31,6 +37,8 @@ class DaemonInstance:
         self._stop: Callable[[], None] = lambda: None
         self._ready: dict = {}
         self._owns_socket = False
+        self._control_token: str | None = None
+        self._last_attached_client: threading.Thread | None = None
 
     def acquire(self) -> bool:
         # Lock beside the DB, not the executable: every deployment must share it.
@@ -40,13 +48,19 @@ class DaemonInstance:
         self._lock = (database_path.parent / (database_path.name + ".daemon.lock")).open("a+b")
         os.chmod(self._lock.name, 0o600)
         try:
-            fcntl.flock(self._lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+            if os.name == "nt":
+                self._lock.seek(0)
+                msvcrt.locking(self._lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(self._lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
             self._lock.close()
             self._lock = None
+            if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
+                raise
             return False
         # Pre-lock versions must be stopped explicitly; never overwrite their endpoint.
-        if self.endpoint_path.exists():
+        if os.name != "nt" and self.endpoint_path.exists():
             endpoint = json.loads(self.endpoint_path.read_text(encoding="utf-8"))
             pid = endpoint.get("pid")
             if not isinstance(pid, int) or pid <= 0:
@@ -69,16 +83,33 @@ class DaemonInstance:
     def serve_clients(self, ready: dict, stop: Callable[[], None]) -> None:
         self._ready = ready
         self._stop = stop
-        if self.path.exists():
-            if not stat.S_ISSOCK(self.path.lstat().st_mode):
-                raise RuntimeError(f"デーモン制御ソケットの場所に別のファイルがあります: {self.path}")
-            self.path.unlink()
-        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        listener.bind(str(self.path))
-        os.chmod(self.path, 0o600)
+        if os.name == "nt":
+            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            listener.bind(("127.0.0.1", 0))
+            self._control_token = secrets.token_urlsafe(32)
+        else:
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            if self.path.exists():
+                if not stat.S_ISSOCK(self.path.lstat().st_mode):
+                    listener.close()
+                    raise RuntimeError(f"デーモン制御ソケットの場所に別のファイルがあります: {self.path}")
+                self.path.unlink()
+            listener.bind(str(self.path))
+            os.chmod(self.path, 0o600)
         listener.listen(16)
         listener.settimeout(0.2)
         self._listener = listener
+        if self._control_token is not None:
+            # The Windows state directory is per-user. Publish the loopback
+            # control port and its secret atomically without logging either.
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent, delete=False) as output:
+                temporary = output.name
+                json.dump({"port": listener.getsockname()[1], "token": self._control_token}, output)
+            try:
+                os.replace(temporary, self.path)
+            finally:
+                if os.path.exists(temporary):
+                    os.unlink(temporary)
         self._owns_socket = True
         threading.Thread(target=self._accept, daemon=True).start()
 
@@ -104,7 +135,11 @@ class DaemonInstance:
             with connection, connection.makefile("rwb") as stream:
                 request = json.loads(stream.readline(8192))
                 with self._guard:
-                    if self._closing:
+                    expected = self._control_token
+                    supplied = request.pop("token", None) if isinstance(request, dict) and expected is not None else None
+                    if expected is not None and (not isinstance(supplied, str) or not supplied.isascii() or not secrets.compare_digest(supplied, expected)):
+                        response = {"error": "デーモンの制御接続を認証できませんでした。"}
+                    elif self._closing:
                         response = {"error": "既存デーモンは終了処理中です。終了後に起動してください。"}
                     elif request != self._identity():
                         response = {"error": "既存デーモンとDB・Codex HOME・実行モードが異なります。共有接続を停止しました。"}
@@ -119,10 +154,11 @@ class DaemonInstance:
                     while stream.read(1):
                         pass
                     attached = False
-                    if self.release_client():
+                    if self.release_client(waiting_for_close=True):
                         # Hold the write side open until the final lease's
                         # shutdown has cleaned up the endpoint and owner lock.
                         self._closed.wait()
+                    connection.shutdown(socket.SHUT_WR)
         except (OSError, ValueError) as exc:
             # Do not log request contents; retain the type and OS error for diagnosis.
             logging.getLogger(__name__).warning("daemon control connection failed: %s: %s", type(exc).__name__, exc)
@@ -131,12 +167,14 @@ class DaemonInstance:
             if attached:
                 self.release_client()
 
-    def release_client(self) -> bool:
+    def release_client(self, *, waiting_for_close: bool = False) -> bool:
         """Release one lease and report whether it was the last."""
         with self._guard:
             self._clients -= 1
             if self._clients == 0:
                 self._closing = True
+                if waiting_for_close:
+                    self._last_attached_client = threading.current_thread()
                 self._stop()
                 return True
             return False
@@ -150,11 +188,21 @@ class DaemonInstance:
         while True:
             attached = False
             try:
-                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+                identity = self._identity()
+                if os.name == "nt":
+                    control = json.loads(self.path.read_text(encoding="utf-8"))
+                    port, token = control.get("port"), control.get("token")
+                    if not isinstance(port, int) or not 1 <= port <= 65535 or not isinstance(token, str) or not token:
+                        raise RuntimeError("Windowsデーモンの制御接続情報が不正です。")
+                    identity["token"] = token
+                    family, address = socket.AF_INET, ("127.0.0.1", port)
+                else:
+                    family, address = socket.AF_UNIX, str(self.path)
+                with socket.socket(family, socket.SOCK_STREAM) as connection:
                     connection.settimeout(min(10, max(0.01, deadline - time.monotonic())))
-                    connection.connect(str(self.path))
+                    connection.connect(address)
                     with connection.makefile("rwb") as stream:
-                        stream.write((json.dumps(self._identity()) + "\n").encode())
+                        stream.write((json.dumps(identity) + "\n").encode())
                         stream.flush()
                         line = stream.readline(8192)
                         if not line:
@@ -179,7 +227,7 @@ class DaemonInstance:
             except OSError as exc:
                 if attached:
                     raise
-                if exc.errno not in {errno.ENOENT, errno.ECONNREFUSED, errno.ECONNRESET, errno.EPIPE} and not isinstance(exc, ConnectionResetError):
+                if exc.errno not in {errno.ENOENT, errno.ECONNREFUSED, errno.ECONNRESET, errno.EPIPE} and getattr(exc, "winerror", None) not in {2, 10061, 10054} and not isinstance(exc, ConnectionResetError):
                     raise
                 if time.monotonic() >= deadline:
                     raise RuntimeError("既存デーモンの終了または接続を待機中にタイムアウトしました。二重起動は行いません。") from exc
@@ -200,3 +248,7 @@ class DaemonInstance:
             self._lock.close()
             self._lock = None
         self._closed.set()
+        # Let the last attached client finish the TCP half-close before the
+        # owner process goes away; otherwise Windows can send a reset.
+        if self._last_attached_client is not None and self._last_attached_client is not threading.current_thread():
+            self._last_attached_client.join(timeout=2)

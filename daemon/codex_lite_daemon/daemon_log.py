@@ -11,6 +11,12 @@ from pathlib import Path
 from typing import Callable
 
 MAX_LOG_BYTES = 10 * 1024 * 1024
+_BINARY = getattr(os, "O_BINARY", 0)
+
+
+def _restrict_log(fd: int) -> None:
+    if os.name != "nt":
+        os.fchmod(fd, 0o600)
 
 
 def _write_all(fd: int, data: bytes) -> None:
@@ -26,17 +32,18 @@ def compact_existing_log(path: Path, limit: int = MAX_LOG_BYTES) -> bool:
     """Preserve the tail, then truncate the same inode (also safe for O_APPEND owners)."""
     if limit < 1:
         raise ValueError("log limit must be positive")
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_APPEND, 0o600)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_APPEND | _BINARY, 0o600)
     try:
-        os.fchmod(fd, 0o600)
+        _restrict_log(fd)
         size = os.fstat(fd).st_size
         if size <= limit:
             return False
-        tail = os.pread(fd, limit, size - limit)
+        os.lseek(fd, size - limit, os.SEEK_SET)
+        tail = os.read(fd, limit)
         previous = path.with_name("daemon.previous.log")
-        backup = os.open(previous, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        backup = os.open(previous, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | _BINARY, 0o600)
         try:
-            os.fchmod(backup, 0o600)
+            _restrict_log(backup)
             _write_all(backup, tail)
             os.fsync(backup)
         finally:
@@ -62,9 +69,9 @@ class BoundedLogFile:
             with self.previous.open("rb") as source:
                 source.seek(-limit, os.SEEK_END)
                 tail = source.read(limit)
-            fd = os.open(self.previous, os.O_WRONLY | os.O_TRUNC)
+            fd = os.open(self.previous, os.O_WRONLY | os.O_TRUNC | _BINARY)
             try:
-                os.fchmod(fd, 0o600)
+                _restrict_log(fd)
                 _write_all(fd, tail)
             finally:
                 os.close(fd)
@@ -72,8 +79,8 @@ class BoundedLogFile:
         self.size = os.fstat(self.fd).st_size
 
     def _open(self) -> int:
-        fd = os.open(self.path, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
-        os.fchmod(fd, 0o600)
+        fd = os.open(self.path, os.O_CREAT | os.O_WRONLY | os.O_APPEND | _BINARY, 0o600)
+        _restrict_log(fd)
         return fd
 
     def write(self, data: bytes) -> None:

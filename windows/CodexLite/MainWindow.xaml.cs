@@ -346,7 +346,9 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
-        if (InstallationProfile.IsIsolatedTrial)
+        if (InstallationProfile.IsWindowsOnly)
+            Title = "Codex Lite — Windows";
+        else if (InstallationProfile.IsIsolatedTrial)
             Title = "Codex Lite — Native Trial";
         PreparePerformanceLog();
         InitializeChatRuntimeSettings();
@@ -834,7 +836,9 @@ public partial class MainWindow : Window
             await RunBusyAsync("デーモンを起動中...", async () =>
             {
                 SetBusyMessage("デーモンを起動中...");
-                var wsl = await _client.ResolveDefaultWslEnvironmentAsync();
+                var wsl = InstallationProfile.IsWindowsOnly
+                    ? new WslEnvironment("", Environment.GetFolderPath(Environment.SpecialFolder.UserProfile))
+                    : await _client.ResolveDefaultWslEnvironmentAsync();
                 if (_isClosing)
                     return;
                 _wslDistroName = wsl.DistroName;
@@ -1273,10 +1277,10 @@ public partial class MainWindow : Window
     private static bool DefaultsToWindowsExecution(ProjectDto project) =>
         System.Text.RegularExpressions.Regex.IsMatch(project.Path, @"^/mnt/[a-zA-Z](?:/|$)");
 
-    private bool UsesWindowsExecution() => _selectedProject is { } project
+    private bool UsesWindowsExecution() => InstallationProfile.IsWindowsOnly || (_selectedProject is { } project
         && (SelectedActiveRun()?.Provider is { } provider
             ? IsWindowsProvider(provider)
-            : _windowsExecutionChoices.GetValueOrDefault((project.Id, _selectedChat?.Id), DefaultsToWindowsExecution(project)));
+            : _windowsExecutionChoices.GetValueOrDefault((project.Id, _selectedChat?.Id), DefaultsToWindowsExecution(project))));
 
     private (string Model, string Effort) WindowsModelChoice() => _selectedProject is { } project
         ? _windowsModelChoices.GetValueOrDefault((project.Id, _selectedChat?.Id), ("", ""))
@@ -3300,6 +3304,11 @@ public partial class MainWindow : Window
             codexChoices.Children.Add(radio);
         }
         content.Children.Add(codexChoices);
+        if (InstallationProfile.IsWindowsOnly)
+        {
+            codexChoices.Children.Clear();
+            codexChoices.Children.Add(new TextBlock { Text = "Windows単体構成: windows-only-runtime.json で設定", TextWrapping = TextWrapping.Wrap });
+        }
         {
             content.Children.Add(new TextBlock { Text = "クラウド同期設定", FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 18, 0, 8) });
             content.Children.Add(new TextBlock
@@ -6129,6 +6138,7 @@ public partial class MainWindow : Window
         try
         {
             AutomationNameBox.Text = "";
+            ((ComboBoxItem)AutomationExecutionEnvironmentBox.Items[1]).IsEnabled = !InstallationProfile.IsWindowsOnly;
             AutomationExecutionEnvironmentBox.SelectedValue = "chat";
             SelectAutomationScheduleKind("interval_minutes");
             AutomationIntervalBox.Text = "60";
@@ -6758,6 +6768,7 @@ public partial class MainWindow : Window
         {
             foreach (var environment in new[] { NewChatEnvironmentBox, ChatEnvironmentBox })
             {
+                ((ComboBoxItem)environment.Items[0]).IsEnabled = !InstallationProfile.IsWindowsOnly;
                 environment.SelectedIndex = native ? 1 : 0;
             }
             if (native)
@@ -7321,6 +7332,8 @@ public partial class MainWindow : Window
 
     private static string WindowsPathToWslPath(string path)
     {
+        if (InstallationProfile.IsWindowsOnly)
+            return path.Replace('\\', '/');
         var normalized = path.Replace('\\', '/');
         const string wslLocalhostPrefix = "//wsl.localhost/";
         const string wslLegacyPrefix = "//wsl$/";
@@ -7356,6 +7369,8 @@ public partial class MainWindow : Window
         {
             path = _wslHomePath;
         }
+        if (InstallationProfile.IsWindowsOnly)
+            return path.Replace('/', '\\');
         return $"\\\\wsl.localhost\\{_wslDistroName}{path.Replace('/', '\\')}";
     }
 
@@ -11514,6 +11529,8 @@ public partial class MainWindow : Window
     private string ToUncPath(string projectPath, string relativePath)
     {
         var full = JoinWslPath(projectPath, relativePath).Replace('/', '\\');
+        if (InstallationProfile.IsWindowsOnly)
+            return full;
         return $"\\\\wsl.localhost\\{_wslDistroName}{full}";
     }
 
@@ -11559,6 +11576,8 @@ public partial class MainWindow : Window
 
     private string ToWindowsPath(string wslPath)
     {
+        if (InstallationProfile.IsWindowsOnly)
+            return wslPath.Replace('/', '\\');
         if (IsMntDrivePath(wslPath))
         {
             var drive = char.ToUpperInvariant(wslPath[5]);

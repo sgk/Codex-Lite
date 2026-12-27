@@ -1037,6 +1037,8 @@ def _clean_title(value: str | None) -> str:
 
 
 def _windows_path_to_wsl(value: str) -> str:
+    if os.name == "nt":
+        return value.replace("\\", "/")
     if len(value) >= 3 and value[1] == ":" and value[2] in {"\\", "/"} and value[0].isalpha():
         drive = value[0].lower()
         rest = value[3:].replace("\\", "/").lstrip("/")

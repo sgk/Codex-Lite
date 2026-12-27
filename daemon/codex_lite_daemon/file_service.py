@@ -68,7 +68,7 @@ class FileService:
                 continue
             child_rel = child.relative_to(root).as_posix()
             kind = "directory" if is_directory else "file"
-            viewer_kind = "directory" if is_directory else self._viewer_kind(child, stat.st_size)
+            viewer_kind = "directory" if is_directory else self._viewer_kind(root, child, stat.st_size)
             entries.append(
                 {
                     "name": child.name,
@@ -93,7 +93,7 @@ class FileService:
         stat = target.stat()
         return {
             "path": target.relative_to(root).as_posix(),
-            "kind": self._viewer_kind(target, stat.st_size),
+            "kind": self._viewer_kind(root, target, stat.st_size),
             "size": stat.st_size,
             "modifiedAt": _mtime_to_iso(stat.st_mtime),
             "revision": _revision(stat),
@@ -107,12 +107,12 @@ class FileService:
             raise AppError("file_path_invalid", "Path is a directory.")
         stat = target.stat()
         size = stat.st_size
-        viewer_kind = self._viewer_kind(target, size)
+        viewer_kind = self._viewer_kind(root, target, size)
         if viewer_kind not in PREVIEW_TEXT_KINDS:
             raise AppError("file_not_previewable", "This file type is not previewed as text.", 415, {"viewerKind": viewer_kind})
         if size > MAX_READ_SIZE:
             raise AppError("file_too_large", "File is too large to preview.", 413)
-        data = target.read_bytes()
+        data = self._read_scoped_file(root, target, MAX_READ_SIZE)
         if viewer_kind == "csv":
             try:
                 content = data.decode("utf-8-sig")
@@ -131,20 +131,49 @@ class FileService:
         }
 
     def read_image(self, project_id: str, rel_path: str) -> tuple[bytes, str]:
-        _, target = self._resolve(project_id, rel_path)
+        root, target = self._resolve(project_id, rel_path)
         if not target.exists():
             raise AppError("file_not_found", "File path was not found.", 404)
         if target.is_dir():
             raise AppError("file_path_invalid", "Path is a directory.")
         size = target.stat().st_size
-        if self._viewer_kind(target, size) not in IMAGE_KINDS:
+        if self._viewer_kind(root, target, size) not in IMAGE_KINDS:
             raise AppError("file_not_image", "This file type is not an image.", 415)
         if size > MAX_IMAGE_READ_SIZE:
             raise AppError("file_too_large", "Image is too large to preview.", 413)
         mime, _ = mimetypes.guess_type(target.name)
-        return target.read_bytes(), mime if mime and mime.startswith("image/") else "application/octet-stream"
+        return self._read_scoped_file(root, target, MAX_IMAGE_READ_SIZE), mime if mime and mime.startswith("image/") else "application/octet-stream"
+
+    @staticmethod
+    def _read_scoped_file(root: Path, target: Path, limit: int, *, prefix_only: bool = False) -> bytes:
+        with target.open("rb") as file:
+            if os.name == "nt":
+                # Validate where the file handle actually points, before reading
+                # anything, including if a junction changed after resolving.
+                import ctypes
+                import msvcrt
+                from ctypes import wintypes
+                get_path = ctypes.WinDLL("kernel32", use_last_error=True).GetFinalPathNameByHandleW
+                get_path.argtypes = (wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD)
+                get_path.restype = wintypes.DWORD
+                name = ctypes.create_unicode_buffer(32768)
+                length = get_path(msvcrt.get_osfhandle(file.fileno()), name, len(name), 0)
+                if not 0 < length < len(name):
+                    raise AppError("file_path_invalid", "開いたファイルの場所を確認できません。", 403)
+                value = name.value
+                prefix = "\\\\?\\"
+                if not value.startswith(prefix) or not Path(value[len(prefix):]).is_relative_to(root):
+                    raise AppError("file_path_invalid", "File path escapes the project root.", 403)
+            if not S_ISREG(os.fstat(file.fileno()).st_mode):
+                raise AppError("file_path_invalid", "Path is not a regular file.", 400)
+            data = file.read(limit if prefix_only else limit + 1)
+        if len(data) > limit:
+            raise AppError("file_too_large", "File is too large to preview.", 413)
+        return data
 
     def read_remote_document(self, project_id: str, relative_path: Path) -> dict:
+        if os.name == "nt":
+            raise AppError("remote_document_unavailable", "Windows単体構成ではWebへのファイル転送を使用できません。", 409)
         if not is_remote_document_path(relative_path):
             raise AppError("remote_document_invalid", "このファイルはWebから取得できません。")
         project = self.projects.get_project_row(project_id)
@@ -176,7 +205,7 @@ class FileService:
         if "\x00" in rel_path:
             raise AppError("file_path_invalid", "File path contains a NUL character.")
         rel = Path(rel_path or ".")
-        if rel.is_absolute() or "\\" in rel_path or any(part == ".." for part in rel.parts):
+        if rel.is_absolute() or "\\" in rel_path or (os.name == "nt" and ":" in rel_path) or any(part == ".." for part in rel.parts):
             raise AppError("file_path_invalid", "File path must stay inside the project.")
         project = self.projects.get_project_row(project_id)
         root = Path(project["path"]).resolve()
@@ -195,10 +224,10 @@ class FileService:
         current = root
         for part in rel_parts:
             current = current / part
-            if current.is_symlink():
+            if current.is_symlink() or (os.name == "nt" and current.is_junction()):
                 raise AppError("file_path_invalid", "Symbolic links are not followed in MVP.")
 
-    def _viewer_kind(self, path: Path, size: int) -> str:
+    def _viewer_kind(self, root: Path, path: Path, size: int) -> str:
         suffix = path.suffix.lower()
         if suffix in {".png"}:
             return "png"
@@ -220,9 +249,8 @@ class FileService:
         if mime and mime.startswith("image/"):
             return "image"
         try:
-            with path.open("rb") as handle:
-                sample = handle.read(4096)
-        except OSError:
+            sample = self._read_scoped_file(root, path, 4096, prefix_only=True)
+        except (OSError, AppError):
             return "unknown"
         if b"\x00" in sample:
             return "binary"

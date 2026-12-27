@@ -28,6 +28,8 @@ MAX_ATTACHMENTS_BYTES = 20_000_000
 
 
 def executable() -> str | None:
+    if os.name == "nt":
+        return None
     return shutil.which("opencode", path=codex_search_path())
 
 
