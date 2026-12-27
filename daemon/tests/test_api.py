@@ -3244,6 +3244,11 @@ async def test_windows_runtime_roundtrip_reuses_each_thread_in_one_chat(linux_tm
             return "/mnt/c/codex.exe", {}
 
         async def request(self, method, params, **kwargs):
+            if method == "model/list":
+                return {"data": [
+                    {"id": "native-default", "isDefault": True, "defaultReasoningEffort": "medium"},
+                    {"id": "native-other", "isDefault": False, "defaultReasoningEffort": "high"},
+                ]}
             if method == "thread/start":
                 self.requests.append((method, params))
                 return {"thread": {"id": self.thread_id}}
@@ -3257,8 +3262,8 @@ async def test_windows_runtime_roundtrip_reuses_each_thread_in_one_chat(linux_tm
     project = projects.create_project(str(folder))["id"]
     chat = (chats.create_chat(project, "Exercise") if create_locally else await threads.create_chat(project, "Exercise"))["id"]
 
-    async def turn(server, model, prompt, reply):
-        result = await runs.submit_message(project, chat, prompt, requested_model=model)
+    async def turn(server, model, prompt, reply, effort=None):
+        result = await runs.submit_message(project, chat, prompt, requested_model=model, requested_effort=effort)
         run_id = result["runId"]
         async with asyncio.timeout(3):
             while runs.get_run(run_id)["status"] == "queued":
@@ -3284,16 +3289,18 @@ async def test_windows_runtime_roundtrip_reuses_each_thread_in_one_chat(linux_tm
     try:
         if create_locally:
             assert not wsl.requests
-        await turn(native, "windows-openai:", "Windows one", "Native answer")
+        await turn(native, "windows-openai:native-other", "Windows one", "Native answer", "xhigh")
         await turn(wsl, "", "WSL two", "Linux answer")
-        await turn(native, "windows-openai:", "Windows three", "Native again")
+        await turn(native, "windows-openai:", "Windows three", "Native again", "")
         assert sum(method == "thread/start" for method, _ in native.requests) == 1
         assert sum(method == "thread/start" for method, _ in wsl.requests) == 1
         native_turns = [params for method, params in native.requests if method == "turn/start"]
         assert {params["threadId"] for params in native_turns} == {"windows-thread"}
         context = native_turns[-1]["input"][0]["text"]
         assert "WSL two" in context and "Linux answer" in context and "Windows one" not in context
-        assert not any("model" in params for method, params in native.requests if method in {"thread/start", "thread/settings/update"})
+        native_settings = [params for method, params in native.requests if method == "thread/settings/update"]
+        assert (native_settings[0]["model"], native_settings[0]["effort"]) == ("native-other", "xhigh")
+        assert (native_settings[-1]["model"], native_settings[-1]["effort"]) == ("native-default", "medium")
         visible = await threads.list_messages(project, chat)
         assert "Native again" in [row["content"] for row in visible]
     finally:

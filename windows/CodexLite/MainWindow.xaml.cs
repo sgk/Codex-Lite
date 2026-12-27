@@ -70,12 +70,14 @@ public partial class MainWindow : Window
             string projectId,
             string? chatId,
             string model,
+            string? reasoningEffort,
             string content,
             IReadOnlyList<MessageAttachmentDto> attachments)
         {
             ProjectId = projectId;
             ChatId = chatId;
             Model = model;
+            ReasoningEffort = reasoningEffort;
             Content = content;
             Attachments = attachments;
         }
@@ -84,6 +86,7 @@ public partial class MainWindow : Window
         public string RequestId { get; } = Guid.NewGuid().ToString("N");
         public string? ChatId { get; private set; }
         public string Model { get; }
+        public string? ReasoningEffort { get; }
         public string Content { get; }
         public IReadOnlyList<MessageAttachmentDto> Attachments { get; }
         public SubmissionReceiptTracker Receipt { get; } = new();
@@ -1178,7 +1181,7 @@ public partial class MainWindow : Window
         }
 
         var model = requestedModel ?? SelectedComposerModel();
-        if (model == WindowsNativeModel || IsSendTransportPrepared(model))
+        if (IsWindowsModel(model) || IsSendTransportPrepared(model))
         {
             return;
         }
@@ -1253,7 +1256,12 @@ public partial class MainWindow : Window
 
     private const string WindowsNativeModel = "windows-openai:";
     private readonly Dictionary<(string ProjectId, string? ChatId), bool> _windowsExecutionChoices = new();
+    private readonly Dictionary<(string ProjectId, string? ChatId), (string Model, string Effort)> _windowsModelChoices = new();
+    private (string ProjectId, string? ChatId)? _windowsSelectorsContext;
+    private ModelListDto? _windowsModels;
+    private bool _loadingWindowsModels;
     private bool _updatingExecutionEnvironment;
+    private static bool IsWindowsModel(string model) => model.StartsWith(WindowsNativeModel, StringComparison.Ordinal);
 
     private static bool DefaultsToWindowsExecution(ProjectDto project) =>
         System.Text.RegularExpressions.Regex.IsMatch(project.Path, @"^/mnt/[a-zA-Z](?:/|$)");
@@ -1263,7 +1271,11 @@ public partial class MainWindow : Window
             ? provider == "windows-openai"
             : _windowsExecutionChoices.GetValueOrDefault((project.Id, _selectedChat?.Id), DefaultsToWindowsExecution(project)));
 
-    private string SelectedComposerModel() => UsesWindowsExecution() ? WindowsNativeModel
+    private (string Model, string Effort) WindowsModelChoice() => _selectedProject is { } project
+        ? _windowsModelChoices.GetValueOrDefault((project.Id, _selectedChat?.Id), ("", ""))
+        : ("", "");
+
+    private string SelectedComposerModel() => UsesWindowsExecution() ? WindowsNativeModel + WindowsModelChoice().Model
         : SelectedModel(_selectedChat is null ? NewChatModelBox : ChatModelBox);
 
     private void ExecutionEnvironment_Changed(object sender, SelectionChangedEventArgs e)
@@ -1272,6 +1284,76 @@ public partial class MainWindow : Window
             || sender is not ComboBox { IsEnabled: true } box)
             return;
         _windowsExecutionChoices[(project.Id, _selectedChat?.Id)] = box.SelectedIndex == 1;
+        RefreshSendTransportReadiness();
+        if (UsesWindowsExecution() && _windowsModels is null)
+            _ = RefreshWindowsModelsAsync();
+    }
+
+    private async void WindowsModelBox_DropDownOpened(object sender, EventArgs e) => await RefreshWindowsModelsAsync();
+
+    private async Task RefreshWindowsModelsAsync()
+    {
+        if (_loadingWindowsModels || !_client.HasEndpoint)
+            return;
+        _loadingWindowsModels = true;
+        try
+        {
+            _windowsModels = await _client.GetWindowsModelsAsync();
+            _windowsSelectorsContext = null;
+            UpdateCommandButtonState();
+        }
+        catch (Exception ex)
+        {
+            if (UsesWindowsExecution())
+                StatusText.Text = $"Windowsのモデル一覧を取得できません | {ShortError(ex)}";
+        }
+        finally { _loadingWindowsModels = false; }
+    }
+
+    private IReadOnlyList<string> WindowsReasoningEfforts(string model) =>
+        _windowsModels?.ReasoningEffortsByModel.GetValueOrDefault(model) ?? Array.Empty<string>();
+
+    private void PopulateWindowsSelectors()
+    {
+        if (_selectedProject is not { } project)
+            return;
+        var context = (project.Id, _selectedChat?.Id);
+        if (_windowsSelectorsContext == context)
+            return;
+        _windowsSelectorsContext = context;
+        var (model, effort) = WindowsModelChoice();
+        var models = new[] { "" }.Concat(_windowsModels?.AvailableModels ?? Array.Empty<string>()).Append(model).Distinct(StringComparer.Ordinal);
+        var modelBox = _selectedChat is null ? NewChatWindowsModelBox : ChatWindowsModelBox;
+        var effortBox = _selectedChat is null ? NewChatWindowsEffortBox : ChatWindowsEffortBox;
+        PopulateModelChoices(modelBox, models.Select(value => new ModelChoice(value, "", false)));
+        SelectModel(modelBox, model);
+        PopulateReasoningEffortChoices(effortBox, new[] { "" }.Concat(WindowsReasoningEfforts(model)).Append(effort));
+        SelectReasoningEffort(effortBox, effort);
+    }
+
+    private void WindowsModelSelection_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (_updatingExecutionEnvironment || !UsesWindowsExecution() || _selectedProject is not { } project
+            || sender is not ComboBox { IsEnabled: true })
+            return;
+        var modelBox = _selectedChat is null ? NewChatWindowsModelBox : ChatWindowsModelBox;
+        var effortBox = _selectedChat is null ? NewChatWindowsEffortBox : ChatWindowsEffortBox;
+        var model = SelectedModel(modelBox);
+        var effort = SelectedReasoningEffort(effortBox);
+        if (ReferenceEquals(sender, modelBox))
+        {
+            var choices = WindowsReasoningEfforts(model);
+            if (!choices.Contains(effort, StringComparer.Ordinal))
+                effort = "";
+            _updatingExecutionEnvironment = true;
+            try
+            {
+                PopulateReasoningEffortChoices(effortBox, new[] { "" }.Concat(choices));
+                SelectReasoningEffort(effortBox, effort);
+            }
+            finally { _updatingExecutionEnvironment = false; }
+        }
+        _windowsModelChoices[(project.Id, _selectedChat?.Id)] = (model, effort);
         RefreshSendTransportReadiness();
     }
 
@@ -6588,6 +6670,8 @@ public partial class MainWindow : Window
             {
                 environment.SelectedIndex = native ? 1 : 0;
             }
+            if (native)
+                PopulateWindowsSelectors();
         }
         finally { _updatingExecutionEnvironment = false; }
         NewChatEnvironmentBox.IsEnabled = newChat;
@@ -6597,8 +6681,11 @@ public partial class MainWindow : Window
         NewChatModelBox.IsEnabled = NewChatProviderBox.IsEnabled = NewChatReasoningEffortBox.IsEnabled = newChat && !native;
         ChatModelBox.IsEnabled = ChatProviderBox.IsEnabled = ChatReasoningEffortBox.IsEnabled = existingChat && !native;
         foreach (var box in new[] { NewChatModelBox, NewChatProviderBox, NewChatReasoningEffortBox, ChatModelBox, ChatProviderBox, ChatReasoningEffortBox })
-            if (box.Parent is StackPanel panel)
-                panel.Visibility = native ? Visibility.Collapsed : Visibility.Visible;
+            box.Visibility = native ? Visibility.Collapsed : Visibility.Visible;
+        foreach (var box in new[] { NewChatWindowsModelBox, NewChatWindowsProviderBox, NewChatWindowsEffortBox, ChatWindowsModelBox, ChatWindowsProviderBox, ChatWindowsEffortBox })
+            box.Visibility = native ? Visibility.Visible : Visibility.Collapsed;
+        NewChatWindowsModelBox.IsEnabled = NewChatWindowsProviderBox.IsEnabled = NewChatWindowsEffortBox.IsEnabled = newChat && native;
+        ChatWindowsModelBox.IsEnabled = ChatWindowsProviderBox.IsEnabled = ChatWindowsEffortBox.IsEnabled = existingChat && native;
     }
 
     private static void PopulatePermissionModeChoices(ComboBox comboBox)
@@ -8538,6 +8625,7 @@ public partial class MainWindow : Window
             project.Id,
             _selectedChat?.Id,
             SelectedComposerModel(),
+            UsesWindowsExecution() ? WindowsModelChoice().Effort : null,
             content,
             attachments));
         if (_selectedChat is null)
@@ -8879,7 +8967,10 @@ public partial class MainWindow : Window
         }
         if (startsNewChat)
         {
-            _windowsExecutionChoices[(project.Id, chat.Id)] = submission.Model == WindowsNativeModel;
+            var native = IsWindowsModel(submission.Model);
+            _windowsExecutionChoices[(project.Id, chat.Id)] = native;
+            if (native)
+                _windowsModelChoices[(project.Id, chat.Id)] = (submission.Model[WindowsNativeModel.Length..], submission.ReasoningEffort ?? "");
             AssignNewChatQueue(project.Id, chat.Id);
         }
         AddComposerHistory(chat.Id, content);
@@ -8917,7 +9008,7 @@ public partial class MainWindow : Window
             {
                 if (submission.NeedsReceiptConfirmation) submission.SetState("confirming");
                 result = await submission.Receipt.ResolveAsync(
-                    () => _client.SendMessageAsync(project.Id, chat.Id, content, attachments, runToken, submission.RequestId, ActiveRunForChat(chat.Id)?.RunId, submission.Model),
+                    () => _client.SendMessageAsync(project.Id, chat.Id, content, attachments, runToken, submission.RequestId, ActiveRunForChat(chat.Id)?.RunId, submission.Model, submission.ReasoningEffort),
                     () => _client.GetSubmissionReceiptAsync(project.Id, chat.Id, submission.RequestId, runToken),
                     ex =>
                     {
@@ -8972,7 +9063,7 @@ public partial class MainWindow : Window
                 else
                 {
                     _activeRunsByChat[chat.Id] = new ActiveUiRun(result.RunId, project.Id, chat.Id, runCts,
-                        submission.Model == WindowsNativeModel ? "windows-openai" : ProviderForModel(submission.Model));
+                        IsWindowsModel(submission.Model) ? "windows-openai" : ProviderForModel(submission.Model));
                     _ = ContinueAcceptedRunAsync(result.RunId, project.Id, chat.Id, assistantMessageId, sendStartedAt, runToken);
                 }
             }
@@ -9063,7 +9154,7 @@ public partial class MainWindow : Window
         var title = TitleFromFirstInstruction(firstMessage);
         try
         {
-            var native = model == WindowsNativeModel;
+            var native = IsWindowsModel(model);
             var modeSettings = SettingsForPermissionMode(SelectedPermissionMode(NewChatPermissionModeBox) ?? "ask-for-approval");
             var created = await RunActivityAsync(
                 "チャットを作成中...",

@@ -1238,7 +1238,7 @@ class AppServerRunService:
 
     async def submit_message(
         self, project_id: str, chat_id: str, content: str, attachments: list[dict[str, Any]] | None = None,
-        request_id: str | None = None, *, requested_model: str | None = None, handoff_preview: bool = False, handoff_confirmation: tuple[str, str] | None = None,
+        request_id: str | None = None, *, requested_model: str | None = None, requested_effort: str | None = None, handoff_preview: bool = False, handoff_confirmation: tuple[str, str] | None = None,
     ) -> dict:
         """Save acceptance immediately; execution is owned by the daemon."""
         project = self.projects.get_project_row(project_id)
@@ -1246,6 +1246,8 @@ class AppServerRunService:
         payload = [project_id, chat_id, content, _receipt_attachments(attachments)]
         if requested_model is not None:
             payload.append({"model": requested_model})
+        if requested_effort is not None:
+            payload.append({"reasoningEffort": requested_effort})
         if handoff_preview or handoff_confirmation is not None:
             payload.extend([handoff_preview, handoff_confirmation])
         payload_hash = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
@@ -1270,6 +1272,8 @@ class AppServerRunService:
         settings = self.threads.settings_for_chat(project_id, chat_id)
         if requested_model is not None and requested_model != settings.model:
             settings = replace(settings, model=requested_model, reasoning_effort="")
+        if requested_effort is not None:
+            settings = replace(settings, reasoning_effort=requested_effort)
         _validate_api_model(settings.model)
         if model_provider_for_model(settings.model) == WINDOWS_CODEX_PROVIDER:
             require_windows_working_directory(str(project["path"]), self.projects.config.wsl_distro_name)
@@ -1395,7 +1399,8 @@ class AppServerRunService:
         # A combination is considered recently used when a chat message is
         # actually sent, regardless of whether the user changed the dropdown
         # immediately beforehand.
-        self.chats.record_model_reasoning_choice(run_settings.model, run_settings.reasoning_effort)
+        if provider != WINDOWS_CODEX_PROVIDER:
+            self.chats.record_model_reasoning_choice(run_settings.model, run_settings.reasoning_effort)
         prior_context = ""
         provider_rows_before = self.chats.list_provider_threads(project_id, chat_id)
         last_provider = _latest_provider([row for row in provider_rows_before if row.get("history_initialized")])
@@ -1425,6 +1430,8 @@ class AppServerRunService:
         thread_id: str | None = None
         try:
             async with self._provider_turn_start_locks.setdefault(provider, asyncio.Lock()):
+                if provider == WINDOWS_CODEX_PROVIDER:
+                    run_settings = await _resolve_windows_model_settings(app_server, run_settings)
                 if handoff is None:
                     provider_thread = await self.threads.ensure_provider_thread(project_id, chat_id, project["path"], run_settings)
                 else:
@@ -1912,7 +1919,7 @@ class AppServerRunService:
             await asyncio.sleep(CANCEL_IDLE_POLL_SECONDS)
         raise asyncio.TimeoutError
 
-    async def submit_followup(self, run_id: str, content: str, attachments: list[dict[str, Any]] | None = None, request_id: str | None = None, *, requested_model: str | None = None, require_explicit_api: bool = False) -> dict:
+    async def submit_followup(self, run_id: str, content: str, attachments: list[dict[str, Any]] | None = None, request_id: str | None = None, *, requested_model: str | None = None, require_explicit_api: bool = False, requested_effort: str | None = None) -> dict:
         """Choose the acceptance path from authoritative state, not UI state.
 
         This is admission-time dispatch, not retrying a failed provider request.
@@ -1921,10 +1928,10 @@ class AppServerRunService:
         live = self.runs.get(run_id)
         if live is not None:
             async with live.steer_lock:
-                return await self._submit_followup_reserved(run_id, content, attachments, request_id, requested_model, require_explicit_api)
-        return await self._submit_followup_reserved(run_id, content, attachments, request_id, requested_model, require_explicit_api)
+                return await self._submit_followup_reserved(run_id, content, attachments, request_id, requested_model, require_explicit_api, requested_effort)
+        return await self._submit_followup_reserved(run_id, content, attachments, request_id, requested_model, require_explicit_api, requested_effort)
 
-    async def _submit_followup_reserved(self, run_id: str, content: str, attachments: list[dict[str, Any]] | None, request_id: str | None, requested_model: str | None = None, require_explicit_api: bool = False) -> dict:
+    async def _submit_followup_reserved(self, run_id: str, content: str, attachments: list[dict[str, Any]] | None, request_id: str | None, requested_model: str | None = None, require_explicit_api: bool = False, requested_effort: str | None = None) -> dict:
         previous = self.get_run(run_id)
         chat_id = str(previous["chatId"])
         chat = self.chats.get_chat_row_by_id(chat_id)
@@ -1937,6 +1944,8 @@ class AppServerRunService:
                 send_payload = [project_id, chat_id, content, _receipt_attachments(attachments)]
                 if requested_model is not None:
                     send_payload.append({"model": requested_model})
+                if requested_effort is not None:
+                    send_payload.append({"reasoningEffort": requested_effort})
                 hashes = {
                     hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
                     for payload in (["steer", run_id, content, _receipt_attachments(attachments)], send_payload)
@@ -1960,7 +1969,7 @@ class AppServerRunService:
             raise AppError("run_already_active_in_chat", "The previous run is still starting.", 409)
         if require_explicit_api and requested_model is None and model_provider_for_model(self.threads.settings_for_chat(project_id, chat_id).model) in EXACT_HISTORY_PROVIDERS:
             raise AppError("remote_api_model_required", "Webでプロバイダとモデルを確認してから送信してください。", 409)
-        accepted = await self.submit_message(project_id, chat_id, content, attachments, request_id, requested_model=requested_model)
+        accepted = await self.submit_message(project_id, chat_id, content, attachments, request_id, requested_model=requested_model, requested_effort=requested_effort)
         return self.get_run(accepted["runId"]) | accepted
 
     async def steer_run(self, run_id: str, content: str, attachments: list[dict[str, Any]] | None = None, request_id: str | None = None) -> dict:
@@ -3317,6 +3326,18 @@ def _content_with_attachment_summary(content: str, attachments: list[dict[str, A
 def _is_clipboard_attachment_name(name: str) -> bool:
     value = name.lower()
     return value.startswith("clipboard-") or value.startswith("codex-clipboard-")
+
+
+async def _resolve_windows_model_settings(app_server: AppServerClient, settings: AppServerRuntimeSettings) -> AppServerRuntimeSettings:
+    # Explicitly reapply resolved defaults so a previous turn's choices do not stick.
+    response = await app_server.request("model/list", {})
+    requested = codex_model(settings.model)
+    rows = [row for row in response.get("data", []) if isinstance(row, dict)]
+    row = next((row for row in rows if (row.get("id") == requested if requested else row.get("isDefault") is True)), None)
+    if not row or not isinstance(row.get("id"), str):
+        raise AppError("windows_model_unavailable", "選択したモデルをWindows版Codexの一覧で確認できませんでした。", 422)
+    return replace(settings, model=WINDOWS_CODEX_MODEL_PREFIX + row["id"],
+                   reasoning_effort=settings.reasoning_effort or str(row.get("defaultReasoningEffort") or ""))
 
 
 async def _apply_codex_lite_thread_settings(app_server: AppServerClient, thread_id: str, settings: AppServerRuntimeSettings) -> None:

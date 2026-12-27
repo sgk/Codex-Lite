@@ -666,8 +666,8 @@ public sealed class DaemonClient
         return _http.GetFromJsonAsync<MessagePageDto>(path, JsonOptions, cancellationToken);
     }
 
-    public Task<MessagePostResult?> SendMessageAsync(string projectId, string chatId, string content, IReadOnlyList<MessageAttachmentDto>? attachments = null, CancellationToken cancellationToken = default, string? requestId = null, string? followupRunId = null, string? model = null) =>
-        PostAsync<MessagePostResult>($"/projects/{projectId}/chats/{chatId}/messages", new { content, requestId, followupRunId, model, attachments = NormalizeAttachmentPaths(attachments) }, cancellationToken);
+    public Task<MessagePostResult?> SendMessageAsync(string projectId, string chatId, string content, IReadOnlyList<MessageAttachmentDto>? attachments = null, CancellationToken cancellationToken = default, string? requestId = null, string? followupRunId = null, string? model = null, string? reasoningEffort = null) =>
+        PostAsync<MessagePostResult>($"/projects/{projectId}/chats/{chatId}/messages", new { content, requestId, followupRunId, model, reasoningEffort, attachments = NormalizeAttachmentPaths(attachments) }, cancellationToken);
 
     public Task<MessagePostResult?> GetSubmissionReceiptAsync(string projectId, string chatId, string requestId, CancellationToken cancellationToken = default) =>
         _http.GetFromJsonAsync<MessagePostResult>($"/projects/{projectId}/chats/{chatId}/submissions/{Uri.EscapeDataString(requestId)}", JsonOptions, cancellationToken);
@@ -770,6 +770,14 @@ public sealed class DaemonClient
 
     public Task<AppSettingsDto?> GetSettingsAsync(CancellationToken cancellationToken = default) =>
         _http.GetFromJsonAsync<AppSettingsDto>("/settings", JsonOptions, cancellationToken);
+
+    public async Task<ModelListDto?> GetWindowsModelsAsync()
+    {
+        using var response = await _http.GetAsync("/models/windows");
+        if (!response.IsSuccessStatusCode)
+            throw DaemonRequestException.FromResponse(response.StatusCode, await response.Content.ReadAsStringAsync());
+        return await response.Content.ReadFromJsonAsync<ModelListDto>(JsonOptions);
+    }
 
     public Task<ModelListDto?> GetModelsAsync(CancellationToken cancellationToken = default) =>
         _http.GetFromJsonAsync<ModelListDto>("/models", JsonOptions, cancellationToken);

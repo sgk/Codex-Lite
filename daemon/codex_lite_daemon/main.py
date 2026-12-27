@@ -250,6 +250,17 @@ def create_app(config: Config | None = None) -> Starlette:
             efforts_by_model.update({OPENCODE_PREFIX + model: levels for model, levels in opencode_efforts.items()})
         return _model_list_out(models, efforts_by_model, app_settings.model, dynamic=bool(models))
 
+    @get("/models/windows")
+    async def list_windows_models() -> dict:
+        if not use_app_server:
+            raise AppError("windows_runtime_unavailable", "このデーモンの実行モードではWindows版Codexを利用できません。", 409)
+        response = await app_servers.client_for_provider(WINDOWS_CODEX_PROVIDER).request("model/list", {})
+        models, efforts = _model_catalog_from_response(response)
+        default = next((row.get("id") for row in response.get("data", []) if isinstance(row, dict) and row.get("isDefault")), None)
+        if default in efforts:
+            efforts[""] = efforts[default]
+        return {"availableModels": ["", *models], "reasoningEffortsByModel": efforts, "dynamic": True}
+
     @post("/send/prepare")
     async def prepare_send(body: dict | None = None) -> dict:
         model = _optional_str(body, "model") if body else None
@@ -584,6 +595,9 @@ def create_app(config: Config | None = None) -> Starlette:
     async def create_message(project_id: str, chat_id: str, body: dict) -> dict:
         content = _required_str(body, "content", min_length=1)
         requested_model = _normalized_model(_optional_str(body, "model") or "") if body.get("model") is not None else None
+        requested_effort = _optional_str(body, "reasoningEffort")
+        if requested_effort is not None:
+            requested_effort = _normalized_reasoning_effort(requested_effort)
         if use_app_server:
             followup_run_id = _optional_str(body, "followupRunId")
             if followup_run_id:
@@ -591,9 +605,9 @@ def create_app(config: Config | None = None) -> Starlette:
                 chats.get_chat_row(project_id, chat_id)
                 if previous["chatId"] != chat_id:
                     raise AppError("run_chat_mismatch", "Run does not belong to this chat.", 409)
-                result = await app_runs.submit_followup(followup_run_id, content, _attachments(body), _optional_str(body, "requestId"), requested_model=requested_model)
+                result = await app_runs.submit_followup(followup_run_id, content, _attachments(body), _optional_str(body, "requestId"), requested_model=requested_model, requested_effort=requested_effort)
             else:
-                result = await app_runs.submit_message(project_id, chat_id, content, _attachments(body), _optional_str(body, "requestId"), requested_model=requested_model)
+                result = await app_runs.submit_message(project_id, chat_id, content, _attachments(body), _optional_str(body, "requestId"), requested_model=requested_model, requested_effort=requested_effort)
         else:
             provider = model_provider_for_model(requested_model if requested_model is not None else app_threads.settings_for_chat(project_id, chat_id).model)
             if provider == WINDOWS_CODEX_PROVIDER:

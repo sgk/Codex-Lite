@@ -1131,6 +1131,12 @@
                           <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
                             <TextBlock Text="プロバイダ" FontSize="11" VerticalAlignment="Center" Foreground="#666" Margin="0,0,4,0"/>
                             <ComboBox x:Name="NewChatProviderBox" Width="115" Height="24" FontSize="11" Margin="0,0,8,0" SelectionChanged="ChatRuntimeSetting_Changed" AutomationProperties.Name="プロバイダ"/>
+                            <ComboBox x:Name="NewChatWindowsProviderBox" Width="155" Height="24" FontSize="11" Margin="0,0,8,0" Visibility="Collapsed" SelectedIndex="0" AutomationProperties.Name="プロバイダ">
+                              <ComboBoxItem Content="OpenAIサブスク"/>
+                              <ComboBoxItem Content="OpenAI API（Windows未対応）" IsEnabled="False"/>
+                              <ComboBoxItem Content="DeepSeek API（Windows未対応）" IsEnabled="False"/>
+                              <ComboBoxItem Content="OpenCode（Windows未対応）" IsEnabled="False"/>
+                            </ComboBox>
                           </StackPanel>
                           <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
                             <TextBlock Text="承認" FontSize="11" VerticalAlignment="Center" Foreground="#666" Margin="0,0,4,0"/>
@@ -1139,10 +1145,12 @@
                           <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
                             <TextBlock Text="モデル" FontSize="11" VerticalAlignment="Center" Foreground="#666" Margin="0,0,4,0"/>
                             <ComboBox x:Name="NewChatModelBox" Width="126" Height="24" FontSize="11" Margin="0,0,8,0" ItemContainerStyle="{StaticResource ChatRuntimeChoiceItem}" ToolTip="使用するモデル" DropDownOpened="ModelBox_DropDownOpened" SelectionChanged="ChatRuntimeSetting_Changed"/>
+                            <ComboBox x:Name="NewChatWindowsModelBox" Width="126" Height="24" FontSize="11" Margin="0,0,8,0" Visibility="Collapsed" DropDownOpened="WindowsModelBox_DropDownOpened" SelectionChanged="WindowsModelSelection_Changed" AutomationProperties.Name="モデル"/>
                           </StackPanel>
                           <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
                             <TextBlock Text="思考" FontSize="11" VerticalAlignment="Center" Foreground="#666" Margin="0,0,4,0"/>
                             <ComboBox x:Name="NewChatReasoningEffortBox" Width="82" Height="24" FontSize="11" ItemContainerStyle="{StaticResource ChatRuntimeChoiceItem}" ToolTip="思考の深さ" SelectionChanged="ChatRuntimeSetting_Changed"/>
+                            <ComboBox x:Name="NewChatWindowsEffortBox" Width="82" Height="24" FontSize="11" Visibility="Collapsed" DropDownOpened="WindowsModelBox_DropDownOpened" SelectionChanged="WindowsModelSelection_Changed" AutomationProperties.Name="思考"/>
                           </StackPanel>
                         </WrapPanel>
                         <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right">
@@ -1596,6 +1604,12 @@
                               <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
                                 <TextBlock Text="プロバイダ" FontSize="11" VerticalAlignment="Center" Foreground="#666" Margin="0,0,4,0"/>
                                 <ComboBox x:Name="ChatProviderBox" Width="115" Height="24" FontSize="11" Margin="0,0,8,0" SelectionChanged="ChatRuntimeSetting_Changed" AutomationProperties.Name="プロバイダ"/>
+                                <ComboBox x:Name="ChatWindowsProviderBox" Width="155" Height="24" FontSize="11" Margin="0,0,8,0" Visibility="Collapsed" SelectedIndex="0" AutomationProperties.Name="プロバイダ">
+                                  <ComboBoxItem Content="OpenAIサブスク"/>
+                                  <ComboBoxItem Content="OpenAI API（Windows未対応）" IsEnabled="False"/>
+                                  <ComboBoxItem Content="DeepSeek API（Windows未対応）" IsEnabled="False"/>
+                                  <ComboBoxItem Content="OpenCode（Windows未対応）" IsEnabled="False"/>
+                                </ComboBox>
                               </StackPanel>
                               <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
                                 <TextBlock Text="承認" FontSize="11" VerticalAlignment="Center" Foreground="#666" Margin="0,0,4,0"/>
@@ -1604,10 +1618,12 @@
                               <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
                                 <TextBlock Text="モデル" FontSize="11" VerticalAlignment="Center" Foreground="#666" Margin="0,0,4,0"/>
                                 <ComboBox x:Name="ChatModelBox" Width="126" Height="24" FontSize="11" Margin="0,0,8,0" ItemContainerStyle="{StaticResource ChatRuntimeChoiceItem}" ToolTip="使用するモデル" DropDownOpened="ModelBox_DropDownOpened" SelectionChanged="ChatRuntimeSetting_Changed"/>
+                                <ComboBox x:Name="ChatWindowsModelBox" Width="126" Height="24" FontSize="11" Margin="0,0,8,0" Visibility="Collapsed" DropDownOpened="WindowsModelBox_DropDownOpened" SelectionChanged="WindowsModelSelection_Changed" AutomationProperties.Name="モデル"/>
                               </StackPanel>
                               <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
                                 <TextBlock Text="思考" FontSize="11" VerticalAlignment="Center" Foreground="#666" Margin="0,0,4,0"/>
                                 <ComboBox x:Name="ChatReasoningEffortBox" Width="82" Height="24" FontSize="11" ItemContainerStyle="{StaticResource ChatRuntimeChoiceItem}" ToolTip="思考の深さ" SelectionChanged="ChatRuntimeSetting_Changed"/>
+                                <ComboBox x:Name="ChatWindowsEffortBox" Width="82" Height="24" FontSize="11" Visibility="Collapsed" DropDownOpened="WindowsModelBox_DropDownOpened" SelectionChanged="WindowsModelSelection_Changed" AutomationProperties.Name="思考"/>
                               </StackPanel>
                             </WrapPanel>
                             <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right">
