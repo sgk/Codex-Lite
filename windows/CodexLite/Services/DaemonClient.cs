@@ -300,7 +300,8 @@ public sealed class DaemonClient
         };
         startInfo.ArgumentList.Add("-d");
         startInfo.ArgumentList.Add(distroName);
-        startInfo.ArgumentList.Add("--");
+        // The default WSL shell would expand $trial_home before the inner Bash assigns it.
+        startInfo.ArgumentList.Add(InstallationProfile.IsIsolatedTrial ? "--exec" : "--");
         startInfo.ArgumentList.Add("bash");
         // The daemon itself must start without login-shell side effects. Codex child process env is captured separately.
         startInfo.ArgumentList.Add("-c");
