@@ -1,6 +1,6 @@
 # Codex Lite
 
-Codex Lite は、Windows から WSL 上の Codex を軽量に利用するためのデスクトップクライアントです。Windows 側の WPF アプリと、WSL 側の Python デーモンで構成されています。
+Codex Lite は、WSL と Windows ネイティブの Codex を利用できる軽量な Windows デスクトップクライアントです。Windows 側の WPF アプリと、WSL または Windows 上で動く Python デーモンで構成されています。
 
 Codex Desktop を WSL と組み合わせた際に、PC 全体が重くなることがあったため、日常的なチャット、履歴閲覧、プロジェクト切り替えに必要な機能を小さな構成で提供する目的で作りました。Codex 自体を再実装するものではなく、Codex CLI の `app-server` を実行エンジンとして使用します。
 
@@ -20,11 +20,10 @@ Codex Desktop を WSL と組み合わせた際に、PC 全体が重くなるこ�
 ## 必要な環境
 
 - Windows 11
-- WSL 2（起動時に既定のディストリビューションを自動検出します）
-- WSL 側の Python 3.11 以上、`venv`、`pip`
-- WSL 側で実行できる Codex CLI
-- Windows側の .NET 8 Desktop Runtime（配布ZIPはランタイムを同梱しません）
-- クラウド同期を使う場合は、WSL上で `node` を実行できること
+- Windows側の .NET 8 Desktop Runtime（配布ZIPに .NET は同梱しません）
+- WSLで使う場合は、WSL 2、既定のディストリビューション、WSL側の Python 3.11 以上・`venv`・`pip`・Codex CLI
+- Windows単体で使う場合は、Windows版Codex CLI。Windows x64版にはPythonを同梱しており、WSLは不要です。
+- クラウド同期を使う場合はWSLが必要です。WSL上で `node` を実行できるようにしてください。
 - ソースからビルドする場合は、Windows側の .NET SDKと、WSL側のNode.js・npm（対応バージョンは [Codex Lite Remote](remote/README.md#開発環境とテスト) を参照）
 
 Codex CLI はあらかじめユーザー自身で導入してください。サブスク認証はユーザー自身で行い、Codex Liteはその認証情報を読み取ったり、ログインを代行したりしません。別途設定されたOpenAI APIキーのみ、専用app-serverの認証に使用します。
@@ -182,10 +181,10 @@ Windows側の履歴候補は、試験版の専用ホームに接続したWindows
 
 ビルド時には `CodexLite.exe`、`CodexLite.dll` に加え、`run-daemon.sh`、`daemon/`、接続先を内蔵しない `remote-agent/` と `cloud-sync.example.json` が出力先へコピーされます。同期機能の提供可否・Firebase接続先・OAuth設定は、実行用フォルダー直下の `cloud-sync.json` で指定します。ファイルがなければ同期は無効、設定画面の同期オン／オフの初期値もオフです。通常の配布物に社内設定を自動同梱せず、具体的な設定を同梱する場合はビルドスクリプトの `-CloudSyncConfigFile` で明示指定します。通常の配置更新ではインストール済み `cloud-sync.json` を保持します。詳細と旧方式からの移行手順は [remote/README.md](remote/README.md) を参照してください。実行中プロセスを止めるのは、準備済みディレクトリを実行用ディレクトリへ切り替える間だけです。配置結果とエラーは `runtime/deploy-debug.log` で確認できます。
 
-配布用ReleaseビルドとZIPは次のターゲットで作成します。既定の出力は `artifacts/CodexLite-v0.6.0-win-x64.zip` です。
+配布用ReleaseビルドとZIPは次のターゲットで作成します。既定の出力は `artifacts/CodexLite-v0.7.0-win-x64.zip` です。
 
 ```bash
-make release-zip VERSION=0.6.0
+make release-zip VERSION=0.7.0
 ```
 
 ## 起動方法
