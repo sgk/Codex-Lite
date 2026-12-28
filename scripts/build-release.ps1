@@ -68,6 +68,9 @@ if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }
 
+if ($Runtime -eq "win-x64") {
+    & (Join-Path $repoRoot "scripts/prepare-windows-python.ps1") -BuildDirectory $outputPath
+}
 Compress-Archive -Path (Join-Path $outputPath "*") -DestinationPath $archivePath -Force
 if (-not (Test-Path -LiteralPath $archivePath -PathType Leaf)) {
     throw "Release archive was not created: $archivePath"

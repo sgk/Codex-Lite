@@ -5,8 +5,8 @@ $ErrorActionPreference = "Stop"
 if ($Restart -and (-not $Update -or $BuildOnly)) {
     throw "-Restart requires -Update and cannot be used with -BuildOnly."
 }
-if ($ReuseWindowsPython -and (-not $WindowsOnly -or -not $Update)) {
-    throw "-ReuseWindowsPython requires -WindowsOnly and -Update."
+if ($ReuseWindowsPython -and -not $Update) {
+    throw "-ReuseWindowsPython requires -Update."
 }
 $desktop = [Environment]::GetFolderPath("DesktopDirectory")
 if (-not $desktop -or -not (Test-Path -LiteralPath $desktop -PathType Container)) {
@@ -37,22 +37,22 @@ $build = Join-Path ([IO.Path]::GetTempPath()) ("CodexLiteNativeTrial-" + [Guid]:
 if ($LASTEXITCODE -ne 0) {
     throw "Trial build failed. Output directory: $build"
 }
-if ($WindowsOnly) {
-    if ($ReuseWindowsPython) {
-        $installedRuntime = Join-Path $destination "windows-python"
-        if (-not (Test-Path -LiteralPath (Join-Path $installedRuntime "python.exe") -PathType Leaf) -or
-            (Get-FileHash -LiteralPath (Join-Path $destination "daemon\pyproject.toml")).Hash -ne
-            (Get-FileHash -LiteralPath (Join-Path $build "daemon\pyproject.toml")).Hash) {
-            throw "The installed Windows Python cannot be reused for this build."
-        }
-        Copy-Item -LiteralPath $installedRuntime -Destination (Join-Path $build "windows-python") -Recurse
-    } else {
-        & (Join-Path $repo "scripts\prepare-windows-python.ps1") -BuildDirectory $build
+if ($ReuseWindowsPython) {
+    $runtimeSource = if ($WindowsOnly) { $destination } else { Join-Path $destination "Windows Only" }
+    $installedRuntime = Join-Path $runtimeSource "windows-python"
+    if (-not (Test-Path -LiteralPath (Join-Path $installedRuntime "python.exe") -PathType Leaf) -or
+        (Get-FileHash -LiteralPath (Join-Path $runtimeSource "daemon\pyproject.toml")).Hash -ne
+        (Get-FileHash -LiteralPath (Join-Path $build "daemon\pyproject.toml")).Hash) {
+        throw "The installed Windows Python cannot be reused for this build."
     }
-    Copy-Item -LiteralPath (Join-Path $repo "windows-only-runtime.example.json") -Destination $build
+    Copy-Item -LiteralPath $installedRuntime -Destination (Join-Path $build "windows-python") -Recurse
+} else {
+    & (Join-Path $repo "scripts\prepare-windows-python.ps1") -BuildDirectory $build
+}
+if ($WindowsOnly) {
     New-Item -ItemType File -Path (Join-Path $build "windows-only") | Out-Null
 }
-foreach ($required in @("CodexLite.exe", "CodexLite.dll", "run-daemon.sh", "daemon\pyproject.toml")) {
+foreach ($required in @("CodexLite.exe", "CodexLite.dll", "run-daemon.sh", "daemon\pyproject.toml", "windows-python\python.exe")) {
     if (-not (Test-Path -LiteralPath (Join-Path $build $required) -PathType Leaf)) {
         throw "Trial build output is missing: $required"
     }
@@ -99,7 +99,7 @@ Get-ChildItem -LiteralPath $build | Where-Object {
 if (-not $Update) {
     New-Item -ItemType File -Path (Join-Path $destination "isolated-trial") | Out-Null
 }
-foreach ($required in @("CodexLite.exe", "CodexLite.dll", "run-daemon.sh", "daemon\codex_lite_daemon\app_server.py", "daemon\codex_lite_daemon\main.py")) {
+foreach ($required in @("CodexLite.exe", "CodexLite.dll", "run-daemon.sh", "daemon\codex_lite_daemon\app_server.py", "daemon\codex_lite_daemon\main.py", "windows-python\python.exe")) {
     if ((Get-FileHash -LiteralPath (Join-Path $build $required)).Hash -ne
         (Get-FileHash -LiteralPath (Join-Path $destination $required)).Hash) {
         throw "Trial installation verification failed: $required"

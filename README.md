@@ -158,7 +158,9 @@ WSL・Windows間で認証情報は共有しません。認証できない場合�
 
 ### WSLを使わないWindows単体版（x64試験版）
 
-Windows PowerShellで `scripts/install-native-trial.ps1 -WindowsOnly` を実行すると、既存の試験版フォルダー内に `Windows Only` を作ります。更新は `-WindowsOnly -Update -Restart` です。配布先のPCではこのフォルダー内の `CodexLite.exe` を直接開きます。起動時にWSLやシステム側のPythonは不要です。通常と同じくWindows Desktop Runtime (.NET 8) と、Windows版Codexが必要です。Pythonとデーモンの依存パッケージは同梱済みです。
+通常のWindows x64配布版は、起動時に現在のWindowsユーザーの既定WSLディストリビューションを確認します。登録があれば `wsl --status` を確認してWSL版を起動し、登録がなければ同梱PythonでWindows単体起動します。登録済みのWSLの異常はエラーとして表示し、別のDBに自動で切り替えません。起動方法を固定したい場合は、同じフォルダーの `windows-only` マーカーでWindows単体に、起動引数 `--wsl` でWSLに指定できます。
+
+Windows PowerShellで `scripts/install-native-trial.ps1 -WindowsOnly` を実行すると、既存の試験版フォルダー内に `Windows Only` を作ります。更新は `-WindowsOnly -Update -Restart` です。通常配布版・試験版とも、Windows単体起動にはWSLやシステム側のPythonは不要です。通常と同じくWindows Desktop Runtime (.NET 8) と、Windows版Codexが必要です。Pythonとデーモンの依存パッケージは同梱済みです。
 
 別PCに渡すZIPは `scripts/package-windows-only.ps1 -InstallationDirectory <Windows Onlyのパス> -Archive <出力ZIP>` で作成します。個別設定と認証情報は含みません。同梱Pythonには[公式のWindows向けNuGet配布](https://docs.python.org/3/using/windows.html#the-nuget-org-packages)を使います。
 

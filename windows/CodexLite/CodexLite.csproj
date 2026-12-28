@@ -13,6 +13,8 @@
   </PropertyGroup>
   <ItemGroup>
     <Resource Include="Assets\CodexLite.ico" />
+    <Content Include="..\..\windows-only-runtime.example.json" Link="windows-only-runtime.example.json"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="$(CloudSyncConfigPath)"
              Condition="'$(CloudSyncConfigPath)' != ''"
              Link="cloud-sync.json"

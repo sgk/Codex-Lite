@@ -122,6 +122,7 @@ if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }
 
+& (Join-Path $repoRoot "scripts/prepare-windows-python.ps1") -BuildDirectory $buildDirectory
 $logDirectory = Join-Path $repoRoot "runtime"
 New-Item -ItemType Directory -Path $logDirectory -Force | Out-Null
 $deployScript = Join-Path $repoRoot "scripts/deploy-debug.ps1"

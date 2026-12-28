@@ -18,6 +18,16 @@ public partial class App : System.Windows.Application
 
     protected override void OnStartup(StartupEventArgs e)
     {
+        try
+        {
+            _ = InstallationProfile.IsWindowsOnly;
+        }
+        catch (Exception ex)
+        {
+            System.Windows.MessageBox.Show(ex.Message, "Codex Lite", MessageBoxButton.OK, MessageBoxImage.Error);
+            Shutdown(1);
+            return;
+        }
         DispatcherUnhandledException += App_DispatcherUnhandledException;
         AppDomain.CurrentDomain.UnhandledException += (_, args) => Debug.WriteLine(args.ExceptionObject);
         TaskScheduler.UnobservedTaskException += (_, args) =>
