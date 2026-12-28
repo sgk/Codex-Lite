@@ -13,7 +13,8 @@ Invoke-WebRequest -UseBasicParsing -Uri "https://api.nuget.org/v3-flatcontainer/
 Expand-Archive -LiteralPath $zip -DestinationPath $package
 $runtime = Join-Path $package "tools"
 $python = Join-Path $runtime "python.exe"
-$daemon = Join-Path $BuildDirectory "daemon"
+$daemon = Join-Path $package "daemon-source"
+Copy-Item -LiteralPath (Join-Path $BuildDirectory "daemon") -Destination $daemon -Recurse
 & $python -I -m pip install --disable-pip-version-check --no-input --target (Join-Path $runtime "Lib\site-packages") $daemon
 if ($LASTEXITCODE -ne 0) {
     throw "Windows daemon dependencies could not be bundled."

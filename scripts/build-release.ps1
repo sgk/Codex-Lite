@@ -71,7 +71,11 @@ if ($LASTEXITCODE -ne 0) {
 if ($Runtime -eq "win-x64") {
     & (Join-Path $repoRoot "scripts/prepare-windows-python.ps1") -BuildDirectory $outputPath
 }
-Compress-Archive -Path (Join-Path $outputPath "*") -DestinationPath $archivePath -Force
+$wslOutputPath = Convert-ToWslPath -WindowsPath $outputPath
+$wslArchivePath = Convert-ToWslPath -WindowsPath $archivePath
+# Use slash-separated ZIP entry names for standard Windows and WSL extractors.
+& wsl.exe --cd $wslOutputPath -- zip -q -r $wslArchivePath .
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 if (-not (Test-Path -LiteralPath $archivePath -PathType Leaf)) {
     throw "Release archive was not created: $archivePath"
 }
